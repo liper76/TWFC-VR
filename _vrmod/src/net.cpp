@@ -1,0 +1,2012 @@
+// TWFC-VR Multiplayer, Co-op Campaign & Escalation runtime networking:
+// 1) Runtime toggleable switch of UE3 NetworkDevice -> IpDrv.TcpNetDriver (UDP 7777, zero Coalesced edits).
+// 2) Offline Demonware character-load dialog bypass + voluntary/unexpected disconnect hooks.
+// 3) Async UDP control client talking to BinariesVR\steam_bridge\twfcvr_steam_bridge.exe (Steam Spacewar 480
+//    Lobby browser & P2P/Relay UDP tunnel), LAN broadcast beacon (TWFCVR_Q/TWFCVR_A), saved IP list
+//    (twfcvr_servers.txt), and remote VR pose sync (UDP + Steam P2P ch2).
+#include "common.h"
+#include "net.h"
+#include "MinHook.h"
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <math.h>
+#include <intrin.h>
+#include <mutex>
+#include <queue>
+#include <unordered_map>
+#include <algorithm>
+
+#pragma intrinsic(_ReturnAddress)
+#pragma comment(lib, "ws2_32.lib")
+
+namespace {
+
+// Verified in TWFC.exe (PE TimeDateStamp 1274231782, preferred ImageBase 0x10900000):
+// - VA 0x12939698 (RVA 0x2039698): UTF-16LE L"engine-ini:Engine.Engine.NetworkDevice"
+// - Push operand at RVA 0xC920A3 (0x115920A3, UWorld::Listen, opcode 0x68 at -1)
+// - Push operand at RVA 0xD40E03 (0x11640E03, UPendingNetGame::InitNetDriver, opcode 0x68 at -1)
+// - Push operand at RVA 0xD8D01C (0x1168D01C, UGameEngine::CreateNamedNetDriver, opcode 0x68 at -1)
+// - CheckCustomCharacterDataLoaded at RVA 0x2EBF47 (0x10BEBF47: 75 05 -> EB 05 skips offline TnLoadCustomCharactersStatusMessageBox)
+// - DisconnectLocalToFrontEnd at RVA 0x198B40 (0x10A98B40: "disconnect local" + UI_FrontEnd_m)
+constexpr uint32_t kExpectedTimestamp  = 1274231782u;
+constexpr uint32_t kRvaOrigNetDevStr   = 0x2039698u;
+constexpr uint32_t kRvaPushListen      = 0x0C920A3u;
+constexpr uint32_t kRvaPushPending     = 0x0D40E03u;
+constexpr uint32_t kRvaPushNamed       = 0x0D8D01Cu;
+constexpr uint32_t kRvaCharLoadJne     = 0x02EBF47u;
+constexpr uint32_t kRvaDisconnectFront = 0x0198B40u;
+constexpr uint32_t kRvaQuitMsgBoxTick  = 0x023AD90u;
+
+static const wchar_t kTcpNetDriverW[] = L"IpDrv.TcpNetDriver";
+
+enum MapGroup { kMapEsc = 0, kMapCoop = 1, kMapPvp = 2 };
+
+struct ModeDef {
+    const char* shortKey;
+    const char* tag;
+    const char* gameClass;
+    int teamStatus;
+    int maxPlayers;
+    MapGroup group;
+    bool listen;
+    const wchar_t* ru;
+    const wchar_t* en;
+};
+
+// All original WFC multiplayer & co-op modes (verified against Coalesced.txt TnOnlineGameSettings*):
+static const ModeDef kModes[] = {
+    { "esc",   "SV",   "TransContent.TnSurvivalGame",    2, 4,  kMapEsc,  true,  L"\x042D\x0441\x043A\x0430\x043B\x0430\x0446\x0438\x044F (\x041A\x043E\x043E\x043F)", L"Escalation (Co-op)" },
+    { "solo",  "SV",   "TransContent.TnSurvivalGame",    2, 1,  kMapEsc,  false, L"\x042D\x0441\x043A\x0430\x043B\x0430\x0446\x0438\x044F (\x0421\x043E\x043B\x043E)", L"Escalation (Solo)" },
+    { "coop",  "CP",   "TransContent.TnCoopGame",        2, 3,  kMapCoop, true,  L"\x041A\x043E\x043E\x043F-\x043A\x0430\x043C\x043F\x0430\x043D\x0438\x044F (\x0434\x043E 3)", L"Campaign Co-op (3P)" },
+    { "ccoop", "CCP",  "TransContent.TnCoopGame",        2, 3,  kMapCoop, true,  L"\x0421\x043E\x0440\x0435\x0432\x043D\x043E\x0432\x0430\x0442. \x043A\x043E\x043E\x043F (CCP)", L"Competitive Co-op (CCP)" },
+    { "tdm",   "TDM",  "TransContent.TnVersusGame",      3, 10, kMapPvp,  true,  L"\x041A\x043E\x043C\x0430\x043D\x0434\x043D\x044B\x0439 \x0431\x043E\x0439 (TDM)", L"Team Deathmatch (TDM)" },
+    { "dm",    "DM",   "TransContent.TnFreeForAllGame",  3, 10, kMapPvp,  true,  L"\x0411\x043E\x0439 \x043D\x0430\x0441\x043C\x0435\x0440\x0442\x044C (DM)", L"Deathmatch (FFA)" },
+    { "dom",   "DOM",  "TransContent.TnVersusGame",      3, 10, kMapPvp,  true,  L"\x0417\x0430\x0445\x0432\x0430\x0442 (Conquest)", L"Conquest (DOM)" },
+    { "ctf",   "CTF",  "TransContent.TnVersusGame",      3, 10, kMapPvp,  true,  L"\x041A\x043E\x0434 \x0432\x043B\x0430\x0441\x0442\x0438 (CTF)", L"Code of Power (CTF)" },
+    { "ext",   "EXT",  "TransContent.TnVersusGame",      3, 10, kMapPvp,  true,  L"\x041E\x0431\x0440\x0430\x0442\x043D\x044B\x0439 \x043E\x0442\x0441\x0447\x0451\x0442 (EXT)", L"Countdown to Extinction" },
+    { "koth",  "KOTH", "TransContent.TnVersusGame",      3, 10, kMapPvp,  true,  L"\x0411\x043E\x0440\x044C\x0431\x0430 \x0437\x0430 \x0432\x043B\x0430\x0441\x0442\x044C (KOTH)", L"Power Struggle (KOTH)" },
+};
+static const int kModeCount = sizeof(kModes) / sizeof(kModes[0]);
+
+struct MapDef {
+    const char* shortKey;
+    const char* pkg;
+    const wchar_t* ru;
+    const wchar_t* en;
+};
+
+static const MapDef kEscMapsAll[] = {
+    { "brokenhope",  "MP_ESC_BrokenHope_Base_m",   L"\x0421\x043B\x043E\x043C\x0430\x043D\x043D\x0430\x044F \x043D\x0430\x0434\x0435\x0436\x0434\x0430 (\x0410\x0432\x0442\x043E\x0431\x043E\x0442\x044B)", L"Broken Hope (Autobots)" },
+    { "remnant",     "MP_ESC_Remnant_BASE_m",      L"\x041E\x0441\x0442\x0430\x0442\x043E\x043A (\x0414\x0435\x0441\x0435\x043F\x0442\x0438\x043A\x043E\x043D\x044B)", L"Remnant (Decepticons)" },
+    { "tranquility", "MP_ESC_Tranquillity_BASE_m", L"\x0411\x0435\x0437\x043C\x044F\x0442\x0435\x0436\x043D\x043E\x0441\x0442\x044C (DLC)", L"District (Tranquillity DLC)" },
+};
+
+static const MapDef kCoopMapsAll[] = {
+    { "d1",  "D1_ORB_Base_m",  L"I. \x0422\x0451\x043C\x043D\x044B\x0439 \x042D\x043D\x0435\x0440\x0433\x043E\x043D (D1)",   L"I. Dark Energon (D1)" },
+    { "d2",  "D2_COR_Base_m",  L"II. \x0422\x043E\x043F\x043B\x0438\x0432\x043E \x0432\x043E\x0439\x043D\x044B (D2)",         L"II. Fuel of War (D2)" },
+    { "d3a", "D3A_IAC_Base_m", L"III. \x0418\x0430\x043A\x043E\x043D \x0440\x0430\x0437\x0440\x0443\x0448\x0435\x043D (D3A)", L"III. Iacon Destroyed (D3A)" },
+    { "d3b", "D3B_IAC_Base_m", L"IV. \x0413\x0438\x0431\x0435\x043B\x044C \x043D\x0430\x0434\x0435\x0436\x0434\x044B (D3B)",   L"IV. Death of Hope (D3B)" },
+    { "d5",  "D5_OME_BASE_m",  L"V. \x041F\x043E\x0441\x043B\x0435\x0434\x043D\x0438\x0439 \x0421\x0442\x0440\x0430\x0436 (D5)", L"V. The Final Guardian (D5)" },
+    { "a1",  "A1_IAC_Base_m",  L"VI. \x041E\x0431\x043E\x0440\x043E\x043D\x0430 \x0418\x0430\x043A\x043E\x043D\x0430 (A1)",   L"VI. Defend Iacon (A1)" },
+    { "a2",  "A2_KON_BASE_m",  L"VII. \x041F\x043E\x0431\x0435\x0433 \x0438\x0437 \x041A\x0430\x043E\x043D\x0430 (A2)",       L"VII. Kaon Prison Break (A2)" },
+    { "a3",  "A3_COR_Base_m",  L"VIII. \x041A \x042F\x0434\x0440\x0443 (A3)",                                                 L"VIII. To the Core (A3)" },
+    { "a4",  "A4_ORB_Base_m",  L"IX. \x0412\x043E\x0437\x0434\x0443\x0448\x043D\x044B\x0439 \x0448\x0442\x0443\x0440\x043C (A4)", L"IX. Aerial Assault (A4)" },
+    { "a5",  "A5_TRY_BASE_m",  L"X. \x0412\x044B\x0441\x0442\x043E\x0438\x0442 \x043E\x0434\x0438\x043D (A5)",                 L"X. One Shall Stand (A5)" },
+};
+
+static const MapDef kPvpMapsAll[] = {
+    { "seed",     "MP_IAC_Seed_BASE_m",     L"\x0421\x0435\x043C\x044F (Seed)",          L"Seed of Corruption" },
+    { "berth",    "MP_IAC_Berth_BASE_m",    L"\x041F\x0440\x0438\x0447\x0430\x043B (Berth)", L"Berth (Array)" },
+    { "complex",  "MP_UND_Complex_BASE_m",  L"\x041A\x043E\x043C\x043F\x043B\x0435\x043A\x0441 (Complex)", L"Complex" },
+    { "rust",     "MP_IAC_Rust_BASE_m",     L"\x0420\x0436\x0430\x0432\x0447\x0438\x043D\x0430 (Rust)", L"Rust" },
+    { "debris",   "MP_ORB_Debris_BASE_m",   L"\x041E\x0431\x043B\x043E\x043C\x043A\x0438 (Debris)", L"Debris (Orbital)" },
+    { "streets",  "MP_IAC_Streets_BASE_m",  L"\x0423\x043B\x0438\x0446\x044B (Streets)", L"Streets" },
+    { "molten",   "MP_KON_Molten_BASE_m",   L"\x0420\x0430\x0441\x043F\x043B\x0430\x0432 (Molten)", L"Molten" },
+    { "gorge",    "MP_UND_Gorge_BASE_m",    L"\x0423\x0449\x0435\x043B\x044C\x0435 (Gorge)", L"Gorge" },
+    { "fortress", "MP_KON_Fortress_BASE_m", L"\x041A\x0440\x0435\x043F\x043E\x0441\x0442\x044C (DLC)", L"Fortress (DLC)" },
+    { "havoc",    "MP_ORB_Havoc_BASE_m",    L"\x0425\x0430\x043E\x0441 (DLC)", L"Havoc (DLC)" },
+};
+
+std::vector<MapDef> g_escMaps, g_coopMaps, g_pvpMaps;
+bool g_mapsInitialized = false;
+
+bool MapPackageExists(const char* pkg)
+{
+    std::wstring wpkg(pkg, pkg + strlen(pkg));
+    std::wstring p = ModDir() + L"..\\TransGame\\CookedPC\\" + wpkg + L".xxx";
+    return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+void EnsureMapLists()
+{
+    if (g_mapsInitialized) return;
+    g_mapsInitialized = true;
+    auto fill = [](const MapDef* src, size_t n, std::vector<MapDef>& dst) {
+        dst.clear();
+        for (size_t i = 0; i < n; ++i)
+            if (MapPackageExists(src[i].pkg)) dst.push_back(src[i]);
+        if (dst.empty() && n > 0) dst.push_back(src[0]);
+    };
+    fill(kEscMapsAll, sizeof(kEscMapsAll) / sizeof(kEscMapsAll[0]), g_escMaps);
+    fill(kCoopMapsAll, sizeof(kCoopMapsAll) / sizeof(kCoopMapsAll[0]), g_coopMaps);
+    fill(kPvpMapsAll, sizeof(kPvpMapsAll) / sizeof(kPvpMapsAll[0]), g_pvpMaps);
+    Log("net: maps discovered on disk: esc=%u coop=%u pvp=%u",
+        (unsigned)g_escMaps.size(), (unsigned)g_coopMaps.size(), (unsigned)g_pvpMaps.size());
+}
+
+const MapDef* MapListForMode(int modeIdx, int& count)
+{
+    EnsureMapLists();
+    int m = std::max(0, std::min(modeIdx, kModeCount - 1));
+    const auto& vec = (kModes[m].group == kMapEsc) ? g_escMaps :
+                      (kModes[m].group == kMapCoop) ? g_coopMaps : g_pvpMaps;
+    count = (int)vec.size();
+    return vec.data();
+}
+
+std::mutex g_mu;
+NetUiState g_ui;
+std::queue<std::string> g_reqQ;
+HANDLE g_wakeEv = nullptr;
+HANDLE g_thread = nullptr;
+HANDLE g_bridgeProc = nullptr;
+volatile bool g_stop = false;
+volatile bool g_tcpPatched = false;
+std::string g_bridgeToken;
+
+bool g_hostBeaconActive = false;
+std::string g_hostModeTag = "SV";
+std::string g_hostMapPkg = "MP_ESC_BrokenHope_Base_m";
+std::string g_hostTravelUrl;
+int g_hostMaxPlayers = 4;
+uint32_t g_hostInstanceId = 0;
+SOCKET g_beaconSock = INVALID_SOCKET;
+
+std::mutex g_poseMu;
+std::string g_connectedServerIp;
+uint64_t g_myPoseSenderId = 0;
+VrNetPosePkt g_localPose = {};
+DWORD g_localPoseTick = 0;
+bool g_localPoseFresh = false;
+std::unordered_map<uint64_t, NetRemotePose> g_remotePoses;
+volatile long g_remotePoseCount = 0;
+volatile long g_ikSimMode = 0;
+volatile DWORD g_allowLoopbackUntil = 0;
+uint64_t g_poseTxCount = 0, g_poseRxCount = 0;
+HANDLE g_poseThread = nullptr;
+
+typedef void(__cdecl* DisconnectFrontFn_t)(void);
+DisconnectFrontFn_t g_origDisconnectFront = nullptr;
+typedef void(__fastcall* QuitMsgBoxTickFn_t)(void* self, void* edx, uint32_t arg1);
+QuitMsgBoxTickFn_t g_origQuitMsgBoxTick = nullptr;
+bool g_disconnectHookInstalled = false;
+volatile DWORD g_voluntaryLeaveUntil = 0;
+
+void QueueBridgeReq(const std::string& req);
+void SetConnectedServerAddr(const char* rawAddr);
+
+static int LiveGameNetMode()
+{
+    uintptr_t a = (uintptr_t)IKPawn();
+    if (!a) a = (uintptr_t)GamePlayerController();
+    return EngineWorldNetMode(a);
+}
+
+static bool InListenMpMap()
+{
+    if (LiveGameNetMode() != 2) return false;
+    uintptr_t pc = (uintptr_t)GamePlayerController();
+    char path[256] = "";
+    if (!pc || !ObjPath(pc, path, sizeof path)) return false;
+    // Allow ServerTravel on live MP / Escalation / Co-op maps, NOT UI_* lobby maps
+    return _strnicmp(path, "UI_", 3) != 0;
+}
+
+void __cdecl HookDisconnectFront()
+{
+    DWORD now = GetTickCount();
+    uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+    uintptr_t ret = (uintptr_t)_ReturnAddress();
+    uint32_t retOff = (ret >= base) ? (uint32_t)(ret - base) : (uint32_t)ret;
+    const bool voluntary = (g_voluntaryLeaveUntil != 0 && (int)(g_voluntaryLeaveUntil - now) > 0);
+    if (g_tcpPatched && !voluntary && LiveGameNetMode() >= 2) {
+        static DWORD lastLog = 0;
+        if (now - lastLog > 2000) {
+            lastLog = now;
+            Log("net: suppressed offline Demonware DisconnectFront (ret=+0x%X, netMode=%d)", retOff, LiveGameNetMode());
+        }
+        return;
+    }
+    Log("net: DisconnectFront pass-through (ret=+0x%X, voluntary=%d, netMode=%d)", retOff, voluntary ? 1 : 0, LiveGameNetMode());
+    g_origDisconnectFront();
+}
+
+void __fastcall HookQuitMsgBoxTick(void* self, void* edx, uint32_t arg1)
+{
+    if (self) {
+        uint32_t* flags = (uint32_t*)((uint8_t*)self + 0x108);
+        if ((*flags & 1u) != 0) {
+            NetMarkVoluntaryLeave(6000);
+            int nm = LiveGameNetMode();
+            if (nm >= 2) {
+                if ((*flags & 2u) == 0) {
+                    *flags |= 2u;
+                    Log("net: TnQuitMessageBox confirmed in MP (netMode=%d, tcp=%d) -> NetUiLeave() to UI_FrontEnd_m",
+                        nm, g_tcpPatched ? 1 : 0);
+                    NetUiLeave();
+                }
+                return;
+            }
+        }
+    }
+    g_origQuitMsgBoxTick(self, edx, arg1);
+}
+
+void InstallDisconnectHook()
+{
+    if (g_disconnectHookInstalled) return;
+    uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
+    if (!base) return;
+    auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    if (nt->FileHeader.TimeDateStamp != kExpectedTimestamp) return;
+    g_disconnectHookInstalled = true;
+    MH_STATUS s = MH_CreateHook(base + kRvaDisconnectFront, (void*)HookDisconnectFront, (void**)&g_origDisconnectFront);
+    if (s == MH_OK) s = MH_EnableHook(base + kRvaDisconnectFront);
+    Log("net: DisconnectFront hook=%s (RVA +0x%X)", s == MH_OK ? "ok" : "fail", kRvaDisconnectFront);
+
+    uint8_t* qp = base + kRvaQuitMsgBoxTick;
+    if (qp[0] == 0x57 && qp[1] == 0x8B && qp[2] == 0xF9 && qp[3] == 0xF6 && qp[4] == 0x87) {
+        MH_STATUS qs = MH_CreateHook(qp, (void*)HookQuitMsgBoxTick, (void**)&g_origQuitMsgBoxTick);
+        if (qs == MH_OK) qs = MH_EnableHook(qp);
+        Log("net: QuitMsgBoxTick hook=%s (RVA +0x%X)", qs == MH_OK ? "ok" : "fail", kRvaQuitMsgBoxTick);
+    } else {
+        Log("net: QuitMsgBoxTick hook skipped (unexpected bytes %02X %02X %02X %02X %02X at RVA +0x%X)",
+            qp[0], qp[1], qp[2], qp[3], qp[4], kRvaQuitMsgBoxTick);
+    }
+}
+
+std::wstring Utf8ToW(const char* s)
+{
+    if (!s || !*s) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (n <= 1) return L"";
+    std::wstring w((size_t)(n - 1), 0);
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, &w[0], n);
+    return w;
+}
+
+bool EnsureBridgeStarted()
+{
+    if (g_bridgeProc) {
+        DWORD code = 0;
+        if (GetExitCodeProcess(g_bridgeProc, &code) && code == STILL_ACTIVE) return true;
+        CloseHandle(g_bridgeProc);
+        g_bridgeProc = nullptr;
+    }
+    static DWORD s_lastAttemptMs = 0;
+    DWORD nowMs = GetTickCount();
+    if (s_lastAttemptMs && (nowMs - s_lastAttemptMs) < 15000) return false;
+    s_lastAttemptMs = nowMs;
+
+    std::wstring dir = ModDir() + L"steam_bridge\\";
+    std::wstring exe = dir + L"twfcvr_steam_bridge.exe";
+    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        static bool loggedMissing = false;
+        if (!loggedMissing) {
+            loggedMissing = true;
+            Log("net: steam bridge binary not found at %ls (LAN & direct IP still active)", exe.c_str());
+        }
+        return false;
+    }
+    std::wstring dllA = dir + L"Steam_api.dll";
+    std::wstring dllB = dir + L"steam_api.dll";
+    if (GetFileAttributesW(dllA.c_str()) == INVALID_FILE_ATTRIBUTES &&
+        GetFileAttributesW(dllB.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        static bool loggedNoSteamDll = false;
+        if (!loggedNoSteamDll) {
+            loggedNoSteamDll = true;
+            Log("net: Steam_api.dll not present in %ls (Steam P2P disabled; LAN & direct IP active)", dir.c_str());
+        }
+        return false;
+    }
+    wchar_t cmd[512];
+    swprintf_s(cmd, L"\"%ls\" --appid %d --ctrl-port %d --game-port %d --tunnel-port %d --pose-port %d --token %S",
+               exe.c_str(), g_cfg.netSteamAppId, g_cfg.netControlPort, g_cfg.netGamePort,
+               g_cfg.netTunnelPort, g_cfg.netBridgePosePort, g_bridgeToken.c_str());
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(exe.c_str(), cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi)) {
+        Log("net: failed to start steam bridge (err %lu)", GetLastError());
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    g_bridgeProc = pi.hProcess;
+    Log("net: started twfcvr_steam_bridge.exe (pid %lu, appId %d, ctrl %d, game %d, tunnel %d)",
+        pi.dwProcessId, g_cfg.netSteamAppId, g_cfg.netControlPort, g_cfg.netGamePort, g_cfg.netTunnelPort);
+    return true;
+}
+
+bool SendBridgeCmd(const std::string& cmd, std::string& outResp, int timeoutMs = 400, bool withAuth = true)
+{
+    if (!g_bridgeProc) return false;
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return false;
+    DWORD tv = (DWORD)timeoutMs;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+    sockaddr_in dst = {};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons((uint16_t)g_cfg.netControlPort);
+    inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr);
+    std::string payload = (withAuth && !g_bridgeToken.empty()) ? ("AUTH " + g_bridgeToken + " " + cmd) : cmd;
+    sendto(s, payload.c_str(), (int)payload.size(), 0, (const sockaddr*)&dst, sizeof(dst));
+    char buf[16384];
+    int got = recvfrom(s, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
+    closesocket(s);
+    if (got <= 0) return false;
+    buf[got] = 0;
+    outResp.assign(buf, got);
+    return true;
+}
+
+std::string ExtractField(const std::string& line, const char* key)
+{
+    std::string pat = std::string(key) + "=";
+    size_t pos = line.find(pat);
+    while (pos != std::string::npos) {
+        if (pos == 0 || line[pos - 1] == ' ' || line[pos - 1] == '\t' || line[pos - 1] == '|') break;
+        pos = line.find(pat, pos + 1);
+    }
+    if (pos == std::string::npos) return "";
+    size_t vs = pos + pat.size();
+    if (vs < line.size() && line[vs] == '"') {
+        size_t ve = line.find('"', vs + 1);
+        return ve == std::string::npos ? line.substr(vs + 1) : line.substr(vs + 1, ve - vs - 1);
+    }
+    size_t ve = line.find_first_of(" \r\n\t|", vs);
+    return ve == std::string::npos ? line.substr(vs) : line.substr(vs, ve - vs);
+}
+
+void ApplyStatusResponse(const std::string& resp)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    std::string firstLine = resp.substr(0, resp.find('\n'));
+    std::string okv = ExtractField(firstLine, "online");
+    g_ui.bridgeOnline = (okv == "1");
+    std::string app = ExtractField(firstLine, "appid");
+    if (!app.empty()) g_ui.appId = (uint32_t)atoi(app.c_str());
+    std::string name = ExtractField(firstLine, "name");
+    if (!name.empty()) g_ui.steamName = name;
+    std::string sid = ExtractField(firstLine, "steamid");
+    if (!sid.empty()) g_ui.steamId = _strtoui64(sid.c_str(), nullptr, 10);
+    std::string role = ExtractField(firstLine, "role");
+    if (!role.empty()) g_ui.role = role;
+    std::string lid = ExtractField(firstLine, "lobby");
+    if (!lid.empty()) g_ui.lobbyId = _strtoui64(lid.c_str(), nullptr, 10);
+    std::string mem = ExtractField(firstLine, "members");
+    if (!mem.empty()) sscanf_s(mem.c_str(), "%d/%d", &g_ui.members, &g_ui.maxMembers);
+    std::string peers = ExtractField(firstLine, "peers");
+    if (!peers.empty()) g_ui.peers = atoi(peers.c_str());
+    std::string tx = ExtractField(firstLine, "tx");
+    if (!tx.empty()) g_ui.txPkts = _strtoui64(tx.c_str(), nullptr, 10);
+    std::string rx = ExtractField(firstLine, "rx");
+    if (!rx.empty()) g_ui.rxPkts = _strtoui64(rx.c_str(), nullptr, 10);
+
+    if (resp.find("\nLOBBIES ") != std::string::npos || resp.rfind("LOBBIES ", 0) == 0) {
+        g_ui.lobbies.clear();
+        size_t pos = 0;
+        while (pos < resp.size()) {
+            size_t eol = resp.find('\n', pos);
+            std::string ln = resp.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+            pos = (eol == std::string::npos) ? resp.size() : eol + 1;
+            if (ln.rfind("L ", 0) == 0) {
+                NetLobbyInfo info;
+                info.lobbyId = _strtoui64(ExtractField(ln, "id").c_str(), nullptr, 10);
+                sscanf_s(ExtractField(ln, "members").c_str(), "%d/%d", &info.members, &info.maxMembers);
+                info.mode = ExtractField(ln, "mode");
+                info.map = ExtractField(ln, "map");
+                info.host = ExtractField(ln, "host");
+                if (info.lobbyId) g_ui.lobbies.push_back(info);
+            }
+        }
+        if (g_ui.selLobby >= (int)g_ui.lobbies.size()) g_ui.selLobby = std::max(0, (int)g_ui.lobbies.size() - 1);
+    }
+    g_ui.version++;
+}
+
+void QueueBridgeReq(const std::string& req)
+{
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_reqQ.push(req);
+    }
+    if (g_wakeEv) SetEvent(g_wakeEv);
+}
+
+std::string BuildTravelUrl(int modeIdx, int mapIdx)
+{
+    int m = std::max(0, std::min(modeIdx, kModeCount - 1));
+    int cnt = 0;
+    const MapDef* maps = MapListForMode(m, cnt);
+    int mi = std::max(0, std::min(mapIdx, cnt - 1));
+    char buf[280];
+    _snprintf_s(buf, _TRUNCATE, "%s?Game=%s?GameModeTag=%s?GameTeamStatus=%d?MaxPlayers=%d%s",
+                maps[mi].pkg, kModes[m].gameClass, kModes[m].tag, kModes[m].teamStatus,
+                kModes[m].maxPlayers, kModes[m].listen ? "?listen" : "");
+    return buf;
+}
+
+std::string TrimStr(const std::string& s)
+{
+    size_t a = 0, b = s.size();
+    while (a < b && (unsigned char)s[a] <= ' ') ++a;
+    while (b > a && (unsigned char)s[b - 1] <= ' ') --b;
+    return s.substr(a, b - a);
+}
+
+std::string SanitizeQuotes(const std::string& s, size_t maxLen = 48)
+{
+    std::string out;
+    out.reserve(std::min(s.size(), maxLen));
+    for (unsigned char c : s) {
+        if (out.size() >= maxLen) break;
+        if (c < 0x20 || c == '"' || c == '|') out.push_back(' ');
+        else out.push_back((char)c);
+    }
+    return TrimStr(out);
+}
+
+std::wstring SavedServersPath() { return ModDir() + L"twfcvr_servers.txt"; }
+
+struct SavedSrvDef {
+    std::string name;
+    std::string host;
+    std::string addr;
+    int port = 7777;
+};
+
+std::string SanitizeTokenField(const std::string& s, size_t maxLen, bool allowUnderscore = true)
+{
+    std::string out;
+    out.reserve(std::min(s.size(), maxLen));
+    for (unsigned char c : s) {
+        if (out.size() >= maxLen) break;
+        if (isalnum(c) || (allowUnderscore && c == '_')) out.push_back((char)c);
+    }
+    return out;
+}
+
+bool NormalizeServerAddr(const std::string& rawIn, int defaultPort, std::string& outHost, int& outPort, std::string& outAddr)
+{
+    std::string s = TrimStr(rawIn);
+    if (s.empty() || s.size() > 80) return false;
+    int port = (defaultPort >= 1024 && defaultPort <= 65535) ? defaultPort : 7777;
+    std::string host = s;
+    size_t colon = s.rfind(':');
+    if (colon != std::string::npos) {
+        if (s.find(':') != colon) return false;
+        std::string pStr = s.substr(colon + 1);
+        if (pStr.empty() || pStr.size() > 5) return false;
+        for (unsigned char c : pStr) if (!isdigit(c)) return false;
+        int p = atoi(pStr.c_str());
+        if (p < 1024 || p > 65535 || colon == 0) return false;
+        host = s.substr(0, colon);
+        port = p;
+    }
+    host = TrimStr(host);
+    if (host.empty() || host.size() > 63) return false;
+    if (host.front() == '.' || host.back() == '.' || host.front() == '-' || host.back() == '-') return false;
+    if (host.find("..") != std::string::npos) return false;
+    for (unsigned char c : host) {
+        if (!isalnum(c) && c != '.' && c != '-') return false;
+    }
+    char abuf[160];
+    _snprintf_s(abuf, _TRUNCATE, "%s:%d", host.c_str(), port);
+    outHost = host;
+    outPort = port;
+    outAddr = abuf;
+    return true;
+}
+
+void EnsureSavedServersFile()
+{
+    std::wstring p = SavedServersPath();
+    if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return;
+    FILE* f = _wfopen(p.c_str(), L"wb");
+    if (!f) return;
+    static const char kTemplate[] =
+        "# Transformers: War for Cybertron VR - Server List (Saved / Favorites)\r\n"
+        "# Format: Server Name | IP:Port   (or just IP:Port; default UDP port is 7777)\r\n"
+        "# Remove leading '#' to enable an entry:\r\n"
+        "# Friend Radmin VPN | 26.123.45.67:7777\r\n"
+        "# Local LAN Server | 192.168.1.10:7777\r\n";
+    fwrite(kTemplate, 1, sizeof(kTemplate) - 1, f);
+    fclose(f);
+}
+
+std::vector<SavedSrvDef> LoadSavedServers()
+{
+    std::vector<SavedSrvDef> out;
+    FILE* f = _wfopen(SavedServersPath().c_str(), L"rb");
+    if (!f) return out;
+    char line[512];
+    bool firstLine = true;
+    while (fgets(line, sizeof(line), f)) {
+        std::string s = line;
+        if (firstLine) {
+            firstLine = false;
+            if (s.size() >= 3 && (unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF)
+                s.erase(0, 3);
+        }
+        s = TrimStr(s);
+        if (s.empty() || s[0] == '#' || s[0] == ';') continue;
+        std::string label, rawAddr;
+        size_t sep = s.find('|');
+        if (sep != std::string::npos) {
+            label = TrimStr(s.substr(0, sep));
+            rawAddr = TrimStr(s.substr(sep + 1));
+        } else {
+            rawAddr = s;
+        }
+        SavedSrvDef d;
+        if (!NormalizeServerAddr(rawAddr, g_cfg.netGamePort, d.host, d.port, d.addr)) continue;
+        d.name = label.empty() ? d.addr : label;
+        out.push_back(d);
+        if (out.size() >= 64) break;
+    }
+    fclose(f);
+    return out;
+}
+
+void EnsureHostBeaconSocket(bool wantActive)
+{
+    if (!wantActive) {
+        if (g_beaconSock != INVALID_SOCKET) {
+            closesocket(g_beaconSock);
+            g_beaconSock = INVALID_SOCKET;
+            Log("net: host LAN query beacon stopped");
+        }
+        return;
+    }
+    if (g_beaconSock != INVALID_SOCKET) return;
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return;
+    BOOL reuse = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)g_cfg.netQueryPort);
+    addr.sin_addr.s_addr = INADDR_ANY;
+    if (bind(s, (const sockaddr*)&addr, sizeof(addr)) != 0) {
+        Log("net: host LAN beacon bind UDP %d failed (err %d)", g_cfg.netQueryPort, WSAGetLastError());
+        closesocket(s);
+        return;
+    }
+    g_beaconSock = s;
+    Log("net: host LAN query beacon listening on UDP 0.0.0.0:%d", g_cfg.netQueryPort);
+}
+
+void PumpHostBeacon()
+{
+    bool active = false;
+    std::string modeTag, mapPkg, steamName;
+    int maxPlayers = 4, members = 0, peers = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        active = g_hostBeaconActive;
+        modeTag = g_hostModeTag;
+        mapPkg = g_hostMapPkg;
+        maxPlayers = g_hostMaxPlayers;
+        steamName = g_ui.steamName;
+        members = g_ui.members;
+        peers = g_ui.peers;
+    }
+    EnsureHostBeaconSocket(active);
+    if (!active || g_beaconSock == INVALID_SOCKET) return;
+
+    std::string hostName = SanitizeQuotes(steamName, 40);
+    if (hostName.empty()) {
+        char comp[64] = {};
+        DWORD clen = sizeof(comp);
+        if (GetComputerNameA(comp, &clen) && comp[0]) hostName = SanitizeQuotes(comp, 40);
+    }
+    if (hostName.empty()) hostName = "CybertronHost";
+    int players = std::max(1, std::max(members, 1 + peers));
+
+    static DWORD s_rlSec = 0;
+    static int s_rlCnt = 0;
+    DWORD nowSec = GetTickCount() / 1000u;
+    if (nowSec != s_rlSec) { s_rlSec = nowSec; s_rlCnt = 0; }
+
+    for (int i = 0; i < 16; ++i) {
+        char buf[512];
+        sockaddr_in from = {};
+        int flen = sizeof(from);
+        int got = recvfrom(g_beaconSock, buf, sizeof(buf) - 1, 0, (sockaddr*)&from, &flen);
+        if (got <= 0) break;
+        if (ntohs(from.sin_port) < 1024 || from.sin_addr.s_addr == INADDR_BROADCAST) continue;
+        if (++s_rlCnt > 10) continue;
+        buf[got] = 0;
+        if (strncmp(buf, "TWFCVR_Q", 8) != 0) continue;
+        std::string tok;
+        const char* p = buf + 8;
+        while (*p == ' ' || *p == '\t') ++p;
+        while (*p && tok.size() < 32 && (isalnum((unsigned char)*p) || *p == '_' || *p == '-')) tok.push_back(*p++);
+        if (tok.empty()) tok = "0";
+        char reply[512];
+        int rlen = _snprintf_s(reply, _TRUNCATE,
+            "TWFCVR_A tok=%s sid=%u name=\"%s\" mode=%s map=%s players=%d max=%d port=%d",
+            tok.c_str(), g_hostInstanceId, hostName.c_str(),
+            modeTag.empty() ? "SV" : modeTag.c_str(),
+            mapPkg.empty() ? "MP_ESC_BrokenHope_Base_m" : mapPkg.c_str(),
+            players, std::max(1, maxPlayers), g_cfg.netGamePort);
+        if (rlen > 0) sendto(g_beaconSock, reply, rlen, 0, (const sockaddr*)&from, flen);
+    }
+}
+
+struct LanReply {
+    std::string ip;
+    int gamePort = 7777;
+    std::string addr;
+    uint32_t sid = 0;
+    std::string name;
+    std::string mode;
+    std::string map;
+    int players = 1;
+    int maxPlayers = 4;
+    int pingMs = 0;
+};
+
+void RunUnifiedRefresh()
+{
+    EnsureBridgeStarted();
+    std::string bridgeResp;
+    bool bridgeOk = SendBridgeCmd("LIST", bridgeResp, 3500);
+    if (bridgeOk) {
+        ApplyStatusResponse(bridgeResp);
+    } else {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_ui.bridgeOnline = false;
+        g_ui.lobbies.clear();
+    }
+
+    EnsureSavedServersFile();
+    std::vector<SavedSrvDef> saved = LoadSavedServers();
+    std::vector<std::string> savedResolvedIp(saved.size());
+
+    SOCKET ps = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    std::vector<LanReply> lanDedup;
+    std::unordered_map<std::string, LanReply> replyByIpPort;
+    std::unordered_map<std::string, LanReply> replyByIp;
+
+    if (ps != INVALID_SOCKET) {
+        BOOL bcast = TRUE;
+        setsockopt(ps, SOL_SOCKET, SO_BROADCAST, (const char*)&bcast, sizeof(bcast));
+        u_long nb = 1;
+        ioctlsocket(ps, FIONBIO, &nb);
+        sockaddr_in bindAddr = {};
+        bindAddr.sin_family = AF_INET;
+        bindAddr.sin_addr.s_addr = INADDR_ANY;
+        bindAddr.sin_port = 0;
+        bind(ps, (const sockaddr*)&bindAddr, sizeof(bindAddr));
+
+        uint32_t tokNum = GetTickCount() ^ 0x5A3C19u;
+        char qbuf[64];
+        int qlen = _snprintf_s(qbuf, _TRUNCATE, "TWFCVR_Q %u", tokNum);
+        char tokStr[32];
+        _snprintf_s(tokStr, _TRUNCATE, "%u", tokNum);
+
+        auto sendProbe = [&](const in_addr& ipAddr) {
+            sockaddr_in dst = {};
+            dst.sin_family = AF_INET;
+            dst.sin_port = htons((uint16_t)g_cfg.netQueryPort);
+            dst.sin_addr = ipAddr;
+            sendto(ps, qbuf, qlen, 0, (const sockaddr*)&dst, sizeof(dst));
+        };
+
+        DWORD tSent = GetTickCount();
+        in_addr aBcast = {}, aLoop = {};
+        inet_pton(AF_INET, "255.255.255.255", &aBcast);
+        inet_pton(AF_INET, "127.0.0.1", &aLoop);
+        sendProbe(aBcast);
+        sendProbe(aLoop);
+
+        for (size_t i = 0; i < saved.size(); ++i) {
+            in_addr direct = {};
+            if (inet_pton(AF_INET, saved[i].host.c_str(), &direct) == 1) {
+                char ipStr[32] = "";
+                inet_ntop(AF_INET, &direct, ipStr, sizeof(ipStr));
+                savedResolvedIp[i] = ipStr;
+                sendProbe(direct);
+            } else {
+                addrinfo hints = {}, *res = nullptr;
+                hints.ai_family = AF_INET;
+                hints.ai_socktype = SOCK_DGRAM;
+                if (getaddrinfo(saved[i].host.c_str(), nullptr, &hints, &res) == 0 && res) {
+                    const sockaddr_in* sin = (const sockaddr_in*)res->ai_addr;
+                    char ipStr[32] = "";
+                    inet_ntop(AF_INET, &sin->sin_addr, ipStr, sizeof(ipStr));
+                    savedResolvedIp[i] = ipStr;
+                    sendProbe(sin->sin_addr);
+                    freeaddrinfo(res);
+                }
+            }
+        }
+
+        while (GetTickCount() - tSent < 350) {
+            PumpHostBeacon();
+            for (int k = 0; k < 32; ++k) {
+                char rbuf[1024];
+                sockaddr_in from = {};
+                int flen = sizeof(from);
+                int got = recvfrom(ps, rbuf, sizeof(rbuf) - 1, 0, (sockaddr*)&from, &flen);
+                if (got <= 0) break;
+                rbuf[got] = 0;
+                if (strncmp(rbuf, "TWFCVR_A ", 9) != 0) continue;
+                std::string ln(rbuf, got);
+                if (ExtractField(ln, "tok") != tokStr) continue;
+
+                LanReply rep;
+                char ipStr[32] = "";
+                inet_ntop(AF_INET, &from.sin_addr, ipStr, sizeof(ipStr));
+                rep.ip = ipStr;
+                rep.gamePort = atoi(ExtractField(ln, "port").c_str());
+                if (rep.gamePort < 1024 || rep.gamePort > 65535) rep.gamePort = g_cfg.netGamePort;
+                char abuf[64];
+                _snprintf_s(abuf, _TRUNCATE, "%s:%d", rep.ip.c_str(), rep.gamePort);
+                rep.addr = abuf;
+                rep.sid = (uint32_t)strtoul(ExtractField(ln, "sid").c_str(), nullptr, 10);
+                rep.name = SanitizeQuotes(ExtractField(ln, "name"), 48);
+                if (rep.name.empty()) rep.name = rep.addr;
+                rep.mode = SanitizeTokenField(ExtractField(ln, "mode"), 16, false);
+                rep.map = SanitizeTokenField(ExtractField(ln, "map"), 48, true);
+                rep.players = std::max(1, atoi(ExtractField(ln, "players").c_str()));
+                rep.maxPlayers = std::max(rep.players, atoi(ExtractField(ln, "max").c_str()));
+                rep.pingMs = std::max(0, (int)(GetTickCount() - tSent));
+
+                replyByIpPort[rep.addr] = rep;
+                replyByIp[rep.ip] = rep;
+
+                bool replaced = false;
+                for (auto& ex : lanDedup) {
+                    if ((rep.sid != 0 && ex.sid == rep.sid) || ex.addr == rep.addr) {
+                        if (ex.ip == "127.0.0.1" && rep.ip != "127.0.0.1") ex = rep;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced && lanDedup.size() < 64) lanDedup.push_back(rep);
+            }
+            Sleep(10);
+        }
+        closesocket(ps);
+    }
+
+    std::vector<NetServerEntry> merged;
+    int cSteam = 0, cLan = 0, cSaved = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (const auto& lb : g_ui.lobbies) {
+            NetServerEntry e;
+            e.source = kSrvSteam;
+            e.id = "steam:" + std::to_string((unsigned long long)lb.lobbyId);
+            e.name = lb.host.empty() ? "Steam Host" : lb.host;
+            e.mode = lb.mode;
+            e.map = lb.map;
+            e.lobbyId = lb.lobbyId;
+            e.players = lb.members;
+            e.maxPlayers = lb.maxMembers;
+            e.pingMs = -1;
+            e.online = true;
+            e.isLocalSelf = (g_ui.lobbyId != 0 && lb.lobbyId == g_ui.lobbyId);
+            merged.push_back(std::move(e));
+            ++cSteam;
+        }
+        for (const auto& r : lanDedup) {
+            NetServerEntry e;
+            e.source = kSrvLan;
+            e.id = "lan:" + r.addr;
+            e.name = r.name;
+            e.mode = r.mode;
+            e.map = r.map;
+            e.address = r.addr;
+            e.players = r.players;
+            e.maxPlayers = r.maxPlayers;
+            e.pingMs = r.pingMs;
+            e.online = true;
+            e.isLocalSelf = (r.sid != 0 && r.sid == g_hostInstanceId);
+            merged.push_back(std::move(e));
+            ++cLan;
+        }
+        for (size_t i = 0; i < saved.size(); ++i) {
+            const auto& sv = saved[i];
+            NetServerEntry e;
+            e.source = kSrvSaved;
+            e.id = "saved:" + sv.addr;
+            e.address = sv.addr;
+            e.name = sv.name;
+            const LanReply* matched = nullptr;
+            if (!savedResolvedIp[i].empty()) {
+                char key[64];
+                _snprintf_s(key, _TRUNCATE, "%s:%d", savedResolvedIp[i].c_str(), sv.port);
+                auto it = replyByIpPort.find(key);
+                if (it != replyByIpPort.end()) matched = &it->second;
+                else {
+                    auto it2 = replyByIp.find(savedResolvedIp[i]);
+                    if (it2 != replyByIp.end() && it2->second.gamePort == sv.port) matched = &it2->second;
+                }
+            }
+            if (matched) {
+                if (sv.name == sv.addr && !matched->name.empty()) e.name = matched->name;
+                e.mode = matched->mode;
+                e.map = matched->map;
+                e.players = matched->players;
+                e.maxPlayers = matched->maxPlayers;
+                e.pingMs = matched->pingMs;
+                e.online = true;
+                e.isLocalSelf = (matched->sid != 0 && matched->sid == g_hostInstanceId);
+            } else {
+                e.players = 0;
+                e.maxPlayers = 0;
+                e.pingMs = -1;
+                e.online = false;
+            }
+            merged.push_back(std::move(e));
+            ++cSaved;
+        }
+
+        g_ui.servers = std::move(merged);
+        g_ui.countSteam = cSteam;
+        g_ui.countLan = cLan;
+        g_ui.countSaved = cSaved;
+        g_ui.busy = false;
+        wchar_t noteBuf[128];
+        swprintf_s(noteBuf, L"\x041D\x0430\x0439\x0434\x0435\x043D\x043E \x0441\x0435\x0440\x0432\x0435\x0440\x043E\x0432: %d (Steam: %d \x00B7 LAN: %d \x00B7 IP: %d)",
+                   (int)g_ui.servers.size(), cSteam, cLan, cSaved);
+        g_ui.noteRu = noteBuf;
+        swprintf_s(noteBuf, L"Found servers: %d (Steam: %d \x00B7 LAN: %d \x00B7 IP: %d)",
+                   (int)g_ui.servers.size(), cSteam, cLan, cSaved);
+        g_ui.noteEn = noteBuf;
+        g_ui.version++;
+        Log("net: refresh complete total=%d (steam=%d lan=%d saved=%d)",
+            (int)g_ui.servers.size(), cSteam, cLan, cSaved);
+    }
+}
+
+DWORD WINAPI NetThread(LPVOID)
+{
+    WSADATA wsa = {};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    DWORD lastPing = 0;
+    bool ensureTried = false;
+    while (!g_stop) {
+        PumpHostBeacon();
+        std::string req;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (!g_reqQ.empty()) { req = g_reqQ.front(); g_reqQ.pop(); }
+        }
+        DWORD now = GetTickCount();
+        if (req.empty() && now - lastPing < 1500) {
+            bool activeHost = false;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                activeHost = g_hostBeaconActive;
+            }
+            WaitForSingleObject(g_wakeEv, activeHost ? 25 : 200);
+            continue;
+        }
+        if (req == "REFRESH_ALL") {
+            if (!ensureTried) { ensureTried = true; if (EnsureBridgeStarted()) Sleep(250); }
+            RunUnifiedRefresh();
+            lastPing = GetTickCount();
+            continue;
+        }
+        bool bridgeUp = false;
+        if (!req.empty()) {
+            if (!ensureTried) { ensureTried = true; bridgeUp = EnsureBridgeStarted(); if (bridgeUp) Sleep(250); }
+            else bridgeUp = EnsureBridgeStarted();
+        } else if (ensureTried && g_bridgeProc != nullptr) {
+            bridgeUp = EnsureBridgeStarted();
+        }
+        if (!bridgeUp) {
+            if (req.empty()) {
+                lastPing = GetTickCount();
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (g_ui.bridgeOnline) { g_ui.bridgeOnline = false; g_ui.version++; }
+            } else {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g_ui.busy = false;
+                g_ui.bridgeOnline = false;
+                if (req.rfind("HOST ", 0) == 0 || req.rfind("UPDATE ", 0) == 0) {
+                    g_ui.noteRu = L"\x0421\x0435\x0440\x0432\x0435\x0440 \x0437\x0430\x043F\x0443\x0449\x0435\x043D (LAN UDP 7777)";
+                    g_ui.noteEn = L"Server started (LAN UDP 7777)";
+                }
+                g_ui.version++;
+            }
+            continue;
+        }
+        const std::string sendStr = req.empty() ? "PING" : req;
+        std::string resp;
+        bool ok = SendBridgeCmd(sendStr, resp, req.empty() ? 200 : 3500);
+        if (req.empty()) {
+            lastPing = GetTickCount();
+            if (ok) ApplyStatusResponse(resp);
+            else {
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (g_ui.bridgeOnline) { g_ui.bridgeOnline = false; g_ui.version++; }
+            }
+            continue;
+        }
+        if (resp.find("ERR reason=unauthorized") == 0) {
+            if (g_bridgeProc) { CloseHandle(g_bridgeProc); g_bridgeProc = nullptr; }
+            ensureTried = false;
+        }
+        if (!ok) {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_ui.busy = false;
+            g_ui.bridgeOnline = false;
+            g_ui.noteRu = L"Steam Bridge \x043D\x0435 \x043E\x0442\x0432\x0435\x0447\x0430\x0435\x0442 (LAN \x0432\x0441\x0451 \x0440\x0430\x0432\x043D\x043E \x0434\x043E\x0441\x0442\x0443\x043F\x0435\x043D)";
+            g_ui.noteEn = L"Steam Bridge offline (Direct LAN still works)";
+            g_ui.version++;
+            Log("net: bridge cmd \"%s\" timed out", req.c_str());
+            continue;
+        }
+        Log("net: bridge \"%s\" -> %.160s", req.c_str(), resp.c_str());
+        ApplyStatusResponse(resp);
+        if (req.rfind("JOIN ", 0) == 0) {
+            std::string addr = ExtractField(resp, "addr");
+            char expectedTunnel[64];
+            _snprintf_s(expectedTunnel, _TRUNCATE, "127.0.0.1:%d", g_cfg.netTunnelPort);
+            if (resp.rfind("OK ", 0) == 0 && addr == expectedTunnel) {
+                NetSetTcpDriver(true);
+                GfxQueueClientTravel(addr.c_str());
+                std::lock_guard<std::mutex> lk(g_mu);
+                g_ui.busy = false;
+                g_ui.noteRu = L"\x041F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435 \x043A Steam-\x043B\x043E\x0431\x0431\x0438...";
+                g_ui.noteEn = L"Connecting to Steam lobby...";
+                g_ui.version++;
+            } else {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g_ui.busy = false;
+                g_ui.noteRu = L"\x041D\x0435 \x0443\x0434\x0430\x043B\x043E\x0441\x044C \x0432\x043E\x0439\x0442\x0438 \x0432 \x043B\x043E\x0431\x0431\x0438";
+                g_ui.noteEn = L"Failed to join Steam lobby";
+                g_ui.version++;
+            }
+        } else if (req.rfind("HOST ", 0) == 0) {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_ui.busy = false;
+            std::string lid = ExtractField(resp, "lobby");
+            if (!lid.empty() && lid != "0") {
+                g_ui.noteRu = L"Steam-\x043B\x043E\x0431\x0431\x0438 Spacewar \x0441\x043E\x0437\x0434\x0430\x043D\x043E: " + Utf8ToW(lid.c_str());
+                g_ui.noteEn = L"Spacewar Steam lobby live: " + Utf8ToW(lid.c_str());
+            } else {
+                g_ui.noteRu = L"\x0421\x0435\x0440\x0432\x0435\x0440 \x0437\x0430\x043F\x0443\x0449\x0435\x043D (LAN UDP 7777)";
+                g_ui.noteEn = L"Server started (LAN UDP 7777)";
+            }
+            g_ui.version++;
+        } else {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_ui.busy = false;
+            g_ui.version++;
+        }
+    }
+    if (g_beaconSock != INVALID_SOCKET) {
+        closesocket(g_beaconSock);
+        g_beaconSock = INVALID_SOCKET;
+    }
+    WSACleanup();
+    return 0;
+}
+
+void SetConnectedServerAddr(const char* rawAddr)
+{
+    std::string resolved;
+    if (rawAddr && *rawAddr) {
+        std::string s = TrimStr(rawAddr);
+        size_t colon = s.rfind(':');
+        std::string host = (colon != std::string::npos) ? s.substr(0, colon) : s;
+        in_addr direct = {};
+        if (inet_pton(AF_INET, host.c_str(), &direct) == 1) {
+            resolved = host;
+        } else {
+            addrinfo hints = {}, *res = nullptr;
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_DGRAM;
+            if (getaddrinfo(host.c_str(), nullptr, &hints, &res) == 0 && res) {
+                char ipStr[32] = "";
+                inet_ntop(AF_INET, &((const sockaddr_in*)res->ai_addr)->sin_addr, ipStr, sizeof(ipStr));
+                resolved = ipStr;
+                freeaddrinfo(res);
+            }
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_poseMu);
+    g_connectedServerIp = resolved;
+}
+
+struct LanPosePeer {
+    sockaddr_in addr = {};
+    DWORD lastTick = 0;
+    uint64_t boundSenderId = 0;
+};
+
+bool ValidateAndSanitizePosePkt(VrNetPosePkt& p)
+{
+    if (p.magic != kVrPoseMagic || p.version != 1) return false;
+    for (int i = 0; i < 3; ++i) if (!isfinite(p.pawnLoc[i])) return false;
+    if (!isfinite(p.bodyYawRad) || !isfinite(p.standEyeM) || !isfinite(p.crouchFrac)) return false;
+    auto fixQuat = [](float q[4]) -> bool {
+        for (int i = 0; i < 4; ++i) if (!isfinite(q[i])) return false;
+        float n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+        if (n2 < 0.01f || n2 > 4.0f) return false;
+        float inv = 1.0f / sqrtf(n2);
+        for (int i = 0; i < 4; ++i) q[i] *= inv;
+        return true;
+    };
+    if (!fixQuat(p.headQ) || !fixQuat(p.handQ[0]) || !fixQuat(p.handQ[1])) return false;
+    for (int s = 0; s < 2; ++s) {
+        for (int i = 0; i < 3; ++i) {
+            if (!isfinite(p.handFromHeadM[s][i])) return false;
+            p.handFromHeadM[s][i] = std::min(std::max(p.handFromHeadM[s][i], -1.35f), 1.35f);
+        }
+    }
+    p.standEyeM = std::min(std::max(p.standEyeM, 1.35f), 2.00f);
+    p.crouchFrac = std::min(std::max(p.crouchFrac, 0.0f), 0.58f);
+    p.bodyYawRad = remainderf(p.bodyYawRad, 6.2831853f);
+    p.flags &= 0x3Fu;
+    return true;
+}
+
+DWORD WINAPI NetPoseThread(LPVOID)
+{
+    WSADATA wsa = {};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    SOCKET ps = INVALID_SOCKET;
+    bool sockIsHost = false;
+    std::unordered_map<uint64_t, LanPosePeer> lanPeers;
+    DWORD lastSendTick = 0, lastPruneTick = 0;
+    uint16_t txSeq = 0;
+
+    auto reopenSocket = [&](bool asHost) {
+        if (ps != INVALID_SOCKET) { closesocket(ps); ps = INVALID_SOCKET; }
+        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCKET) return;
+        BOOL reuse = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb);
+        sockaddr_in a = {};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = INADDR_ANY;
+        a.sin_port = asHost ? htons((uint16_t)g_cfg.netPosePort) : 0;
+        if (bind(s, (const sockaddr*)&a, sizeof(a)) != 0) {
+            if (asHost) Log("net: pose UDP %d bind failed (err %d), using ephemeral", g_cfg.netPosePort, WSAGetLastError());
+            a.sin_port = 0;
+            bind(s, (const sockaddr*)&a, sizeof(a));
+        } else if (asHost) {
+            Log("net: host VR pose sync listening on UDP 0.0.0.0:%d", g_cfg.netPosePort);
+        }
+        ps = s;
+        sockIsHost = asHost;
+    };
+
+    while (!g_stop) {
+        bool hostActive = false, bridgeOnline = false;
+        std::string role;
+        uint64_t steamId = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            hostActive = g_hostBeaconActive;
+            bridgeOnline = g_ui.bridgeOnline;
+            role = g_ui.role;
+            steamId = g_ui.steamId;
+        }
+        if (ps == INVALID_SOCKET || sockIsHost != hostActive) reopenSocket(hostActive);
+
+        uint64_t myId = steamId;
+        std::string curSrvIp;
+        {
+            std::lock_guard<std::mutex> lk(g_poseMu);
+            if (!myId) myId = g_myPoseSenderId;
+            else g_myPoseSenderId = myId;
+            curSrvIp = g_connectedServerIp;
+        }
+        DWORD now = GetTickCount();
+
+        if (ps != INVALID_SOCKET) {
+            for (int r = 0; r < 32; ++r) {
+                char rbuf[512];
+                sockaddr_in from = {}; int flen = sizeof(from);
+                int got = recvfrom(ps, rbuf, sizeof(rbuf), 0, (sockaddr*)&from, &flen);
+                if (got <= 0) break;
+                if (got != (int)sizeof(VrNetPosePkt)) continue;
+
+                const bool loopOk = (g_allowLoopbackUntil && (int)(g_allowLoopbackUntil - now) > 0);
+                const bool fromBridge = (ntohl(from.sin_addr.s_addr) == INADDR_LOOPBACK &&
+                                         ntohs(from.sin_port) == (uint16_t)g_cfg.netBridgePosePort);
+
+                VrNetPosePkt pkt;
+                memcpy(&pkt, rbuf, sizeof(pkt));
+                if (!ValidateAndSanitizePosePkt(pkt)) continue;
+                if (pkt.senderId == myId && !loopOk) continue;
+
+                if (!hostActive && !fromBridge && !loopOk) {
+                    in_addr srvIn = {};
+                    if (curSrvIp.empty() || inet_pton(AF_INET, curSrvIp.c_str(), &srvIn) != 1 ||
+                        from.sin_addr.s_addr != srvIn.s_addr || ntohs(from.sin_port) != (uint16_t)g_cfg.netPosePort) {
+                        continue;
+                    }
+                }
+                const uint64_t pKey = ((uint64_t)from.sin_addr.s_addr << 16) | (uint64_t)from.sin_port;
+                if (hostActive && !fromBridge && !(loopOk && pkt.senderId == myId)) {
+                    auto pit = lanPeers.find(pKey);
+                    if (pit == lanPeers.end()) {
+                        if (lanPeers.size() >= 16) continue;
+                        bool dupSender = false;
+                        for (const auto& kv : lanPeers) if (kv.second.boundSenderId == pkt.senderId) { dupSender = true; break; }
+                        if (dupSender) continue;
+                        lanPeers.emplace(pKey, LanPosePeer{ from, now, pkt.senderId });
+                    } else {
+                        if (now - pit->second.lastTick < 15) continue;
+                        if (pit->second.boundSenderId != pkt.senderId) continue;
+                        pit->second.lastTick = now;
+                    }
+                }
+                memcpy(rbuf, &pkt, sizeof(pkt));
+
+                {
+                    std::lock_guard<std::mutex> lk(g_poseMu);
+                    auto it = g_remotePoses.find(pkt.senderId);
+                    if (it == g_remotePoses.end() && g_remotePoses.size() >= 16) continue;
+                    auto& ent = g_remotePoses[pkt.senderId];
+                    if (ent.currTick == 0) {
+                        ent.prev = pkt;
+                        ent.prevTick = now;
+                    } else {
+                        ent.prev = ent.curr;
+                        ent.prevTick = ent.currTick;
+                    }
+                    ent.curr = pkt;
+                    ent.currTick = now;
+                    ++g_poseRxCount;
+                    InterlockedExchange(&g_remotePoseCount, (long)g_remotePoses.size());
+                }
+
+                if (loopOk) {
+                    static DWORD lastLoopLog = 0;
+                    if (now - lastLoopLog > 400) {
+                        lastLoopLog = now;
+                        Log("net: iktest loopback RX ok (seq=%u, standEyeM=%.2f, crouch=%.2f)",
+                            pkt.seq, pkt.standEyeM, pkt.crouchFrac);
+                    }
+                }
+
+                if (hostActive && !(loopOk && pkt.senderId == myId)) {
+                    for (const auto& kv : lanPeers) {
+                        if (!fromBridge && kv.first == pKey) continue;
+                        sendto(ps, rbuf, got, 0, (const sockaddr*)&kv.second.addr, sizeof(kv.second.addr));
+                    }
+                    if (!fromBridge && bridgeOnline && role == "HOST") {
+                        sockaddr_in bdst = {};
+                        bdst.sin_family = AF_INET;
+                        bdst.sin_port = htons((uint16_t)g_cfg.netBridgePosePort);
+                        inet_pton(AF_INET, "127.0.0.1", &bdst.sin_addr);
+                        sendto(ps, rbuf, got, 0, (const sockaddr*)&bdst, sizeof(bdst));
+                    }
+                }
+            }
+
+            if (now - lastSendTick >= 40) {
+                lastSendTick = now;
+                VrNetPosePkt sendPkt;
+                bool doSend = false;
+                std::string srvIp;
+                {
+                    std::lock_guard<std::mutex> lk(g_poseMu);
+                    if (g_localPoseFresh && (now - g_localPoseTick) < 250) {
+                        sendPkt = g_localPose;
+                        doSend = true;
+                    }
+                    srvIp = g_connectedServerIp;
+                }
+                if (doSend) {
+                    sendPkt.magic = kVrPoseMagic;
+                    sendPkt.version = 1;
+                    sendPkt.seq = ++txSeq;
+                    sendPkt.senderId = myId;
+                    bool sentAny = false;
+                    if (bridgeOnline && !role.empty() && role != "IDLE") {
+                        sockaddr_in bdst = {};
+                        bdst.sin_family = AF_INET;
+                        bdst.sin_port = htons((uint16_t)g_cfg.netBridgePosePort);
+                        inet_pton(AF_INET, "127.0.0.1", &bdst.sin_addr);
+                        sendto(ps, (const char*)&sendPkt, sizeof(sendPkt), 0, (const sockaddr*)&bdst, sizeof(bdst));
+                        sentAny = true;
+                    }
+                    if (hostActive) {
+                        for (const auto& kv : lanPeers) {
+                            sendto(ps, (const char*)&sendPkt, sizeof(sendPkt), 0, (const sockaddr*)&kv.second.addr, sizeof(kv.second.addr));
+                            sentAny = true;
+                        }
+                    } else if (!srvIp.empty()) {
+                        in_addr ip = {};
+                        if (inet_pton(AF_INET, srvIp.c_str(), &ip) == 1) {
+                            sockaddr_in dst = {};
+                            dst.sin_family = AF_INET;
+                            dst.sin_port = htons((uint16_t)g_cfg.netPosePort);
+                            dst.sin_addr = ip;
+                            sendto(ps, (const char*)&sendPkt, sizeof(sendPkt), 0, (const sockaddr*)&dst, sizeof(dst));
+                            sentAny = true;
+                        }
+                    }
+                    if (sentAny) {
+                        std::lock_guard<std::mutex> lk(g_poseMu);
+                        ++g_poseTxCount;
+                    }
+                }
+            }
+        }
+
+        if (now - lastPruneTick >= 500) {
+            lastPruneTick = now;
+            for (auto it = lanPeers.begin(); it != lanPeers.end();) {
+                if (now - it->second.lastTick > 10000) it = lanPeers.erase(it);
+                else ++it;
+            }
+            std::lock_guard<std::mutex> lk(g_poseMu);
+            for (auto it = g_remotePoses.begin(); it != g_remotePoses.end();) {
+                if (now - it->second.currTick > 2500) it = g_remotePoses.erase(it);
+                else ++it;
+            }
+            InterlockedExchange(&g_remotePoseCount, (long)g_remotePoses.size());
+        }
+        Sleep(10);
+    }
+
+    if (ps != INVALID_SOCKET) closesocket(ps);
+    WSACleanup();
+    return 0;
+}
+
+}  // namespace
+
+void NetMarkVoluntaryLeave(uint32_t durationMs)
+{
+    DWORD until = GetTickCount() + (durationMs ? durationMs : 5000u);
+    if (!until) until = 1;
+    g_voluntaryLeaveUntil = until;
+}
+
+bool NetTcpDriverEnabled() { return g_tcpPatched; }
+
+bool NetSetTcpDriver(bool enable)
+{
+    uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
+    if (!base) return false;
+    auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    if (nt->FileHeader.TimeDateStamp != kExpectedTimestamp) {
+        Log("net: unknown TWFC.exe timestamp %u - TcpNetDriver patch skipped", nt->FileHeader.TimeDateStamp);
+        return false;
+    }
+    uint8_t* p1 = base + kRvaPushListen;
+    uint8_t* p2 = base + kRvaPushPending;
+    uint8_t* p3 = base + kRvaPushNamed;
+    uint8_t* pCharLoad = base + kRvaCharLoadJne;
+    uint32_t origVa = (uint32_t)(uintptr_t)(base + kRvaOrigNetDevStr);
+    uint32_t tcpVa  = (uint32_t)(uintptr_t)kTcpNetDriverW;
+    uint32_t wantVa = enable ? tcpVa : origVa;
+    uint8_t  wantCharJmp = enable ? 0xEBu : 0x75u;
+
+    if (p1[-1] != 0x68 || p2[-1] != 0x68 || p3[-1] != 0x68) {
+        Log("net: unexpected opcode before NetworkDevice push (%02X, %02X, %02X)", p1[-1], p2[-1], p3[-1]);
+        return false;
+    }
+    uint32_t cur1 = *(uint32_t*)p1, cur2 = *(uint32_t*)p2, cur3 = *(uint32_t*)p3;
+    if ((cur1 != origVa && cur1 != tcpVa) || (cur2 != origVa && cur2 != tcpVa) || (cur3 != origVa && cur3 != tcpVa)) {
+        Log("net: unexpected NetworkDevice operands %08X / %08X / %08X (expected %08X)", cur1, cur2, cur3, origVa);
+        return false;
+    }
+    if (pCharLoad[1] != 0x05 || (pCharLoad[0] != 0x75 && pCharLoad[0] != 0xEB)) {
+        Log("net: unexpected CharLoad bytes %02X %02X at RVA 0x%X", pCharLoad[0], pCharLoad[1], kRvaCharLoadJne);
+        return false;
+    }
+    if (cur1 == wantVa && cur2 == wantVa && cur3 == wantVa && pCharLoad[0] == wantCharJmp) {
+        g_tcpPatched = enable;
+        return true;
+    }
+    for (uint8_t* p : { p1, p2, p3 }) {
+        DWORD old = 0;
+        if (!VirtualProtect(p, 4, PAGE_EXECUTE_READWRITE, &old)) return false;
+        *(uint32_t*)p = wantVa;
+        VirtualProtect(p, 4, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), p, 4);
+    }
+    {
+        DWORD old = 0;
+        if (!VirtualProtect(pCharLoad, 2, PAGE_EXECUTE_READWRITE, &old)) return false;
+        pCharLoad[0] = wantCharJmp;
+        VirtualProtect(pCharLoad, 2, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), pCharLoad, 2);
+    }
+    g_tcpPatched = enable;
+    if (enable) EngineDisableNetDownloads();
+    Log("net: NetworkDevice switched to %s (Listen+Pending+Named+CharLoad patched)",
+        enable ? "IpDrv.TcpNetDriver (UDP 7777)" : "engine-ini Demonware");
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_ui.tcpDriver = enable;
+        g_ui.version++;
+    }
+    return true;
+}
+
+void NetStart()
+{
+    EnsureMapLists();
+    InstallDisconnectHook();
+    if (g_cfg.netUseTcpDriver) NetSetTcpDriver(true);
+    g_hostInstanceId = GetCurrentProcessId() ^ GetTickCount();
+    if (!g_hostInstanceId) g_hostInstanceId = 1;
+    {
+        uint64_t rnd = ((uint64_t)GetCurrentProcessId() << 32) ^ (uint64_t)GetTickCount();
+        LARGE_INTEGER qp = {};
+        QueryPerformanceCounter(&qp);
+        rnd ^= (uint64_t)qp.QuadPart;
+        HMODULE adv = LoadLibraryW(L"advapi32.dll");
+        if (adv) {
+            typedef BOOLEAN(WINAPI* RtlGenRandFn)(PVOID, ULONG);
+            auto gen = (RtlGenRandFn)GetProcAddress(adv, "SystemFunction036");
+            if (gen) gen(&rnd, sizeof(rnd));
+            FreeLibrary(adv);
+        }
+        char tbuf[32];
+        _snprintf_s(tbuf, _TRUNCATE, "%016llx", (unsigned long long)rnd);
+        g_bridgeToken = tbuf;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_poseMu);
+        g_myPoseSenderId = ((uint64_t)GetCurrentProcessId() << 32) | (uint64_t)(GetTickCount() ^ 0xA519B3C7u);
+        if (!g_myPoseSenderId) g_myPoseSenderId = 1;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_ui.appId = (uint32_t)g_cfg.netSteamAppId;
+        g_ui.tcpDriver = g_tcpPatched;
+        g_ui.role = "IDLE";
+    }
+    if (!g_wakeEv) g_wakeEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_thread) g_thread = CreateThread(nullptr, 0, NetThread, nullptr, 0, nullptr);
+    if (!g_poseThread) g_poseThread = CreateThread(nullptr, 0, NetPoseThread, nullptr, 0, nullptr);
+}
+
+void NetShutdown()
+{
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_hostBeaconActive = false;
+    }
+    SetConnectedServerAddr("");
+    g_stop = true;
+    if (g_wakeEv) SetEvent(g_wakeEv);
+    if (g_bridgeProc) {
+        std::string resp;
+        SendBridgeCmd("QUIT", resp, 150);
+        if (WaitForSingleObject(g_bridgeProc, 600) == WAIT_TIMEOUT) TerminateProcess(g_bridgeProc, 0);
+        CloseHandle(g_bridgeProc);
+        g_bridgeProc = nullptr;
+    }
+    if (g_thread) { WaitForSingleObject(g_thread, 800); CloseHandle(g_thread); g_thread = nullptr; }
+    if (g_poseThread) { WaitForSingleObject(g_poseThread, 800); CloseHandle(g_poseThread); g_poseThread = nullptr; }
+    if (g_wakeEv) { CloseHandle(g_wakeEv); g_wakeEv = nullptr; }
+}
+
+NetUiState NetGetUiState()
+{
+    int gm = LiveGameNetMode();
+    std::lock_guard<std::mutex> lk(g_mu);
+    NetUiState st = g_ui;
+    st.tcpDriver = g_tcpPatched;
+    st.gameNetMode = gm;
+    return st;
+}
+
+uint32_t NetUiVersion()
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_ui.version;
+}
+
+void NetUiStepMode(int dir)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_ui.selMode = (g_ui.selMode + kModeCount + (dir >= 0 ? 1 : -1)) % kModeCount;
+    g_ui.selMap = 0;
+    g_ui.version++;
+}
+
+void NetUiStepMap(int dir)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    int cnt = 0;
+    MapListForMode(g_ui.selMode, cnt);
+    if (cnt > 0) g_ui.selMap = (g_ui.selMap + cnt + (dir >= 0 ? 1 : -1)) % cnt;
+    g_ui.version++;
+}
+
+void NetUiStepLobby(int dir)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_ui.lobbies.empty()) { g_ui.selLobby = 0; return; }
+    int n = (int)g_ui.lobbies.size();
+    g_ui.selLobby = (g_ui.selLobby + n + (dir >= 0 ? 1 : -1)) % n;
+    g_ui.version++;
+}
+
+void NetUiHost()
+{
+    int mode = 0, map = 0;
+    {
+        int sm = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            sm = std::max(0, std::min(g_ui.selMode, kModeCount - 1));
+        }
+        if (kModes[sm].listen && InListenMpMap()) {
+            Log("net: Host while already hosting a listen match - applying new mode/map in place");
+            NetUiUpdateServer();
+            return;
+        }
+    }
+    std::string url;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        mode = std::max(0, std::min(g_ui.selMode, kModeCount - 1));
+        map = g_ui.selMap;
+        url = BuildTravelUrl(mode, map);
+        g_ui.busy = true;
+        g_ui.noteRu = L"\x0417\x0430\x043F\x0443\x0441\x043A \x043A\x0430\x0440\x0442\x044B...";
+        g_ui.noteEn = L"Launching map...";
+        g_ui.version++;
+    }
+    const ModeDef& md = kModes[mode];
+    int cnt = 0;
+    const MapDef* maps = MapListForMode(mode, cnt);
+    int mi = std::max(0, std::min(map, cnt - 1));
+    if (md.listen) {
+        NetSetTcpDriver(true);
+        SetConnectedServerAddr("");
+    }
+    Log("net: hosting \"%s\"", url.c_str());
+    GfxQueueClientTravel(url.c_str());
+    if (md.listen) {
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_hostBeaconActive = true;
+            g_hostModeTag = md.tag;
+            g_hostMapPkg = maps[mi].pkg;
+            g_hostMaxPlayers = md.maxPlayers;
+            g_hostTravelUrl = url;
+        }
+        char cmd[192];
+        _snprintf_s(cmd, _TRUNCATE, "HOST %s %s %d", md.tag, maps[mi].pkg, md.maxPlayers);
+        QueueBridgeReq(cmd);
+    } else {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_hostBeaconActive = false;
+        g_hostTravelUrl.clear();
+        g_ui.busy = false;
+        g_ui.noteRu = L"\x0417\x0430\x043F\x0443\x0449\x0435\x043D\x0430 \x0441\x043E\x043B\x043E-\x042D\x0441\x043A\x0430\x043B\x0430\x0446\x0438\x044F";
+        g_ui.noteEn = L"Solo Escalation started";
+        g_ui.version++;
+    }
+}
+
+bool NetIsHostingServer()
+{
+    int gm = LiveGameNetMode();
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_hostBeaconActive || g_ui.role == "HOST" || gm == 2;
+}
+
+std::string NetGetCurrentHostUrl()
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_hostTravelUrl;
+}
+
+void NetUiUpdateServer()
+{
+    int mode = 0, map = 0;
+    bool inListenWorld = InListenMpMap();
+    bool hasLobby = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        mode = std::max(0, std::min(g_ui.selMode, kModeCount - 1));
+        map = g_ui.selMap;
+        hasLobby = (g_ui.role == "HOST" && g_ui.lobbyId != 0);
+    }
+    if (!kModes[mode].listen) {
+        NetUiHost();
+        return;
+    }
+    const ModeDef& md = kModes[mode];
+    int cnt = 0;
+    const MapDef* maps = MapListForMode(mode, cnt);
+    int mi = std::max(0, std::min(map, cnt - 1));
+    std::string url = BuildTravelUrl(mode, map);
+    NetSetTcpDriver(true);
+    SetConnectedServerAddr("");
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_hostBeaconActive = true;
+        g_hostModeTag = md.tag;
+        g_hostMapPkg = maps[mi].pkg;
+        g_hostMaxPlayers = md.maxPlayers;
+        g_hostTravelUrl = url;
+        g_ui.busy = true;
+        g_ui.noteRu = L"\x041E\x0431\x043D\x043E\x0432\x043B\x0435\x043D\x0438\x0435 \x0441\x0435\x0440\x0432\x0435\x0440\x0430: " +
+                      std::wstring(md.ru) + L" \x00B7 " + maps[mi].ru;
+        g_ui.noteEn = L"Updating server: " + std::wstring(md.en) + L" \x00B7 " + maps[mi].en;
+        g_ui.version++;
+    }
+    char cmd[192];
+    _snprintf_s(cmd, _TRUNCATE, "%s %s %s %d", hasLobby ? "UPDATE" : "HOST", md.tag, maps[mi].pkg, md.maxPlayers);
+    QueueBridgeReq(cmd);
+    if (inListenWorld) {
+        Log("net: ServerTravel \"%s\" (in-place %s)", url.c_str(), hasLobby ? "UPDATE" : "HOST");
+        GfxQueueServerTravel(url.c_str());
+    } else {
+        Log("net: hosting update ClientTravel \"%s\"", url.c_str());
+        GfxQueueClientTravel(url.c_str());
+    }
+}
+
+void NetUiRefreshServers()
+{
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_ui.busy = true;
+        g_ui.noteRu = L"\x041F\x043E\x0438\x0441\x043A \x0441\x0435\x0440\x0432\x0435\x0440\x043E\x0432 (Steam / LAN / IP)...";
+        g_ui.noteEn = L"Scanning servers (Steam / LAN / IP)...";
+        g_ui.version++;
+    }
+    QueueBridgeReq("REFRESH_ALL");
+}
+
+void NetUiRefreshLobbies() { NetUiRefreshServers(); }
+
+void NetUiSetServerFilter(int filter)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_ui.serverFilter = std::max(0, std::min(filter, 3));
+    g_ui.version++;
+}
+
+static bool ConnectServerEntryLocked(const NetServerEntry& srv)
+{
+    if (srv.source == kSrvSteam) {
+        if (srv.isLocalSelf) {
+            g_ui.noteRu = L"\x0412\x044B \x0443\x0436\x0435 \x0445\x043E\x0441\x0442 \x044D\x0442\x043E\x0433\x043E Steam-\x043B\x043E\x0431\x0431\x0438";
+            g_ui.noteEn = L"You are already hosting this Steam lobby";
+            g_ui.version++;
+            return false;
+        }
+        g_ui.busy = true;
+        g_ui.noteRu = L"\x0412\x0445\x043E\x0434 \x0432 Steam-\x043B\x043E\x0431\x0431\x0438: " + Utf8ToW(srv.name.c_str());
+        g_ui.noteEn = L"Joining Steam lobby: " + Utf8ToW(srv.name.c_str());
+        g_ui.version++;
+        uint64_t lid = srv.lobbyId;
+        NetSetTcpDriver(true);
+        SetConnectedServerAddr("");
+        char cmd[64];
+        _snprintf_s(cmd, _TRUNCATE, "JOIN %llu", (unsigned long long)lid);
+        QueueBridgeReq(cmd);
+        Log("net: connecting Steam server id=%s lobby=%llu name=\"%s\"", srv.id.c_str(), (unsigned long long)lid, srv.name.c_str());
+        return true;
+    }
+    std::string host, addr;
+    int port = 7777;
+    if (!NormalizeServerAddr(srv.address, g_cfg.netGamePort, host, port, addr)) {
+        g_ui.noteRu = L"\x041D\x0435\x043A\x043E\x0440\x0440\x0435\x043A\x0442\x043D\x044B\x0439 \x0430\x0434\x0440\x0435\x0441 \x0441\x0435\x0440\x0432\x0435\x0440\x0430";
+        g_ui.noteEn = L"Rejected unsafe or invalid server address";
+        g_ui.version++;
+        Log("net: security: blocked connect to invalid addr \"%s\"", srv.address.c_str());
+        return false;
+    }
+    g_ui.noteRu = L"\x041F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435: " + Utf8ToW(srv.name.c_str()) + L" (" + Utf8ToW(addr.c_str()) + L")";
+    g_ui.noteEn = L"Connecting: " + Utf8ToW(srv.name.c_str()) + L" (" + Utf8ToW(addr.c_str()) + L")";
+    g_ui.version++;
+    NetSetTcpDriver(true);
+    SetConnectedServerAddr(addr.c_str());
+    GfxQueueClientTravel(addr.c_str());
+    Log("net: connecting server id=%s addr=%s name=\"%s\"", srv.id.c_str(), addr.c_str(), srv.name.c_str());
+    return true;
+}
+
+bool NetUiConnectServer(const std::string& serverId)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    for (const auto& s : g_ui.servers)
+        if (s.id == serverId) return ConnectServerEntryLocked(s);
+    return false;
+}
+
+bool NetUiConnectServerFiltered(int filteredIdx)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    int k = 0;
+    for (const auto& s : g_ui.servers) {
+        if (g_ui.serverFilter == 1 && s.source != kSrvSteam) continue;
+        if (g_ui.serverFilter == 2 && s.source != kSrvLan) continue;
+        if (g_ui.serverFilter == 3 && s.source != kSrvSaved) continue;
+        if (k == filteredIdx) return ConnectServerEntryLocked(s);
+        ++k;
+    }
+    return false;
+}
+
+bool NetUiAddSavedServer(const std::string& rawAddr, const std::string& rawName)
+{
+    std::string host, addr;
+    int port = 7777;
+    if (!NormalizeServerAddr(rawAddr, g_cfg.netGamePort, host, port, addr)) return false;
+    EnsureSavedServersFile();
+    auto existing = LoadSavedServers();
+    for (const auto& e : existing) {
+        if (_stricmp(e.addr.c_str(), addr.c_str()) == 0) {
+            NetUiRefreshServers();
+            return true;
+        }
+    }
+    std::string nm = SanitizeQuotes(rawName, 48);
+    if (nm.empty()) nm = addr;
+    FILE* f = _wfopen(SavedServersPath().c_str(), L"ab");
+    if (!f) return false;
+    fprintf(f, "%s | %s\r\n", nm.c_str(), addr.c_str());
+    fclose(f);
+    Log("net: added saved server \"%s | %s\"", nm.c_str(), addr.c_str());
+    NetUiRefreshServers();
+    return true;
+}
+
+void NetUiJoinLobby()
+{
+    uint64_t lid = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g_ui.lobbies.empty() || g_ui.selLobby < 0 || g_ui.selLobby >= (int)g_ui.lobbies.size()) {
+            g_ui.noteRu = L"\x0421\x043F\x0438\x0441\x043E\x043A \x043B\x043E\x0431\x0431\x0438 \x043F\x0443\x0441\x0442";
+            g_ui.noteEn = L"Lobby list empty - refresh first";
+            g_ui.version++;
+            return;
+        }
+        lid = g_ui.lobbies[g_ui.selLobby].lobbyId;
+        g_ui.busy = true;
+        g_ui.noteRu = L"\x0412\x0445\x043E\x0434 \x0432 Steam-\x043B\x043E\x0431\x0431\x0438...";
+        g_ui.noteEn = L"Joining Steam lobby...";
+        g_ui.version++;
+    }
+    NetSetTcpDriver(true);
+    char cmd[64];
+    _snprintf_s(cmd, _TRUNCATE, "JOIN %llu", (unsigned long long)lid);
+    QueueBridgeReq(cmd);
+}
+
+void NetUiInvite()
+{
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_ui.lobbyId) {
+            g_ui.noteRu = L"\x0421\x043D\x0430\x0447\x0430\x043B\x0430 \x0441\x043E\x0437\x0434\x0430\x0439\x0442\x0435 \x043B\x043E\x0431\x0431\x0438";
+            g_ui.noteEn = L"Create a Steam lobby first";
+            g_ui.version++;
+            return;
+        }
+        g_ui.noteRu = L"\x041E\x0442\x043A\x0440\x044B\x0442\x0438\x0435 \x043E\x0432\x0435\x0440\x043B\x0435\x044F \x043F\x0440\x0438\x0433\x043B\x0430\x0448\x0435\x043D\x0438\x0439 Steam...";
+        g_ui.noteEn = L"Opening Steam invite overlay...";
+        g_ui.version++;
+    }
+    QueueBridgeReq("INVITE");
+}
+
+void NetUiDirectJoin()
+{
+    std::string host, addr;
+    int port = 7777;
+    const char* raw = g_cfg.netDirectAddr[0] ? g_cfg.netDirectAddr : "127.0.0.1:7777";
+    if (!NormalizeServerAddr(raw, g_cfg.netGamePort, host, port, addr)) {
+        Log("net: security: blocked invalid NetDirectAddr \"%s\"", raw);
+        return;
+    }
+    NetSetTcpDriver(true);
+    SetConnectedServerAddr(addr.c_str());
+    GfxQueueClientTravel(addr.c_str());
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_ui.noteRu = L"\x041F\x0440\x044F\x043C\x043E\x0435 \x043F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435: " + Utf8ToW(addr.c_str());
+    g_ui.noteEn = L"Direct connect: " + Utf8ToW(addr.c_str());
+    g_ui.version++;
+}
+
+void NetUiLeave()
+{
+    g_voluntaryLeaveUntil = GetTickCount() + 6000;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_hostBeaconActive = false;
+        g_hostTravelUrl.clear();
+        g_ui.noteRu = L"\x0412\x044B\x0445\x043E\x0434 \x0432 \x0433\x043B\x0430\x0432\x043D\x043E\x0435 \x043C\x0435\x043D\x044E...";
+        g_ui.noteEn = L"Returning to Main Menu...";
+        g_ui.version++;
+    }
+    SetConnectedServerAddr("");
+    QueueBridgeReq("LEAVE");
+    GfxQueueClientTravel("UI_FrontEnd_m");
+}
+
+std::wstring NetModeLabel(int modeIdx, bool en)
+{
+    int m = std::max(0, std::min(modeIdx, kModeCount - 1));
+    return en ? kModes[m].en : kModes[m].ru;
+}
+
+std::wstring NetMapLabel(int modeIdx, int mapIdx, bool en)
+{
+    int cnt = 0;
+    const MapDef* maps = MapListForMode(modeIdx, cnt);
+    int mi = std::max(0, std::min(mapIdx, cnt - 1));
+    return en ? maps[mi].en : maps[mi].ru;
+}
+
+std::wstring NetFormatServerModeMap(const std::string& modeTag, const std::string& mapPkg, const std::string& fallbackAddr, bool en)
+{
+    std::wstring mLabel;
+    if (!modeTag.empty()) {
+        for (int i = 0; i < kModeCount; ++i) {
+            if (!_stricmp(modeTag.c_str(), kModes[i].tag)) {
+                mLabel = en ? kModes[i].en : kModes[i].ru;
+                break;
+            }
+        }
+        if (mLabel.empty()) mLabel = Utf8ToW(modeTag.c_str());
+    }
+    std::wstring mapLabel;
+    if (!mapPkg.empty()) {
+        auto findIn = [&](const MapDef* arr, size_t n) {
+            for (size_t i = 0; i < n; ++i)
+                if (!_stricmp(mapPkg.c_str(), arr[i].pkg)) { mapLabel = en ? arr[i].en : arr[i].ru; return true; }
+            return false;
+        };
+        if (!findIn(kEscMapsAll, sizeof(kEscMapsAll) / sizeof(kEscMapsAll[0])) &&
+            !findIn(kCoopMapsAll, sizeof(kCoopMapsAll) / sizeof(kCoopMapsAll[0])) &&
+            !findIn(kPvpMapsAll, sizeof(kPvpMapsAll) / sizeof(kPvpMapsAll[0])))
+            mapLabel = Utf8ToW(mapPkg.c_str());
+    }
+    if (!mLabel.empty() && !mapLabel.empty()) return mLabel + L" \x00B7 " + mapLabel;
+    if (!mapLabel.empty()) return mapLabel;
+    if (!mLabel.empty()) return mLabel;
+    if (!fallbackAddr.empty()) return Utf8ToW(fallbackAddr.c_str());
+    return en ? L"Direct IP" : L"\x041F\x0440\x044F\x043C\x043E\x0439 IP";
+}
+
+void NetPublishLocalVRPose(const VrNetPosePkt& pkt)
+{
+    std::lock_guard<std::mutex> lk(g_poseMu);
+    g_localPose = pkt;
+    g_localPoseTick = GetTickCount();
+    g_localPoseFresh = true;
+}
+
+bool NetHasRemotePoses() { return InterlockedCompareExchange(&g_remotePoseCount, 0, 0) > 0; }
+
+int NetGetRemotePoses(NetRemotePose* out, int maxCount)
+{
+    if (!out || maxCount <= 0) return 0;
+    DWORD now = GetTickCount();
+    std::lock_guard<std::mutex> lk(g_poseMu);
+    int n = 0;
+    for (const auto& kv : g_remotePoses) {
+        if (now - kv.second.currTick > 2500) continue;
+        if (n >= maxCount) break;
+        out[n++] = kv.second;
+    }
+    return n;
+}
+
+int NetRemoteIkSimMode() { return (int)InterlockedCompareExchange(&g_ikSimMode, 0, 0); }
+
+void NetHandleCommand(const char* args)
+{
+    while (args && (*args == ' ' || *args == '\t')) args++;
+    if (!args || !*args || !_stricmp(args, "status")) {
+        NetUiState st = NetGetUiState();
+        Log("net: tcp=%d netMode=%d bridge=%d appId=%u user=\"%s\" (%llu) role=%s lobby=%llu mem=%d/%d peers=%d tx=%llu rx=%llu",
+            st.tcpDriver ? 1 : 0, st.gameNetMode, st.bridgeOnline ? 1 : 0, st.appId,
+            st.steamName.c_str(), (unsigned long long)st.steamId, st.role.c_str(),
+            (unsigned long long)st.lobbyId, st.members, st.maxMembers, st.peers,
+            (unsigned long long)st.txPkts, (unsigned long long)st.rxPkts);
+        return;
+    }
+    if (!_strnicmp(args, "tcp ", 4)) { NetSetTcpDriver(atoi(args + 4) != 0); return; }
+    if (!_stricmp(args, "tab")) { VRDebugMenu("tab 4"); return; }
+    if (!_stricmp(args, "servers")) { VRDebugNetView(0); NetUiRefreshServers(); return; }
+    if (!_stricmp(args, "hostview")) { VRDebugNetView(1); return; }
+    if (!_stricmp(args, "myserver")) { VRDebugNetView(2); return; }
+    if (!_stricmp(args, "leave")) { NetUiLeave(); return; }
+    if (!_stricmp(args, "refresh")) { NetUiRefreshServers(); return; }
+    if (!_strnicmp(args, "filter ", 7)) {
+        const char* f = args + 7;
+        while (*f == ' ') ++f;
+        int fi = !_stricmp(f, "steam") ? 1 : !_stricmp(f, "lan") ? 2 : (!_stricmp(f, "ip") || !_stricmp(f, "saved")) ? 3 : 0;
+        NetUiSetServerFilter(fi);
+        Log("net: server filter -> %d (%s)", fi, f);
+        return;
+    }
+    if (!_strnicmp(args, "connect ", 8)) {
+        int idx = atoi(args + 8);
+        bool ok = NetUiConnectServerFiltered(idx);
+        Log("net: connect filtered[%d] -> %d", idx, ok ? 1 : 0);
+        return;
+    }
+    if (!_strnicmp(args, "srv ", 4)) {
+        const char* sub = args + 4;
+        while (*sub == ' ') ++sub;
+        if (!_stricmp(sub, "list")) {
+            NetUiState st = NetGetUiState();
+            Log("net: srv list count=%d (steam=%d lan=%d saved=%d)",
+                (int)st.servers.size(), st.countSteam, st.countLan, st.countSaved);
+            for (size_t i = 0; i < st.servers.size(); ++i) {
+                const auto& s = st.servers[i];
+                Log("net: server[%d] id=%s name=\"%s\" mode=%s map=%s addr=%s players=%d/%d ping=%d online=%d",
+                    (int)i, s.id.c_str(), s.name.c_str(), s.mode.c_str(), s.map.c_str(),
+                    s.address.c_str(), s.players, s.maxPlayers, s.pingMs, s.online ? 1 : 0);
+            }
+            return;
+        }
+        if (!_strnicmp(sub, "add ", 4)) {
+            const char* rest = sub + 4;
+            while (*rest == ' ') ++rest;
+            std::string s = rest, addr, name;
+            size_t sp = s.find_first_of(" \t");
+            if (sp == std::string::npos) { addr = s; name = s; }
+            else { addr = s.substr(0, sp); name = TrimStr(s.substr(sp + 1)); }
+            NetUiAddSavedServer(addr, name);
+            return;
+        }
+        return;
+    }
+    if (!_strnicmp(args, "host ", 5) || !_strnicmp(args, "serverupdate ", 13)) {
+        const bool isUpd = !_strnicmp(args, "serverupdate ", 13);
+        const char* pArgs = args + (isUpd ? 13 : 5);
+        char mTok[32] = "", mapTok[64] = "";
+        sscanf_s(pArgs, "%31s %63s", mTok, (unsigned)sizeof(mTok), mapTok, (unsigned)sizeof(mapTok));
+        int modeIdx = -1;
+        for (int i = 0; i < kModeCount; i++) {
+            if (!_stricmp(mTok, kModes[i].shortKey) || !_stricmp(mTok, kModes[i].tag)) { modeIdx = i; break; }
+        }
+        if (modeIdx < 0) { Log("net: unknown mode '%s'", mTok); return; }
+        int cnt = 0, mapIdx = 0;
+        const MapDef* maps = MapListForMode(modeIdx, cnt);
+        if (mapTok[0]) {
+            for (int i = 0; i < cnt; i++) {
+                if (!_stricmp(mapTok, maps[i].shortKey) || !_stricmp(mapTok, maps[i].pkg)) { mapIdx = i; break; }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_ui.selMode = modeIdx;
+            g_ui.selMap = mapIdx;
+        }
+        if (isUpd) NetUiUpdateServer();
+        else NetUiHost();
+        return;
+    }
+    if (!_stricmp(args, "ikstatus")) {
+        DWORD now = GetTickCount();
+        std::lock_guard<std::mutex> lk(g_poseMu);
+        Log("net: ikstatus senderId=%llu tx=%llu rx=%llu remotes=%d sim=%ld",
+            (unsigned long long)g_myPoseSenderId, (unsigned long long)g_poseTxCount,
+            (unsigned long long)g_poseRxCount, (int)g_remotePoses.size(), g_ikSimMode);
+        for (const auto& kv : g_remotePoses) {
+            const auto& p = kv.second.curr;
+            Log("net:   remote %llu seq=%u age=%lums name=%08X eye=%.2f crouch=%.2f",
+                (unsigned long long)p.senderId, p.seq, now - kv.second.currTick,
+                p.nameHash, p.standEyeM, p.crouchFrac);
+        }
+        return;
+    }
+    if (!_stricmp(args, "iktest")) {
+        VrNetPosePkt tp = {};
+        tp.magic = kVrPoseMagic;
+        tp.version = 1;
+        tp.flags = kVrPoseHeadOk | kVrPoseLeftOk | kVrPoseRightOk;
+        tp.seq = 777;
+        {
+            std::lock_guard<std::mutex> lk(g_poseMu);
+            tp.senderId = g_myPoseSenderId ? g_myPoseSenderId : 1ULL;
+        }
+        tp.standEyeM = 1.72f;
+        tp.crouchFrac = 0.25f;
+        tp.headQ[3] = tp.handQ[0][3] = tp.handQ[1][3] = 1.0f;
+        g_allowLoopbackUntil = GetTickCount() + 1500;
+        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s != INVALID_SOCKET) {
+            sockaddr_in dst = {};
+            dst.sin_family = AF_INET;
+            dst.sin_port = htons((uint16_t)g_cfg.netPosePort);
+            inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr);
+            sendto(s, (const char*)&tp, sizeof(tp), 0, (const sockaddr*)&dst, sizeof(dst));
+            closesocket(s);
+        }
+        Log("net: iktest sent VrNetPosePkt (%zu bytes) -> 127.0.0.1:%d", sizeof(tp), g_cfg.netPosePort);
+        return;
+    }
+    if (!_strnicmp(args, "iksim ", 6)) {
+        const char* sm = args + 6;
+        while (*sm == ' ') ++sm;
+        long m = !_stricmp(sm, "wave") ? 1 : !_stricmp(sm, "crouch") ? 2 : !_stricmp(sm, "tall") ? 3 : 0;
+        InterlockedExchange(&g_ikSimMode, m);
+        Log("net: iksim -> %ld (%s)", m, sm);
+        return;
+    }
+    if (!_stricmp(args, "sectest")) {
+        std::string h, a; int pt = 0;
+        bool u1 = !NormalizeServerAddr("127.0.0.1?Game=Evil:7777", 7777, h, pt, a);
+        bool u2 = !NormalizeServerAddr("evil.com/x:7777", 7777, h, pt, a);
+        bool u3 = !NormalizeServerAddr("127.0.0.1:53", 7777, h, pt, a);
+        bool u4 = !NormalizeServerAddr("../a:7777", 7777, h, pt, a);
+        bool u5 = NormalizeServerAddr("127.0.0.1:7777", 7777, h, pt, a) && NormalizeServerAddr("26.123.45.67:7777", 7777, h, pt, a);
+        bool urlOk = u1 && u2 && u3 && u4 && u5;
+
+        VrNetPosePkt badNaN = {};
+        badNaN.magic = kVrPoseMagic; badNaN.version = 1;
+        badNaN.headQ[3] = badNaN.handQ[0][3] = badNaN.handQ[1][3] = 1.0f;
+        badNaN.pawnLoc[0] = NAN;
+        bool p1 = !ValidateAndSanitizePosePkt(badNaN);
+
+        VrNetPosePkt badZeroQ = {};
+        badZeroQ.magic = kVrPoseMagic; badZeroQ.version = 1;
+        bool p2 = !ValidateAndSanitizePosePkt(badZeroQ);
+
+        VrNetPosePkt bigP = {};
+        bigP.magic = kVrPoseMagic; bigP.version = 1;
+        bigP.headQ[3] = bigP.handQ[0][3] = bigP.handQ[1][3] = 1.0f;
+        bigP.standEyeM = 99.0f;
+        bigP.handFromHeadM[0][0] = 50.0f;
+        bool p3 = ValidateAndSanitizePosePkt(bigP) && fabsf(bigP.standEyeM - 2.00f) < 1e-4f && fabsf(bigP.handFromHeadM[0][0] - 1.35f) < 1e-4f;
+        bool poseOk = p1 && p2 && p3;
+
+        bool dlOk = EngineDisableNetDownloads();
+        Log("net: sectest url=%d pose=%d netdl=%d", urlOk ? 1 : 0, poseOk ? 1 : 0, dlOk ? 1 : 0);
+        if (urlOk && poseOk && dlOk) Log("net: sectest ALL PASS");
+        return;
+    }
+    if (!_strnicmp(args, "join ", 5)) {
+        const char* addrRaw = args + 5;
+        while (*addrRaw == ' ') addrRaw++;
+        std::string h, addr; int pt = 0;
+        if (NormalizeServerAddr(addrRaw, g_cfg.netGamePort, h, pt, addr)) {
+            NetSetTcpDriver(true);
+            SetConnectedServerAddr(addr.c_str());
+            GfxQueueClientTravel(addr.c_str());
+        } else {
+            Log("net: security: blocked invalid join addr \"%s\"", addrRaw);
+        }
+        return;
+    }
+    if (!_strnicmp(args, "steam ", 6)) {
+        const char* sub = args + 6;
+        while (*sub == ' ') sub++;
+        if (!_stricmp(sub, "list")) NetUiRefreshLobbies();
+        else if (!_stricmp(sub, "leave")) QueueBridgeReq("LEAVE");
+        else if (!_stricmp(sub, "ping")) QueueBridgeReq("PING");
+        else if (!_stricmp(sub, "selftest")) QueueBridgeReq("SELFTEST");
+        return;
+    }
+    Log("net: unknown mp command '%s'", args);
+}

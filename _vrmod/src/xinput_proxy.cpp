@@ -1,5 +1,6 @@
 // xinput1_3.dll proxy: forwards to the system XInput and merges in VR controller input.
 #include "common.h"
+#include "net.h"
 #include <math.h>
 
 typedef DWORD(WINAPI* PFN_GetState)(DWORD, XINPUT_STATE*);
@@ -107,8 +108,9 @@ static void RouteTurning(DWORD user, XINPUT_STATE* st)
     if (CameraOwnsTurning()) {
         st->Gamepad.sThumbRX = 0;
         st->Gamepad.sThumbRY = 0;
-        // a boosting car (left trigger) steers with the right stick only, not towards the controller rotation
-        if (st->Gamepad.bLeftTrigger > 30 && IKPawnIsVehicle())
+        // Non-tank vehicles steer toward LEFT controller ONLY while boosting (LT),
+        // while normal driving follows HEAD gaze without firing sideways dragging the vehicle.
+        if (IKPawnIsVehicle() && !IKVehicleIsTank() && st->Gamepad.bLeftTrigger > 30)
             st->Gamepad.sThumbRX = (SHORT)(CameraVehicleSteer() * 32767.0f);
     }
     // walk where the head looks: rotate the left stick by the head-vs-aim yaw (stick x = right, y = forward)
@@ -126,7 +128,11 @@ static DWORD GetStateImpl(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
     LoadReal();
     DWORD r = fn ? fn(user, st) : ERROR_DEVICE_NOT_CONNECTED;
     if (MergeVR(user, st, r == ERROR_SUCCESS)) r = ERROR_SUCCESS;
-    if (r == ERROR_SUCCESS) RouteTurning(user, st);
+    if (r == ERROR_SUCCESS) {
+        if (user == 0 && !CameraInGameplay() && (st->Gamepad.wButtons & XINPUT_GAMEPAD_A))
+            NetMarkVoluntaryLeave(5000);
+        RouteTurning(user, st);
+    }
     return r;
 }
 

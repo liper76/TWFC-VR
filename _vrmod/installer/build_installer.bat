@@ -14,6 +14,7 @@ rem the controller layout pictures (also kept in _vrmod\docs for the README)
 "%STAGE%\ControlsImage.exe" "%HERE%..\docs" "%HERE%..\docs\controllers_photo.png" || exit /b 1
 
 copy /y "%HERE%..\build\xinput1_3.dll" "%STAGE%\xinput1_3.dll" >nul || exit /b 1
+copy /y "%HERE%..\build\twfcvr_steam_bridge.exe" "%STAGE%\twfcvr_steam_bridge.exe" >nul || exit /b 1
 copy /y "%HERE%..\..\_vrmod_tools\openxr\Win32\bin\openxr_loader.dll" "%STAGE%\openxr_loader.dll" >nul || exit /b 1
 copy /y "%GAME%BinariesVR\D3D9.dll" "%STAGE%\D3D9.dll" >nul || exit /b 1
 copy /y "%GAME%BinariesVR\dgVoodoo.conf" "%STAGE%\dgVoodoo.conf" >nul || exit /b 1
@@ -23,8 +24,8 @@ copy /y "%GAME%VR mod - instructions.txt" "%STAGE%\readme_en.txt" >nul || exit /
 copy /y /b "%GAME%VR-*.txt" "%STAGE%\readme_ru.txt" >nul || exit /b 1
 
 set R=
-for %%f in (xinput1_3.dll openxr_loader.dll D3D9.dll dgVoodoo.conf launch_en.bat launch_ru.bat readme_en.txt readme_ru.txt) do call set R=%%R%% /resource:"%STAGE%\%%f",%%f
-set R=%R% /resource:"%HERE%..\docs\controls_en.png",controls_en.png /resource:"%HERE%..\docs\controls_ru.png",controls_ru.png
+for %%f in (xinput1_3.dll twfcvr_steam_bridge.exe openxr_loader.dll D3D9.dll dgVoodoo.conf launch_en.bat launch_ru.bat readme_en.txt readme_ru.txt) do call set R=%%R%% /resource:"%STAGE%\%%f",%%f
+set R=%R% /resource:"%HERE%..\docs\controls_en.png",controls_en.png /resource:"%HERE%..\docs\controls_ru.png",controls_ru.png /resource:"%HERE%..\docs\wfc_cybertron.jpg",wfc_cybertron.jpg
 "%CSC%" /nologo /codepage:65001 /target:winexe /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll %R% /out:"%HERE%..\dist\TWFC-VR-Setup.exe" "%HERE%Installer.cs" || exit /b 1
 rem the same setup for the Steam version (always writes BinariesVR\steam_appid.txt, no version warning)
 "%CSC%" /nologo /codepage:65001 /target:winexe /optimize+ /define:STEAM /r:System.Windows.Forms.dll /r:System.Drawing.dll %R% /out:"%HERE%..\dist\TWFC-VR-Setup-Steam.exe" "%HERE%Installer.cs" || exit /b 1

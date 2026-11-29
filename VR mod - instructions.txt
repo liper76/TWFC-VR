@@ -215,12 +215,43 @@ PHYSICAL CONTROLS (new)
     "R Grip", "L Stick" (left stick click), "Trigger" / "L Trigger". [HUD] ButtonHints=0 - as in the game.
   While the headset is on, the game gets no mouse and keyboard (a mouse bumped by accident does not turn
     the view; BlockMouseKeyboard=0 in [Input] - turn this off).
-  The sniper zoom (left trigger with a sniper rifle) is shown in a lens above the barrel.
   In vehicle form the camera is third person by default (VehicleCamera=1, ChaseDistance / ChaseHeight);
-    VehicleCamera=0 - from the cockpit (VehicleEyeHeight / VehicleEyeForward).
+    VehicleCamera=0 - from the cockpit (VehicleEyeHeight / VehicleEyeForward, with vehicle+character profiles).
   Video movies, in-engine cutscenes and menus are on the virtual screen ([VR] Cutscenes3D=1 - cutscenes in 3D
-    around you). So are scripted walks where the game's camera follows the characters (the start of Prison Break);
-    the right stick turns the view there (in place, like in gameplay).
+    around you). CutsceneMode=0 (auto) / 1 (1st-person at pawn eyes) / 2 (3rd-person game camera); CutsceneExitGlide=1
+    glides smoothly back into the robot's visor. MotionBlur=0 and DisableDof=1 keep VR stereo sharp.
+    Hold any face button (A/B/X/Y for SkipHold=0.6 s) to skip intro/story Bink videos (loading screens are never skipped).
+
+NEW VR BODY, PHYSICS, UI & MULTIPLAYER FEATURES
+  Game Menus & VR Settings (5 Tabs):
+    - Point either controller's laser at the main menu / pause screen and pull the trigger to click (right stick scrolls).
+    - A docked "VR SETTINGS | SERVERS / CO-OP" bar sits above the menu screen for one-click access.
+    - 5 tabs: MAIN (with Comfort/Standard presets, CutsceneMode, MotionBlur/DOF), BODY & HANDS, COMBAT & HUD, CONTROLS,
+      and ONLINE (Server Browser, Host, My Server).
+  Forearm Smartwatch & Holo-Arc Weapon Wheel:
+    - Look at your off-hand forearm to reveal the Cybertronian smartwatch (WristMenu=1): live HP bar, cutscene mode
+      badge, and two glowing touch hexes for Ability 1 (RB) and Ability 2 (LB). Approaching the watch auto-holsters
+      your gun hand so you can tap directly.
+    - Hold B (0.35 s) to open the holographic curved fan-arc weapon selector (HoloWeaponSelect=1; 0 = classic ring)
+      with WFC weapon silhouettes.
+  Prompts, Subtitles, Audio & Damage Vignette:
+    - RU & EN button prompts are rewritten to VR controls/gestures with floating SDF gesture icon badges (PromptIcons=1).
+    - Post-HUD subtitles are captured on a separate layer and scaled cleanly (SubtitleLayer=1, SubtitleScale=1.35)
+      without altering the floating HUD panel itself.
+    - Peripheral red damage vignette flashes on hits and pulses below 40% HP (DamageVignette=1).
+    - Synthesized UI & interaction sounds play on menus, wheel, watch, grenades and props (UISound=1, UISoundVolume=0.7).
+  Boneworks/Bonelab Body & Physics:
+    - Full VRIK legs with alternating foot stepping, 3-bone spine, IRL + right-stick crouch (StickCrouch=1), narrow
+      single-player hitbox & telescopic crouch capsule (TightWallApproach=1), Bonelab sprint via stick double-flick /
+      hold / arm-swing (BonelabSprint=1), crouch-jump & landing knee-spring (PhysLocomotion=1), physical hand climbing
+      and auto-mantling on ledges (PhysClimb=1), and 3D hand/weapon wall & self-body collisions (HandCollision=1).
+    - Physical VR weapon recoil (RecoilScale=1.0, damped two-handed) paired with weapon/hit haptics & XInput rumble.
+    - Physical melee using native engine damage, PhysX prop/pickup/ragdoll grab & throw, and chest-spread transform
+      gesture (squeeze both grips at chest & spread apart; TransformGesture=1; left stick click still works).
+  Multiplayer & Escalation (ONLINE Tab) [WARNING: MULTIPLAYER HAS NOT BEEN TESTED]:
+    - Play all 10 WFC modes (Co-op Campaign, Competitive Co-op, Escalation, TDM, DM, Conquest, Code of Power,
+      Countdown to Extinction, Power Struggle) via Steam Spacewar P2P (twfcvr_steam_bridge.exe) or LAN / Direct IP,
+      with live remote VR arm IK and compatibility with flat-screen players.
   Interface markers (where to go, names over allies, target lock) are drawn right in the 3D view
     ([HUD] MarkersInEyes); translucent ability effects and text (hints, "reloading") are not - the text stays
     on the panel. The panel with health, abilities and weapon is as before.
@@ -243,9 +274,9 @@ IF THE HEADSET SHOWS THE FLAT GAME OR THE VR VERSION DOES NOT START
   OpenXR loader diagnostics to BinariesVR\twfcvr.log.
 - Do not run the game as administrator: then Windows' OpenXR loader ignores the runtime the mod picks.
 - Steam version: start "Launch VR.bat" (not the game from the Steam library) with Steam running. Because Steam's DRM
-  wrapper limits the process to 2 GB virtual memory, the mod automatically caps render size to 1800x1800 and the
-  texture pool to 384 MB to avoid out-of-memory crashes (especially with Meta Quest Link). If the game still starts
-  without VR or crashes, send BinariesVR\twfcvr.log.
+  wrapper limits the process to 2 GB virtual memory, the mod automatically enables CPU PhysX (DisablePhysXHardware=1),
+  skips unused CUDA/DDraw probes, caps render size to 1600-1800 and the texture pool to 180 MB (tightening automatically
+  if needed) to avoid out-of-memory crashes. If the game still starts without VR or crashes, send BinariesVR\twfcvr.log.
 
 NOT DONE YET
 - Turning off camera shake, HUD markers in the world.

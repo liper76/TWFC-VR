@@ -2,18 +2,619 @@
 // Lines: "press <A|B|X|Y|START|BACK|LB|RB|LS|RS|UP|DOWN|LEFT|RIGHT|LT|RT> <ms>", "stick <LX|LY|RX|RY> <-1..1> <ms>", "wait <ms>",
 // "pad <LX> <LY> <RX> <RY> <LT 0..1> <RT 0..1> <ms>"
 #include "common.h"
+#include "net.h"
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
+#include <math.h>
 #include <vector>
 #include <intrin.h>
 #include "MinHook.h"
 #include <tlhelp32.h>
 #include <string>
 #include <algorithm>
+#include <deque>
 
 static std::mutex g_dbgMutex;
 static XINPUT_GAMEPAD g_dbgPad;
 static bool g_dbgActive;
+
+// ---- Lightweight QPC per-phase frame-time profiler (zero cost when off; debug `perflog <sec> [csv]`) ----
+volatile long g_perfActive = 0;
+struct PerfFrameRow {
+    double timeS;
+    double totalMs;
+    double phaseMs[kPerfCount];
+};
+static std::mutex g_perfMutex;
+static std::vector<PerfFrameRow> g_perfRows;
+static double g_perfAccumUs[kPerfCount];
+static LARGE_INTEGER g_perfFreq, g_perfStart, g_perfLastFrame;
+static double g_perfDurS = 0.0;
+static std::string g_perfCsvPath;
+
+static void PerfFlushLocked()
+{
+    g_perfActive = 0;
+    if (g_perfRows.empty()) {
+        Log("perf: finished (0 frames recorded)");
+        return;
+    }
+    static const char* const kNames[kPerfCount] = {
+        "view", "weapons", "pull_gren", "ui", "gfx", "body", "eye0", "eye1", "xr_wait", "xr_end"
+    };
+    FILE* f = fopen(g_perfCsvPath.c_str(), "w");
+    if (f) {
+        fprintf(f, "frame,time_s,total_ms,view_ms,weapons_ms,pull_gren_ms,ui_ms,gfx_ms,body_ms,eye0_ms,eye1_ms,xr_wait_ms,xr_end_ms,hitch\n");
+        for (size_t i = 0; i < g_perfRows.size(); ++i) {
+            const auto& r = g_perfRows[i];
+            fprintf(f, "%zu,%.4f,%.3f", i, r.timeS, r.totalMs);
+            for (int p = 0; p < kPerfCount; ++p) fprintf(f, ",%.3f", r.phaseMs[p]);
+            fprintf(f, ",%d\n", r.totalMs > 11.11 ? 1 : 0);
+        }
+        fclose(f);
+    }
+    std::vector<double> totals;
+    totals.reserve(g_perfRows.size());
+    double sumTot = 0.0, maxTot = 0.0;
+    int hitches11 = 0, hitches16 = 0;
+    double pSum[kPerfCount] = {}, pMax[kPerfCount] = {};
+    for (const auto& r : g_perfRows) {
+        if (r.totalMs > 0.0) {
+            totals.push_back(r.totalMs);
+            sumTot += r.totalMs;
+            if (r.totalMs > maxTot) maxTot = r.totalMs;
+            if (r.totalMs > 11.11) hitches11++;
+            if (r.totalMs > 16.67) hitches16++;
+        }
+        for (int p = 0; p < kPerfCount; ++p) {
+            pSum[p] += r.phaseMs[p];
+            if (r.phaseMs[p] > pMax[p]) pMax[p] = r.phaseMs[p];
+        }
+    }
+    std::sort(totals.begin(), totals.end());
+    auto pct = [&](double q) -> double {
+        if (totals.empty()) return 0.0;
+        return totals[(size_t)(q * (double)(totals.size() - 1))];
+    };
+    double avgTot = totals.empty() ? 0.0 : sumTot / (double)totals.size();
+    Log("perf: %zu frames -> %s | avg %.2f ms, p50 %.2f, p95 %.2f, p99 %.2f, max %.2f ms | >11.1ms: %d, >16.7ms: %d",
+        g_perfRows.size(), g_perfCsvPath.c_str(), avgTot, pct(0.50), pct(0.95), pct(0.99), maxTot, hitches11, hitches16);
+    char buf[512] = "";
+    int len = 0;
+    const double nf = (double)g_perfRows.size();
+    for (int p = 0; p < kPerfCount; ++p)
+        len += sprintf_s(buf + len, sizeof buf - len, "%s%s=%.2f(max %.2f)", p ? ", " : "", kNames[p], pSum[p] / nf, pMax[p]);
+    Log("perf: phases avg(max) ms: %s", buf);
+    g_perfRows.clear();
+}
+
+void PerfBegin(float seconds, const char* csvPath)
+{
+    std::lock_guard<std::mutex> lock(g_perfMutex);
+    if (seconds <= 0.0f) {
+        if (g_perfActive) PerfFlushLocked();
+        return;
+    }
+    QueryPerformanceFrequency(&g_perfFreq);
+    QueryPerformanceCounter(&g_perfStart);
+    g_perfLastFrame.QuadPart = 0;
+    memset(g_perfAccumUs, 0, sizeof g_perfAccumUs);
+    g_perfRows.clear();
+    g_perfRows.reserve((size_t)(seconds * 150.0f) + 64);
+    g_perfDurS = (double)seconds;
+    if (csvPath && *csvPath) {
+        g_perfCsvPath = csvPath;
+    } else {
+        std::wstring wp = ModDir() + L"twfcvr_perf.csv";
+        char mb[MAX_PATH * 2] = {};
+        WideCharToMultiByte(CP_ACP, 0, wp.c_str(), -1, mb, (int)sizeof(mb), nullptr, nullptr);
+        g_perfCsvPath = mb;
+    }
+    g_perfActive = 1;
+    Log("perf: recording %.1f s -> %s", seconds, g_perfCsvPath.c_str());
+}
+
+void PerfAddUs(PerfPhase phase, double us)
+{
+    if (!g_perfActive || phase < 0 || phase >= kPerfCount) return;
+    std::lock_guard<std::mutex> lock(g_perfMutex);
+    if (!g_perfActive) return;
+    g_perfAccumUs[phase] += us;
+}
+
+void PerfEndFrame()
+{
+    if (!g_perfActive) return;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    std::lock_guard<std::mutex> lock(g_perfMutex);
+    if (!g_perfActive || !g_perfFreq.QuadPart) return;
+    double elapsedS = (now.QuadPart - g_perfStart.QuadPart) / (double)g_perfFreq.QuadPart;
+    double totMs = g_perfLastFrame.QuadPart ? (now.QuadPart - g_perfLastFrame.QuadPart) * 1000.0 / (double)g_perfFreq.QuadPart : 0.0;
+    g_perfLastFrame = now;
+    PerfFrameRow row = {};
+    row.timeS = elapsedS;
+    row.totalMs = totMs;
+    for (int p = 0; p < kPerfCount; ++p) {
+        row.phaseMs[p] = g_perfAccumUs[p] * 0.001;
+        g_perfAccumUs[p] = 0.0;
+    }
+    g_perfRows.push_back(row);
+    if (elapsedS >= g_perfDurS) PerfFlushLocked();
+}
+
+// ---- Engine inspection, stereoaudit, probe hooks, and game-thread test queue ----
+static uintptr_t ParseAddr(const char* s)
+{
+    if (!s) return 0;
+    if (!_strnicmp(s, "exe+", 4)) return (uintptr_t)GetModuleHandleW(nullptr) + (uintptr_t)strtoul(s + 4, nullptr, 16);
+    if (!_strnicmp(s, "0x", 2)) s += 2;
+    return (uintptr_t)strtoul(s, nullptr, 16);
+}
+
+static bool DbgSubCI(const char* hay, const char* needle)
+{
+    if (!needle || !*needle) return true;
+    if (!hay || !*hay) return false;
+    size_t nl = strlen(needle);
+    for (const char* p = hay; *p; ++p) if (!_strnicmp(p, needle, nl)) return true;
+    return false;
+}
+
+static void StereoAuditDump()
+{
+    uintptr_t lpCls = FindObject("Engine.LocalPlayer");
+    int ppChainOff = PropOffset("Engine.LocalPlayer.PlayerPostProcess");
+    int curPPOff = PropOffset("Engine.LocalPlayer.CurrentPPInfo");
+    int ovPPOff = PropOffset("Engine.LocalPlayer.bOverridePostProcessSettings");
+    int mbOnOff = PropOffset("Engine.PostProcessVolume.PostProcessSettings.bEnableMotionBlur");
+    int mbAmtOff = PropOffset("Engine.PostProcessVolume.PostProcessSettings.MotionBlur_Amount");
+    int dofOnOff = PropOffset("Engine.PostProcessVolume.PostProcessSettings.bEnableDOF");
+    int bloomOnOff = PropOffset("Engine.PostProcessVolume.PostProcessSettings.bEnableBloom");
+    int effArrOff = PropOffset("Engine.PostProcessChain.Effects");
+    uint32_t showMask = 0;
+    int showOff = PropOffset("Engine.PostProcessEffect.bShowInGame", &showMask);
+    Log("stereoaudit: LP.PlayerPostProcess +%X, CurrentPPInfo +%X, bOverride +%X | PPSettings mbOn +%X mbAmt +%X dof +%X bloom +%X | Chain.Effects +%X bShow +%X/%X",
+        ppChainOff, curPPOff, ovPPOff, mbOnOff, mbAmtOff, dofOnOff, bloomOnOff, effArrOff, showOff, showMask);
+    if (!lpCls || ppChainOff < 0) return;
+    for (uint32_t i = 0, n = ObjCount(); i < n; ++i) {
+        uintptr_t o = ObjAt(i);
+        if (!o || !IsA(o, lpCls)) continue;
+        char on[128] = "";
+        ObjName(o, on, sizeof on);
+        if (!strncmp(on, "Default__", 9)) continue;
+        uintptr_t chain = ReadU32(o + ppChainOff);
+        char cn[160] = "-";
+        if (chain) ObjPath(chain, cn, sizeof cn);
+        Log("stereoaudit: LocalPlayer %08X (%s) chain=%08X (%s)", (unsigned)o, on, (unsigned)chain, cn);
+        if (chain && effArrOff >= 0) {
+            uint32_t data = ReadU32(chain + effArrOff), cnt = ReadU32(chain + effArrOff + 4);
+            for (uint32_t k = 0; k < cnt && k < 24 && data; ++k) {
+                uintptr_t e = ReadU32(data + k * 4);
+                if (!e) continue;
+                char en[160] = "", ec[64] = "";
+                ObjPath(e, en, sizeof en);
+                ObjName(ObjClass(e), ec, sizeof ec);
+                int sh = (showOff >= 0 && showMask) ? ((ReadU32(e + showOff) & showMask) ? 1 : 0) : -1;
+                Log("stereoaudit:   effect[%u] %s (%s) bShowInGame=%d", k, en, ec, sh);
+            }
+        }
+    }
+}
+
+static void NearActors(float radiusM, const char* filter, int maxOut)
+{
+    uintptr_t pawn = (uintptr_t)IKPawn();
+    if (!pawn) {
+        void* pc = GamePlayerController();
+        if (pc) pawn = ReadU32((uintptr_t)pc + 0x1C8);
+    }
+    Vec3f origin = {};
+    if (!pawn || !ReadActorLocation((void*)pawn, origin)) {
+        Log("near: no player pawn");
+        return;
+    }
+    bool includeStatic = filter && filter[0] == '*';
+    const char* fstr = includeStatic ? filter + 1 : (filter ? filter : "");
+    float maxUU = (radiusM > 0 ? radiusM : 30.0f) * g_cfg.worldScale;
+    float maxSq = maxUU * maxUU;
+
+    uintptr_t world = ReadU32(0x12B10A9C);
+    if (!world) { Log("near: no GWorld"); return; }
+    uintptr_t levelsData = ReadU32(world + 0x34);
+    uint32_t levelNum = ReadU32(world + 0x38);
+    struct Entry { float d; uintptr_t a; Vec3f loc; char cls[64]; char name[96]; };
+    std::vector<Entry> found;
+    for (uint32_t li = 0; li < levelNum && li < 64 && levelsData; ++li) {
+        uintptr_t lv = ReadU32(levelsData + li * 4);
+        if (!lv) continue;
+        uintptr_t actData = ReadU32(lv + 0x28);
+        uint32_t actNum = ReadU32(lv + 0x2C);
+        for (uint32_t ai = 0; ai < actNum && ai < 25000 && actData; ++ai) {
+            uintptr_t a = ReadU32(actData + ai * 4);
+            if (!a || a == pawn || !IsLiveObject(a)) continue;
+            if (!includeStatic && (ReadU32(a + 0x78) & 1u)) continue;   // skip bStatic unless *
+            Vec3f loc = {};
+            if (!ReadMem(a + 0xD8, &loc, sizeof loc)) continue;
+            float dx = loc.x - origin.x, dy = loc.y - origin.y, dz = loc.z - origin.z;
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 > maxSq) continue;
+            Entry e = {};
+            e.d = sqrtf(d2);
+            e.a = a;
+            e.loc = loc;
+            ObjName(ObjClass(a), e.cls, sizeof e.cls);
+            ObjName(a, e.name, sizeof e.name);
+            if (fstr[0] && !DbgSubCI(e.cls, fstr) && !DbgSubCI(e.name, fstr)) continue;
+            found.push_back(e);
+        }
+    }
+    std::sort(found.begin(), found.end(), [](const Entry& x, const Entry& y) { return x.d < y.d; });
+    Log("near: %zu actor(s) within %.1f m of pawn %08X (%.0f %.0f %.0f):",
+        found.size(), radiusM > 0 ? radiusM : 30.0f, (unsigned)pawn, origin.x, origin.y, origin.z);
+    for (size_t i = 0; i < found.size() && (int)i < maxOut; ++i) {
+        const auto& e = found[i];
+        Log("  %5.1f m  %08X  %-28s  %s  (%.0f %.0f %.0f)", e.d / g_cfg.worldScale, (unsigned)e.a, e.cls, e.name, e.loc.x, e.loc.y, e.loc.z);
+    }
+}
+
+static void ListObjs(const char* clsName, int maxOut)
+{
+    uintptr_t cls = FindObject(clsName);
+    if (!cls) { Log("objs: class '%s' not found", clsName); return; }
+    int shown = 0, total = 0;
+    for (uint32_t i = 0, n = ObjCount(); i < n; ++i) {
+        uintptr_t o = ObjAt(i);
+        if (!o || !IsA(o, cls)) continue;
+        total++;
+        if (shown < maxOut) {
+            char p[256] = "?";
+            ObjPath(o, p, sizeof p);
+            Log("  %08X  %s", (unsigned)o, p);
+            shown++;
+        }
+    }
+    Log("objs: %d total of %s (shown %d)", total, clsName, shown);
+}
+
+static void GrepObjs(const char* sub, int maxOut)
+{
+    int shown = 0, total = 0;
+    for (uint32_t i = 0, n = ObjCount(); i < n; ++i) {
+        uintptr_t o = ObjAt(i);
+        if (!o) continue;
+        char p[256] = "";
+        if (!ObjPath(o, p, sizeof p) || !DbgSubCI(p, sub)) continue;
+        total++;
+        if (shown < maxOut) {
+            char cn[64] = "?";
+            ObjName(ObjClass(o), cn, sizeof cn);
+            Log("  %08X  %-24s  %s", (unsigned)o, cn, p);
+            shown++;
+        }
+    }
+    Log("grep '%s': %d matches (shown %d)", sub, total, shown);
+}
+
+static void WhatAt(uintptr_t addr, int count)
+{
+    if (count <= 0) count = 1;
+    for (int i = 0; i < count && i < 32; ++i) {
+        uintptr_t a = count == 1 ? addr : ReadU32(addr + i * 4);
+        if (IsLiveObject(a)) {
+            char cn[64] = "?", p[256] = "?";
+            ObjName(ObjClass(a), cn, sizeof cn);
+            ObjPath(a, p, sizeof p);
+            Log("what +%02X -> %08X [%s] %s", i * 4, (unsigned)a, cn, p);
+        } else {
+            Log("what +%02X -> %08X (not live UObject)", i * 4, (unsigned)a);
+        }
+    }
+}
+
+static void StateDump()
+{
+    uintptr_t pc = (uintptr_t)GamePlayerController();
+    uintptr_t pawn = (uintptr_t)IKPawn();
+    if (!pawn && pc) pawn = ReadU32(pc + 0x1C8);
+    char pcP[160] = "-", pawnP[160] = "-", pawnC[64] = "-";
+    if (pc) ObjPath(pc, pcP, sizeof pcP);
+    if (pawn) { ObjPath(pawn, pawnP, sizeof pawnP); ObjName(ObjClass(pawn), pawnC, sizeof pawnC); }
+    Vec3f loc = {};
+    int rot[3] = {};
+    float hp = 0;
+    if (pawn) {
+        ReadActorLocation((void*)pawn, loc);
+        ReadActorRotation((void*)pawn, rot);
+        int oHp = PropOffset("Engine.Pawn.Health");
+        if (oHp < 0) oHp = 0x35C;
+        ReadMem(pawn + oHp, &hp, 4);
+    }
+    Log("state: ready=%d objs=%u PC=%08X (%s) Pawn=%08X [%s] (%s) pos=(%.1f %.1f %.1f) yaw=%.1f hp=%.1f netMode=%d",
+        EngineReady() ? 1 : 0, ObjCount(), (unsigned)pc, pcP, (unsigned)pawn, pawnC, pawnP,
+        loc.x, loc.y, loc.z, rot[1] * 360.0f / 65536.0f, hp,
+        pawn ? EngineWorldNetMode(pawn) : (pc ? EngineWorldNetMode(pc) : 0));
+}
+
+// ---- Runtime __thiscall function probe hooks (`probe <hex> <nargs 0..4> [calls]`, `probes`, `unprobe`) ----
+struct ProbeSlot { void* at; void* orig; int nargs; volatile long left; volatile long hits; };
+static ProbeSlot g_probe[4];
+
+static void ProbeLog(int s, uintptr_t ecx, const uintptr_t* a, int n, uintptr_t ret)
+{
+    InterlockedIncrement(&g_probe[s].hits);
+    if (InterlockedDecrement(&g_probe[s].left) < 0) return;
+    char cb[128] = "";
+    if (IsLiveObject(ecx)) ObjName(ecx, cb, sizeof cb);
+    char ab[256] = "";
+    int len = 0;
+    for (int i = 0; i < n; ++i) {
+        char on[64] = "";
+        if (IsLiveObject(a[i])) ObjName(a[i], on, sizeof on);
+        len += sprintf_s(ab + len, sizeof ab - len, " a%d=%08X%s%s", i, (unsigned)a[i], on[0] ? ":" : "", on);
+    }
+    Log("probe[%d] %p this=%08X(%s)%s -> %08X", s, g_probe[s].at, (unsigned)ecx, cb, ab, (unsigned)ret);
+}
+
+typedef uintptr_t(__thiscall* PFn0)(uintptr_t);
+typedef uintptr_t(__thiscall* PFn1)(uintptr_t, uintptr_t);
+typedef uintptr_t(__thiscall* PFn2)(uintptr_t, uintptr_t, uintptr_t);
+typedef uintptr_t(__thiscall* PFn3)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+typedef uintptr_t(__thiscall* PFn4)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+template <int S> uintptr_t __fastcall PH0(uintptr_t c, uintptr_t) { uintptr_t r = ((PFn0)g_probe[S].orig)(c); ProbeLog(S, c, nullptr, 0, r); return r; }
+template <int S> uintptr_t __fastcall PH1(uintptr_t c, uintptr_t, uintptr_t a1) { uintptr_t r = ((PFn1)g_probe[S].orig)(c, a1); uintptr_t a[] = { a1 }; ProbeLog(S, c, a, 1, r); return r; }
+template <int S> uintptr_t __fastcall PH2(uintptr_t c, uintptr_t, uintptr_t a1, uintptr_t a2) { uintptr_t r = ((PFn2)g_probe[S].orig)(c, a1, a2); uintptr_t a[] = { a1, a2 }; ProbeLog(S, c, a, 2, r); return r; }
+template <int S> uintptr_t __fastcall PH3(uintptr_t c, uintptr_t, uintptr_t a1, uintptr_t a2, uintptr_t a3) { uintptr_t r = ((PFn3)g_probe[S].orig)(c, a1, a2, a3); uintptr_t a[] = { a1, a2, a3 }; ProbeLog(S, c, a, 3, r); return r; }
+template <int S> uintptr_t __fastcall PH4(uintptr_t c, uintptr_t, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4) { uintptr_t r = ((PFn4)g_probe[S].orig)(c, a1, a2, a3, a4); uintptr_t a[] = { a1, a2, a3, a4 }; ProbeLog(S, c, a, 4, r); return r; }
+template <int S> static void* ProbeHookFn(int n) { void* h[] = { (void*)PH0<S>, (void*)PH1<S>, (void*)PH2<S>, (void*)PH3<S>, (void*)PH4<S> }; return h[n]; }
+
+static void ProbeSet(uintptr_t at, int n, int calls)
+{
+    if (n < 0 || n > 4 || at < 0x10901000 || at >= 0x11948000) {
+        Log("probe: %08X / %d args invalid (must be TWFC.exe .text, 0..4 args)", (unsigned)at, n);
+        return;
+    }
+    for (int s = 0; s < 4; ++s) {
+        if (g_probe[s].at == (void*)at) { g_probe[s].left = calls; Log("probe[%d]: %08X re-armed (%d calls)", s, (unsigned)at, calls); return; }
+    }
+    for (int s = 0; s < 4; ++s) {
+        if (g_probe[s].at) continue;
+        void* hk = s == 0 ? ProbeHookFn<0>(n) : s == 1 ? ProbeHookFn<1>(n) : s == 2 ? ProbeHookFn<2>(n) : ProbeHookFn<3>(n);
+        g_probe[s] = { nullptr, nullptr, n, calls, 0 };
+        if (MH_CreateHook((void*)at, hk, &g_probe[s].orig) != MH_OK || MH_EnableHook((void*)at) != MH_OK) {
+            Log("probe: hooking %08X FAILED", (unsigned)at);
+            return;
+        }
+        g_probe[s].at = (void*)at;
+        Log("probe[%d]: %08X hooked (%d args, %d calls)", s, (unsigned)at, n, calls);
+        return;
+    }
+    Log("probe: all 4 slots in use (run unprobe)");
+}
+
+static void ProbeList()
+{
+    int active = 0;
+    for (int s = 0; s < 4; ++s) {
+        if (!g_probe[s].at) continue;
+        active++;
+        Log("probes: [%d] %p nargs=%d hits=%ld left=%ld", s, g_probe[s].at, g_probe[s].nargs, g_probe[s].hits, g_probe[s].left);
+    }
+    if (!active) Log("probes: none active");
+}
+
+static void ProbeOffAll()
+{
+    for (auto& p : g_probe) if (p.at) { p.left = 0; MH_DisableHook(p.at); MH_RemoveHook(p.at); p = {}; }
+    Log("probe: all removed");
+}
+
+// ---- Game-thread command queue (for safe UObject::ProcessEvent / PhysX / travel / collision tests) ----
+static std::mutex g_gtMu;
+static std::deque<std::string> g_gtQueue;
+
+static void QueueGameThread(const char* line)
+{
+    std::lock_guard<std::mutex> lk(g_gtMu);
+    g_gtQueue.push_back(line);
+}
+
+static void RunGameThreadCmd(const std::string& line)
+{
+    const char* s = line.c_str();
+    char a[160] = "", b[160] = "";
+    float f1 = 0, f2 = 0;
+    uintptr_t pc = (uintptr_t)GamePlayerController();
+    uintptr_t pawn = (uintptr_t)IKPawn();
+    if (!pawn && pc) pawn = ReadU32(pc + 0x1C8);
+
+    if (!strncmp(s, "console ", 8) && s[8]) {
+        bool ok = EngineConsoleCommand(pc, s + 8);
+        Log("gt: console '%s' -> ok=%d", s + 8, ok ? 1 : 0);
+    } else if (sscanf_s(s, "switchlevel %159s", a, 160u) == 1) {
+        bool ok = EngineSwitchLevel(pc, a);
+        Log("gt: switchlevel '%s' -> ok=%d", a, ok ? 1 : 0);
+    } else if (sscanf_s(s, "servertravel %159s", a, 160u) == 1) {
+        bool ok = EngineServerTravel(pc, a);
+        Log("gt: servertravel '%s' -> ok=%d", a, ok ? 1 : 0);
+    } else if (sscanf_s(s, "clienttravel %159s", a, 160u) == 1) {
+        bool ok = EngineClientTravel(pc, a);
+        Log("gt: clienttravel '%s' -> ok=%d", a, ok ? 1 : 0);
+    } else if (sscanf_s(s, "call %159s %159s", a, 160u, b, 160u) == 2) {
+        uintptr_t obj = !_stricmp(a, "pawn") ? pawn : !_stricmp(a, "pc") ? pc : ParseAddr(a);
+        if (!IsLiveObject(obj)) obj = FindObject(a);
+        uintptr_t fn = FindObject(b);
+        if (!obj || !fn) { Log("gt: call failed (obj=%08X fn=%08X)", (unsigned)obj, (unsigned)fn); return; }
+        uint16_t psz = EngineFuncParmsSize(fn);
+        alignas(16) uint8_t parms[256] = {};
+        bool ok = psz <= sizeof(parms) && EngineProcessEvent(obj, fn, parms);
+        Log("gt: call %08X -> %s (%08X, parms=%u) ok=%d ret0=%08X",
+            (unsigned)obj, b, (unsigned)fn, (unsigned)psz, ok ? 1 : 0, *(uint32_t*)parms);
+    } else if (!strncmp(s, "inspecttd", 9)) {
+        uintptr_t target = pawn;
+        if (sscanf_s(s + 9, "%159s", a, 160u) == 1) target = ParseAddr(a);
+        uintptr_t fnAct = FindObject("Engine.Actor.TakeDamage");
+        uintptr_t fnPawn = FindObject("Engine.Pawn.TakeDamage");
+        uintptr_t fnTn = FindObject("TransGame.TnPawn.TakeDamage");
+        auto logFn = [](const char* tag, uintptr_t fn) {
+            if (!fn) { Log("inspecttd: %s = NOT FOUND", tag); return; }
+            Log("inspecttd: %s = %08X flags=%08X iNat=%u parms=0x%X funcPtr=%08X",
+                tag, (unsigned)fn, ReadU32(fn + 0x54), (unsigned)(ReadU32(fn + 0x58) & 0xFFFF),
+                (unsigned)EngineFuncParmsSize(fn), ReadU32(fn + 0x68));
+        };
+        logFn("Actor.TakeDamage", fnAct);
+        logFn("Pawn.TakeDamage", fnPawn);
+        logFn("TnPawn.TakeDamage", fnTn);
+        if (IsLiveObject(target)) {
+            char cn[64] = "?"; ObjName(ObjClass(target), cn, sizeof cn);
+            uintptr_t vfsVt = ReadU32(target + 0x10);
+            uintptr_t tdFn = vfsVt >= 0x10000 ? ReadU32(vfsVt + 0x104) : 0;
+            Log("inspecttd: target %08X (%s) vt=%08X vfs(+0x10)=%08X TakeDamage(+0x104)=%08X",
+                (unsigned)target, cn, ReadU32(target), (unsigned)vfsVt, (unsigned)tdFn);
+        }
+    } else if (sscanf_s(s, "takedamage %159s %f", a, 160u, &f1) == 2) {
+        uintptr_t target = ParseAddr(a);
+        if (!IsLiveObject(target)) { Log("gt: takedamage invalid target %s", a); return; }
+        int oHp = PropOffset("Engine.Pawn.Health"); if (oHp < 0) oHp = 0x35C;
+        float hp0 = 0, hp1 = 0;
+        ReadMem(target + oHp, &hp0, 4);
+        Vec3f loc = {};
+        ReadActorLocation((void*)target, loc);
+        float pos[3] = { loc.x, loc.y, loc.z }, mom[3] = { 0, 0, 100.0f };
+        uintptr_t dt = FindObject("Engine.DamageType");
+        bool ok = EngineTakeDamage(target, pc, pawn, 0, pos, mom, f1, dt);
+        ReadMem(target + oHp, &hp1, 4);
+        Log("gt: takedamage %08X dmg=%.1f ok=%d hp: %.1f -> %.1f", (unsigned)target, f1, ok ? 1 : 0, hp0, hp1);
+    } else if (sscanf_s(s, "coltest %f %f", &f1, &f2) == 2) {
+        if (!pawn) { Log("gt: coltest no pawn"); return; }
+        int oCyl = PropOffset("Engine.Pawn.CylinderComponent");
+        int oR = PropOffset("Engine.CylinderComponent.CollisionRadius");
+        int oH = PropOffset("Engine.CylinderComponent.CollisionHeight");
+        uintptr_t cyl = oCyl >= 0 ? ReadU32(pawn + oCyl) : 0;
+        float r0 = 0, h0 = 0, r1 = 0, h1 = 0;
+        if (cyl && oR >= 0 && oH >= 0) { ReadMem(cyl + oR, &r0, 4); ReadMem(cyl + oH, &h0, 4); }
+        bool ok = EngineSetPawnCollisionSize(pawn, f1, f2);
+        if (cyl && oR >= 0 && oH >= 0) { ReadMem(cyl + oR, &r1, 4); ReadMem(cyl + oH, &h1, 4); }
+        Log("gt: coltest pawn=%08X cyl=%08X ok=%d (%.1f,%.1f) -> (%.1f,%.1f)", (unsigned)pawn, (unsigned)cyl, ok ? 1 : 0, r0, h0, r1, h1);
+    } else if (!strncmp(s, "rbtest", 6)) {
+        uintptr_t primCls = FindObject("Engine.PrimitiveComponent");
+        int totalBodies = 0, dynBodies = 0;
+        uintptr_t sampleDyn = 0;
+        for (uint32_t i = 0, n = ObjCount(); i < n; ++i) {
+            uintptr_t o = ObjAt(i);
+            if (!o || !IsA(o, primCls)) continue;
+            uintptr_t nx = EngineRBGetBody(o);
+            if (!nx) continue;
+            totalBodies++;
+            if (EngineRBIsDynamic(o)) {
+                dynBodies++;
+                if (!sampleDyn) sampleDyn = o;
+            }
+        }
+        Log("gt: rbtest found %d PhysX NxActors (%d dynamic), sampleDyn=%08X", totalBodies, dynBodies, (unsigned)sampleDyn);
+        if (sampleDyn) {
+            char sp[160] = "?"; ObjPath(sampleDyn, sp, sizeof sp);
+            bool w = EngineRBWake(sampleDyn);
+            float dv[3] = { 0, 0, 50.0f };
+            bool iv = EngineRBAddVelDelta(sampleDyn, dv);
+            Log("gt: rbtest sample %s wake=%d addVelDelta=%d", sp, w ? 1 : 0, iv ? 1 : 0);
+        }
+    } else if (!strncmp(s, "meleetest", 9)) {
+        float dmg = 65.0f;
+        sscanf_s(s + 9, "%f", &dmg);
+        MeleeDebugTest(dmg);
+    } else if (!strncmp(s, "pullphys", 8)) {
+        PullDebugPhys(s + 8);
+    } else if (!strncmp(s, "texlist", 7)) {
+        const char* sub = s[7] ? s + 7 : "";
+        while (*sub == ' ') sub++;
+        uintptr_t texCls = FindObject("Engine.Texture2D");
+        int shown = 0, total = 0;
+        for (uint32_t i = 0, n = ObjCount(); i < n; ++i) {
+            uintptr_t o = ObjAt(i);
+            if (!o || (texCls && !IsA(o, texCls))) continue;
+            char nm[128] = "", path[256] = "";
+            ObjName(o, nm, sizeof nm);
+            if (sub[0]) {
+                bool match = false;
+                size_t sl = strlen(sub);
+                for (const char* p = nm; *p && !match; ++p)
+                    if (!_strnicmp(p, sub, sl)) match = true;
+                if (!match) continue;
+            }
+            ++total;
+            if (shown < 40) {
+                ObjPath(o, path, sizeof path);
+                Log("texlist: %08X %s (%s)", (unsigned)o, nm, path);
+                ++shown;
+            }
+        }
+        Log("texlist: '%s' -> %d match(es) (%d logged)", sub, total, shown);
+    } else if (sscanf_s(s, "texprobe %159s %159s", a, 160u, b, 160u) >= 1) {
+        uintptr_t t = FindObject(a, FindObject("Engine.Texture2D"));
+        if (!t) t = FindObject(a);
+        if (!t) { Log("texprobe: no Texture2D '%s'", a); return; }
+        std::vector<uint32_t> rgba;
+        int w = 0, h = 0;
+        if (!GameTexturePixels(t, rgba, w, h) || w <= 0 || h <= 0) {
+            Log("texprobe: %08X '%s' failed to read pixels", (unsigned)t, a);
+            return;
+        }
+        int x0 = w, y0 = h, x1 = -1, y1 = -1, opaque = 0;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                uint32_t A = rgba[(size_t)y * w + x] >> 24;
+                if (A > 20) {
+                    ++opaque;
+                    if (x < x0) x0 = x; if (x > x1) x1 = x;
+                    if (y < y0) y0 = y; if (y > y1) y1 = y;
+                }
+            }
+        }
+        Log("texprobe: %08X '%s' %dx%d opaque=%d bbox=(%d,%d)-(%d,%d)",
+            (unsigned)t, a, w, h, opaque, x0, y0, x1, y1);
+        if (b[0]) {
+            const int rowBytes = ((w * 3 + 3) & ~3);
+            std::vector<uint8_t> bmp((size_t)rowBytes * h, 0);
+            for (int y = 0; y < h; ++y) {
+                uint8_t* dp = bmp.data() + (size_t)y * rowBytes;
+                for (int x = 0; x < w; ++x) {
+                    uint32_t c = rgba[(size_t)y * w + x];
+                    uint32_t A = c >> 24;
+                    dp[x * 3 + 0] = (uint8_t)(((c >> 16 & 255) * A) / 255);
+                    dp[x * 3 + 1] = (uint8_t)(((c >> 8  & 255) * A) / 255);
+                    dp[x * 3 + 2] = (uint8_t)(((c       & 255) * A) / 255);
+                }
+            }
+            FILE* f = fopen(b, "wb");
+            if (f) {
+                uint32_t imgSz = (uint32_t)bmp.size();
+                BITMAPFILEHEADER bfh = { 0x4D42, 54u + imgSz, 0, 0, 54u };
+                BITMAPINFOHEADER bih = { sizeof(BITMAPINFOHEADER), w, -h, 1, 24, BI_RGB, imgSz, 0, 0, 0, 0 };
+                fwrite(&bfh, sizeof(bfh), 1, f);
+                fwrite(&bih, sizeof(bih), 1, f);
+                fwrite(bmp.data(), imgSz, 1, f);
+                fclose(f);
+                Log("texprobe: wrote %s", b);
+            }
+        }
+    }
+}
+
+void DebugTick()
+{
+    std::string cmd;
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lk(g_gtMu);
+            if (g_gtQueue.empty()) return;
+            cmd = std::move(g_gtQueue.front());
+            g_gtQueue.pop_front();
+        }
+        RunGameThreadCmd(cmd);
+    }
+}
 
 bool DebugGetPad(XINPUT_GAMEPAD& out)
 {
@@ -294,8 +895,10 @@ static void RunLine(const char* line)
         extern int g_debugTurret;
         g_debugTurret = atoi(line + 9);
     } else if (!strncmp(line, "gfxget ", 7) || !strncmp(line, "gfxset ", 7) || !strncmp(line, "gfxcall ", 8) ||
-               !strncmp(line, "gfxkids ", 8)) {   // HUD movie variables, methods and the clips in a clip
+               !strncmp(line, "gfxkids ", 8) || !strncmp(line, "gfxmovies", 9) || !strncmp(line, "gfxcursor", 9)) {
         GfxQueue(line);
+    } else if (!strncmp(line, "vrmenu", 6)) {
+        VRDebugMenu(line + 6);
     } else if (!strncmp(line, "hudsave", 7)) {   // the HUD layers of the next frame as hud_*.bmp
         extern volatile long g_hudSave;
         g_hudSave = 1;
@@ -367,6 +970,112 @@ static void RunLine(const char* line)
     } else if (sscanf_s(line, "probeyaw %f", &v) == 1) {
         extern int g_probeYaw;
         g_probeYaw = (int)v;
+    } else if (!strncmp(line, "skipmovie", 9)) {
+        GameMovieSkip();
+    } else if (!strncmp(line, "perflog", 7)) {
+        float secs = 5.0f;
+        char csv[260] = "";
+        sscanf_s(line + 7, "%f %259s", &secs, csv, 260u);
+        PerfBegin(secs, csv[0] ? csv : nullptr);
+    } else if (!strncmp(line, "stereoaudit", 11)) {
+        StereoAuditDump();
+    } else if (!strncmp(line, "cprops ", 7)) {
+        char clsN[128] = "", filt[128] = "";
+        int np = sscanf_s(line + 7, "%127s %127s", clsN, 128u, filt, 128u);
+        if (np >= 1) EngineDumpClassProps(FindObject(clsN), np >= 2 ? filt : "");
+    } else if (!strncmp(line, "near", 4) && (line[4] == 0 || line[4] == ' ')) {
+        float rad = 30.0f; char filt[128] = ""; int mx = 30;
+        sscanf_s(line + 4, "%f %127s %d", &rad, filt, 128u, &mx);
+        NearActors(rad, (!strcmp(filt, "-")) ? "" : filt, mx > 0 ? mx : 30);
+    } else if (!strncmp(line, "probes", 6)) {
+        ProbeList();
+    } else if (!strncmp(line, "probe ", 6)) {
+        char pa[64] = ""; int na = 0, nc = 10;
+        if (sscanf_s(line + 6, "%63s %d %d", pa, 64u, &na, &nc) >= 2) ProbeSet(ParseAddr(pa), na, nc > 0 ? nc : 10);
+    } else if (!strncmp(line, "unprobe", 7)) {
+        ProbeOffAll();
+    } else if (!strncmp(line, "find ", 5)) {
+        char q[160] = "";
+        if (sscanf_s(line + 5, "%159s", q, 160u) == 1) {
+            uintptr_t o = FindObject(q);
+            char cn[64] = "?", op[256] = "?";
+            if (o) { ObjName(ObjClass(o), cn, sizeof cn); ObjPath(o, op, sizeof op); }
+            Log("find: '%s' -> %08X [%s] %s", q, (unsigned)o, cn, op);
+        }
+    } else if (!strncmp(line, "prop ", 5)) {
+        char q[160] = "";
+        if (sscanf_s(line + 5, "%159s", q, 160u) == 1) {
+            uint32_t m = 0;
+            int off = PropOffset(q, &m);
+            Log("prop: '%s' -> +0x%X (mask=0x%X)", q, off, m);
+        }
+    } else if (!strncmp(line, "objs ", 5)) {
+        char q[128] = ""; int mx = 30;
+        if (sscanf_s(line + 5, "%127s %d", q, 128u, &mx) >= 1) ListObjs(q, mx > 0 ? mx : 30);
+    } else if (!strncmp(line, "grep ", 5)) {
+        char q[128] = ""; int mx = 40;
+        if (sscanf_s(line + 5, "%127s %d", q, 128u, &mx) >= 1) GrepObjs(q, mx > 0 ? mx : 40);
+    } else if (!strncmp(line, "what ", 5)) {
+        char pa[64] = ""; int cnt = 1;
+        if (sscanf_s(line + 5, "%63s %d", pa, 64u, &cnt) >= 1) WhatAt(ParseAddr(pa), cnt);
+    } else if (!strncmp(line, "state", 5) || !strncmp(line, "pos", 3)) {
+        StateDump();
+    } else if (!strncmp(line, "mp ", 3) || !strcmp(line, "mp")) {
+        NetHandleCommand(line[2] ? line + 3 : "status");
+    } else if (!strncmp(line, "net ", 4) || !strcmp(line, "net")) {
+        NetHandleCommand(line[3] ? line + 4 : "status");
+    } else if (!strncmp(line, "physloc ", 8) || !strcmp(line, "physloc")) {
+        CameraDebugPhysLoc(line[7] ? line + 8 : "status");
+    } else if (!strncmp(line, "walldbg ", 8)) {
+        CameraWallDebug(atoi(line + 8));
+    } else if (!strcmp(line, "bones")) {
+        IKDebugBones();
+    } else if (!strncmp(line, "cutscenemode ", 13)) {
+        VRDebugCutsceneMode(atoi(line + 13));
+    } else if (!strncmp(line, "cubecap ", 8)) {
+        // Capture 6 exact 90-deg square faces (+X,-X,+Y,-Y,+Z,-Z) to <dir>/face_0..5.bmp for 360 menu cubemap
+        char dir[MAX_PATH] = {};
+        sscanf_s(line + 8, "%259s", dir, (unsigned)sizeof(dir));
+        if (dir[0]) {
+            Log("cubecap: starting 6-face 90-deg capture to %s", dir);
+            for (int f = 0; f < 6; ++f) {
+                char fp[MAX_PATH * 2] = {};
+                sprintf_s(fp, "%s\\face_%d.bmp", dir, f);
+                VRRequestCubemapFace(f, fp);
+                Sleep(380);
+            }
+            CameraSetCubemapFace(-1);
+            Log("cubecap: finished 6 faces in %s", dir);
+        }
+    } else if (!strncmp(line, "vignettest", 10)) {
+        float frac = 0.75f;
+        sscanf_s(line + 10, "%f", &frac);
+        CameraDebugDamageFlash(frac);
+    } else if (!strncmp(line, "sndtest", 7)) {
+        int kind = kSndTake;
+        sscanf_s(line + 7, "%d", &kind);
+        VRSound(kind);
+        Log("debug: sndtest kind=%d played=%ld", kind, VRSoundPlayedCount());
+    } else if (!strncmp(line, "wristtest", 9)) {
+        VRDebugWrist(line + 9);
+    } else if (!strncmp(line, "hinttest", 8)) {
+        const char* p = line + 8;
+        while (*p == ' ') p++;
+        HintsDebugTest(*p ? p : nullptr);
+    } else if (!strncmp(line, "recoiltest", 10)) {
+        float mul = 1.0f;
+        sscanf_s(line + 10, "%f", &mul);
+        VRDebugRecoil(mul);
+    } else if (!strcmp(line, "ppstatus")) {
+        CameraDebugPostProcess();
+    } else if (!strncmp(line, "console ", 8) || !strncmp(line, "switchlevel ", 12) ||
+               !strncmp(line, "servertravel ", 13) || !strncmp(line, "clienttravel ", 13) ||
+               !strncmp(line, "call ", 5) || !strncmp(line, "inspecttd", 9) ||
+               !strncmp(line, "takedamage ", 11) || !strncmp(line, "coltest ", 8) ||
+               !strncmp(line, "rbtest", 6) || !strncmp(line, "meleetest", 9) ||
+               !strncmp(line, "pullphys", 8) || !strncmp(line, "texlist", 7) ||
+               !strncmp(line, "texprobe ", 9)) {
+        QueueGameThread(line);
     } else if (sscanf_s(line, "wait %f", &ms) == 1) {
         Sleep((DWORD)ms);
     } else if (sscanf_s(line, "%31s", cmd, (unsigned)sizeof(cmd)) == 1 && !_stricmp(cmd, "release")) {

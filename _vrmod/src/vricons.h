@@ -1,0 +1,289 @@
+#pragma once
+// Procedural 2x-supersampled SDF vector VR gesture & controller icon renderer for TWFC-VR.
+// Produces crisp, high-contrast Cybertronian tactical icons (premultiplied RGBA/BGRA) for
+// floating prompt gesture badges and wrist-watch tiles.
+#include <stdint.h>
+#include <math.h>
+#include <vector>
+#include <algorithm>
+
+enum VRIconKind {
+    kVRIcoNone = -1,
+    kVRIcoButtonA = 0,
+    kVRIcoSwing,
+    kVRIcoGripX,
+    kVRIcoWeaponArc,
+    kVRIcoChestTransform,
+    kVRIcoDashSprint,
+    kVRIcoAimScopeLT,
+    kVRIcoBoostSteerLT,
+    kVRIcoTriggerFireRT,
+    kVRIcoAbilityRB,
+    kVRIcoAbilityLB,
+    kVRIcoBeltGrenade,
+    kVRIcoStickCrouch,
+    kVRIcoTurretSteer,
+    kVRIcoCount
+};
+
+namespace vricon {
+
+struct RGB { float r, g, b; };
+
+inline float Clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+inline float Smoothstep(float e0, float e1, float x) {
+    float t = Clamp01((x - e0) / (e1 - e0));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+inline float SdCircle(float x, float y, float cx, float cy, float r) {
+    float dx = x - cx, dy = y - cy;
+    return sqrtf(dx * dx + dy * dy) - r;
+}
+
+inline float SdBox(float x, float y, float cx, float cy, float hx, float hy, float rad = 0.0f) {
+    float dx = fabsf(x - cx) - (hx - rad);
+    float dy = fabsf(y - cy) - (hy - rad);
+    float qx = dx > 0.0f ? dx : 0.0f, qy = dy > 0.0f ? dy : 0.0f;
+    return sqrtf(qx * qx + qy * qy) + fminf(fmaxf(dx, dy), 0.0f) - rad;
+}
+
+inline float SdSeg(float x, float y, float ax, float ay, float bx, float by, float r) {
+    float pax = x - ax, pay = y - ay, bax = bx - ax, bay = by - ay;
+    float denom = bax * bax + bay * bay;
+    float h = denom > 1e-6f ? Clamp01((pax * bax + pay * bay) / denom) : 0.0f;
+    float dx = pax - bax * h, dy = pay - bay * h;
+    return sqrtf(dx * dx + dy * dy) - r;
+}
+
+inline float SdArc(float x, float y, float cx, float cy, float rad, float a0, float a1, float r0, float r1) {
+    float dx = x - cx, dy = y - cy;
+    float ang = atan2f(dy, dx);
+    float mid = 0.5f * (a0 + a1);
+    float half = 0.5f * (a1 - a0);
+    float dAng = ang - mid;
+    while (dAng > 3.14159265f) dAng -= 6.2831853f;
+    while (dAng < -3.14159265f) dAng += 6.2831853f;
+    float clamped = dAng < -half ? -half : (dAng > half ? half : dAng);
+    float t = half > 1e-4f ? (clamped + half) / (2.0f * half) : 0.5f;
+    float ca = mid + clamped;
+    float px = cx + cosf(ca) * rad, py = cy + sinf(ca) * rad;
+    float d = sqrtf((x - px) * (x - px) + (y - py) * (y - py));
+    return d - (r0 + (r1 - r0) * t);
+}
+
+inline float SdTri(float px, float py, float ax, float ay, float bx, float by, float cx, float cy) {
+    auto edge = [&](float x0, float y0, float x1, float y1, float& s) {
+        float ex = x1 - x0, ey = y1 - y0;
+        float wx = px - x0, wy = py - y0;
+        float denom = ex * ex + ey * ey;
+        float h = denom > 1e-6f ? Clamp01((wx * ex + wy * ey) / denom) : 0.0f;
+        float dx = wx - ex * h, dy = wy - ey * h;
+        s = ex * wy - ey * wx;
+        return dx * dx + dy * dy;
+    };
+    float s0, s1, s2;
+    float d0 = edge(ax, ay, bx, by, s0);
+    float d1 = edge(bx, by, cx, cy, s1);
+    float d2 = edge(cx, cy, ax, ay, s2);
+    float d = sqrtf(fminf(d0, fminf(d1, d2)));
+    float sign = ((s0 >= 0 && s1 >= 0 && s2 >= 0) || (s0 <= 0 && s1 <= 0 && s2 <= 0)) ? -1.0f : 1.0f;
+    return sign * d;
+}
+
+inline float SdArrowHead(float x, float y, float tx, float ty, float dx, float dy, float len, float halfW) {
+    float l = sqrtf(dx * dx + dy * dy);
+    if (l < 1e-5f) return 10.0f;
+    dx /= l; dy /= l;
+    float nx = -dy, ny = dx;
+    float bx = tx - dx * len, by = ty - dy * len;
+    return SdTri(x, y, tx, ty, bx + nx * halfW, by + ny * halfW, bx - nx * halfW, by - ny * halfW);
+}
+
+inline float SdChevron(float x, float y, float tx, float ty, float dx, float dy, float arm, float thick) {
+    float l = sqrtf(dx * dx + dy * dy);
+    if (l < 1e-5f) return 10.0f;
+    dx /= l; dy /= l;
+    float nx = -dy, ny = dx;
+    float ax = tx - dx * arm + nx * arm * 0.85f, ay = ty - dy * arm + ny * arm * 0.85f;
+    float bx = tx - dx * arm - nx * arm * 0.85f, by = ty - dy * arm - ny * arm * 0.85f;
+    return fminf(SdSeg(x, y, tx, ty, ax, ay, thick), SdSeg(x, y, tx, ty, bx, by, thick));
+}
+
+inline float SdHexFlat(float x, float y, float r) {
+    const float kx = -0.8660254f, ky = 0.5f, kz = 0.5773503f;
+    float ax = fabsf(x), ay = fabsf(y);
+    float d = 2.0f * fminf(kx * ax + ky * ay, 0.0f);
+    ax -= d * kx; ay -= d * ky;
+    ax -= fmaxf(-kz * r, fminf(kz * r, ax));
+    ay -= r;
+    float len = sqrtf(ax * ax + ay * ay);
+    return ay < 0.0f ? -len : len;
+}
+
+inline void EvalIconSDF(VRIconKind kind, float u, float v, float& dMain, float& dAccent) {
+    dMain = 10.0f;
+    dAccent = 10.0f;
+    switch (kind) {
+    case kVRIcoButtonA:
+        dMain = SdChevron(u, v, 0.0f, -0.58f, 0.0f, -1.0f, 0.42f, 0.095f);
+        dAccent = SdChevron(u, v, 0.0f, -0.14f, 0.0f, -1.0f, 0.30f, 0.065f);
+        dAccent = fminf(dAccent, SdSeg(u, v, -0.34f, 0.46f, 0.34f, 0.46f, 0.055f));
+        break;
+    case kVRIcoSwing:
+        dAccent = SdArc(u, v, -0.05f, 0.35f, 0.72f, -2.55f, -0.58f, 0.025f, 0.145f);
+        dAccent = fminf(dAccent, SdArc(u, v, -0.05f, 0.35f, 0.46f, -2.40f, -0.78f, 0.015f, 0.065f));
+        dMain = SdArrowHead(u, v, 0.68f, -0.02f, 0.65f, 0.72f, 0.36f, 0.24f);
+        dMain = fminf(dMain, SdBox(u, v, 0.25f, -0.30f, 0.20f, 0.16f, 0.08f));
+        break;
+    case kVRIcoGripX:
+        dMain = SdBox(u, v, 0.0f, 0.04f, 0.15f, 0.44f, 0.09f);
+        dMain = fminf(dMain, fabsf(SdCircle(u, v, 0.0f, -0.40f, 0.23f)) - 0.055f);
+        dAccent = SdArrowHead(u, v, -0.28f, 0.06f, 1.0f, 0.0f, 0.28f, 0.20f);
+        dAccent = fminf(dAccent, SdArrowHead(u, v, 0.28f, 0.06f, -1.0f, 0.0f, 0.28f, 0.20f));
+        break;
+    case kVRIcoWeaponArc:
+        dAccent = SdArc(u, v, 0.0f, 0.56f, 0.78f, -2.42f, -1.90f, 0.085f, 0.085f);
+        dMain   = SdArc(u, v, 0.0f, 0.56f, 0.78f, -1.80f, -1.34f, 0.105f, 0.105f);
+        dAccent = fminf(dAccent, SdArc(u, v, 0.0f, 0.56f, 0.78f, -1.24f, -0.72f, 0.085f, 0.085f));
+        dMain = fminf(dMain, SdCircle(u, v, 0.0f, 0.36f, 0.13f));
+        break;
+    case kVRIcoChestTransform:
+        dMain = SdBox(u * 0.7071f - v * 0.7071f, u * 0.7071f + v * 0.7071f, 0.0f, 0.0f, 0.17f, 0.17f, 0.03f);
+        dAccent = SdSeg(u, v, -0.26f, 0.0f, -0.58f, 0.0f, 0.075f);
+        dAccent = fminf(dAccent, SdSeg(u, v, 0.26f, 0.0f, 0.58f, 0.0f, 0.075f));
+        dMain = fminf(dMain, SdArrowHead(u, v, -0.86f, 0.0f, -1.0f, 0.0f, 0.34f, 0.28f));
+        dMain = fminf(dMain, SdArrowHead(u, v, 0.86f, 0.0f, 1.0f, 0.0f, 0.34f, 0.28f));
+        break;
+    case kVRIcoDashSprint:
+        dAccent = SdChevron(u, v, -0.26f, 0.0f, 1.0f, 0.0f, 0.38f, 0.075f);
+        dMain   = SdChevron(u, v,  0.18f, 0.0f, 1.0f, 0.0f, 0.42f, 0.085f);
+        dMain   = fminf(dMain, SdChevron(u, v, 0.62f, 0.0f, 1.0f, 0.0f, 0.42f, 0.09f));
+        break;
+    case kVRIcoAimScopeLT:
+        dMain = fabsf(SdCircle(u, v, 0.0f, 0.0f, 0.48f)) - 0.055f;
+        dAccent = SdCircle(u, v, 0.0f, 0.0f, 0.10f);
+        dMain = fminf(dMain, SdSeg(u, v, -0.78f, 0.0f, -0.34f, 0.0f, 0.055f));
+        dMain = fminf(dMain, SdSeg(u, v,  0.34f, 0.0f,  0.78f, 0.0f, 0.055f));
+        dMain = fminf(dMain, SdSeg(u, v,  0.0f, -0.78f, 0.0f, -0.34f, 0.055f));
+        dMain = fminf(dMain, SdSeg(u, v,  0.0f,  0.34f, 0.0f,  0.78f, 0.055f));
+        break;
+    case kVRIcoBoostSteerLT:
+        dMain = SdChevron(u, v, 0.0f, -0.58f, 0.0f, -1.0f, 0.42f, 0.09f);
+        dMain = fminf(dMain, SdChevron(u, v, 0.0f, -0.10f, 0.0f, -1.0f, 0.42f, 0.085f));
+        dAccent = SdArc(u, v, 0.0f, 0.15f, 0.64f, -2.75f, -0.39f, 0.04f, 0.04f);
+        break;
+    case kVRIcoTriggerFireRT:
+        dMain = SdBox(u, v, -0.22f, -0.22f, 0.34f, 0.16f, 0.07f);
+        dMain = fminf(dMain, SdArc(u, v, -0.32f, 0.14f, 0.30f, -0.75f, 1.25f, 0.085f, 0.07f));
+        dAccent = SdSeg(u, v, 0.28f, -0.22f, 0.78f, -0.22f, 0.055f);
+        dAccent = fminf(dAccent, SdSeg(u, v, 0.42f, -0.48f, 0.72f, -0.62f, 0.045f));
+        dAccent = fminf(dAccent, SdSeg(u, v, 0.42f,  0.04f, 0.72f,  0.18f, 0.045f));
+        break;
+    case kVRIcoAbilityRB:
+        dMain = SdTri(u, v, 0.0f, -0.68f, -0.18f, 0.0f, 0.18f, 0.0f);
+        dMain = fminf(dMain, SdTri(u, v, 0.0f,  0.68f, -0.18f, 0.0f, 0.18f, 0.0f));
+        dMain = fminf(dMain, SdTri(u, v, -0.68f, 0.0f, 0.0f, -0.18f, 0.0f, 0.18f));
+        dMain = fminf(dMain, SdTri(u, v,  0.68f, 0.0f, 0.0f, -0.18f, 0.0f, 0.18f));
+        dAccent = fabsf(SdCircle(u, v, 0.0f, 0.0f, 0.46f)) - 0.045f;
+        break;
+    case kVRIcoAbilityLB: {
+        float hOut = SdHexFlat(u, v, 0.58f);
+        float hIn  = SdHexFlat(u, v, 0.32f);
+        dMain = fabsf(hOut) - 0.07f;
+        dAccent = fminf(fabsf(hIn) - 0.045f, SdCircle(u, v, 0.0f, 0.0f, 0.16f));
+        break;
+    }
+    case kVRIcoBeltGrenade:
+        dMain = SdCircle(u, v, 0.0f, 0.10f, 0.42f);
+        dAccent = SdBox(u, v, 0.0f, -0.42f, 0.14f, 0.14f, 0.03f);
+        dAccent = fminf(dAccent, fabsf(SdCircle(u, v, 0.24f, -0.44f, 0.14f)) - 0.045f);
+        break;
+    case kVRIcoStickCrouch:
+        dMain = SdChevron(u, v, 0.0f, 0.56f, 0.0f, 1.0f, 0.42f, 0.095f);
+        dAccent = SdChevron(u, v, 0.0f, 0.12f, 0.0f, 1.0f, 0.30f, 0.065f);
+        dAccent = fminf(dAccent, SdCircle(u, v, 0.0f, -0.44f, 0.18f));
+        break;
+    case kVRIcoTurretSteer:
+        dMain = fabsf(SdCircle(u, v, 0.0f, 0.0f, 0.52f)) - 0.07f;
+        dAccent = SdSeg(u, v, -0.52f, 0.0f, 0.52f, 0.0f, 0.065f);
+        dAccent = fminf(dAccent, SdSeg(u, v, 0.0f, 0.0f, 0.0f, 0.52f, 0.065f));
+        break;
+    default:
+        break;
+    }
+}
+
+inline RGB AccentFor(VRIconKind kind) {
+    switch (kind) {
+    case kVRIcoSwing:
+    case kVRIcoAbilityRB:
+    case kVRIcoBeltGrenade:
+    case kVRIcoTriggerFireRT:
+        return { 1.0f, 0.62f, 0.16f };   // Energon amber/orange
+    case kVRIcoChestTransform:
+    case kVRIcoDashSprint:
+    case kVRIcoBoostSteerLT:
+        return { 0.30f, 0.92f, 0.68f };  // Cybertronian emerald/mint
+    default:
+        return { 0.24f, 0.84f, 1.0f };   // Cybertronian cyan
+    }
+}
+
+// Renders a crisp hexagonal Cybertronian gesture badge (S x S premultiplied RGBA/BGRA)
+inline void RenderBadge(VRIconKind kind, int S, bool rgba, std::vector<uint32_t>& out) {
+    out.assign((size_t)S * S, 0);
+    if (kind <= kVRIcoNone || kind >= kVRIcoCount) return;
+    const RGB ac = AccentFor(kind);
+    auto cl = [](float v) -> uint32_t { return v <= 0.0f ? 0u : v >= 255.0f ? 255u : (uint32_t)v; };
+    for (int y = 0; y < S; ++y) {
+        const float vy = ((y + 0.5f) / (float)S) * 2.0f - 1.0f;
+        for (int x = 0; x < S; ++x) {
+            const float ux = ((x + 0.5f) / (float)S) * 2.0f - 1.0f;
+            float hex = SdHexFlat(ux, vy, 0.80f);
+            if (hex > 0.18f) continue;
+            float r = 0, g = 0, b = 0, a = 0;
+            if (hex < 0.0f) {
+                float glow = expf(hex * 4.5f) * 0.30f;
+                r = 0.04f + ac.r * (0.10f + glow);
+                g = 0.07f + ac.g * (0.10f + glow);
+                b = 0.11f + ac.b * (0.10f + glow);
+                a = 0.84f;
+            }
+            float rim = Clamp01(1.0f - fabsf(hex + 0.02f) / 0.055f);
+            float bloom = hex >= 0.0f ? expf(-hex * 16.0f) * 0.55f : 0.0f;
+            if (rim > 0.01f) {
+                r = r * (1.0f - rim) + (ac.r * 0.65f + 0.35f) * rim;
+                g = g * (1.0f - rim) + (ac.g * 0.65f + 0.35f) * rim;
+                b = b * (1.0f - rim) + (ac.b * 0.65f + 0.35f) * rim;
+                a = fmaxf(a, rim * 0.98f);
+            } else if (bloom > 0.01f) {
+                r = ac.r; g = ac.g; b = ac.b; a = bloom;
+            }
+            if (hex < -0.02f) {
+                float dM = 10.0f, dA = 10.0f;
+                EvalIconSDF(kind, ux * 1.48f, vy * 1.48f, dM, dA);
+                float ia = Clamp01(0.5f - dA * 18.0f);
+                float im = Clamp01(0.5f - dM * 18.0f);
+                if (ia > 0.01f) {
+                    r = r * (1.0f - ia) + ac.r * ia;
+                    g = g * (1.0f - ia) + ac.g * ia;
+                    b = b * (1.0f - ia) + ac.b * ia;
+                    a = fmaxf(a, ia);
+                }
+                if (im > 0.01f) {
+                    r = r * (1.0f - im) + 0.96f * im;
+                    g = g * (1.0f - im) + 0.99f * im;
+                    b = b * (1.0f - im) + 1.00f * im;
+                    a = fmaxf(a, im);
+                }
+            }
+            if (a > 0.01f) {
+                uint32_t R = cl(r * a * 255.0f), G = cl(g * a * 255.0f), B = cl(b * a * 255.0f), A = cl(a * 255.0f);
+                out[(size_t)y * S + x] = (rgba ? (R | (G << 8) | (B << 16)) : (B | (G << 8) | (R << 16))) | (A << 24);
+            }
+        }
+    }
+}
+
+}  // namespace vricon

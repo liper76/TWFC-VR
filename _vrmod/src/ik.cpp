@@ -22,8 +22,10 @@
 // Abilities (spins, special attacks) are arm animations: for a moment after an ability button the arms blend to
 // the game's animation and back. Bones are found by name, so other playable robots work too.
 #include "common.h"
+#include "net.h"
 #include "vrmath.h"
 #include "MinHook.h"
+#include <unordered_map>
 
 namespace {
 
@@ -190,6 +192,11 @@ DWORD g_poseTick;    // last time the player's skeleton was posed
 // ---------------------------------------------------------------------------------------------
 // Skeleton (per SkeletalMesh)
 struct Arm { int shoulder, elbow, hand, weapon, finger, thumb; };
+struct LegBind {
+    bool ok = false;
+    float l1 = 0.0f, l2 = 0.0f, soleH = 14.0f;
+    Mat3 tRefFrameT = {}, sRefFrameT = {}, footRefLocal = {};
+};
 struct Skeleton {
     void* mesh = nullptr;
     int n = 0;
@@ -200,13 +207,60 @@ struct Skeleton {
     bool shoulderGear[kMaxBones];        // the shoulder pads and what hangs on the clavicles besides the arm: hidden on a turret
     uint8_t group[kMaxBones];            // 1 = torso (hidden unless ShowBody=2), 2 = waist/legs (hidden with ShowBody=0)
     Arm arm[2];
+    int clav[2] = { -1, -1 };
     int fingers[2][4][2];                // per hand: index, middle, ring, thumb - base and tip bone (-1: none)
     bool armsOk = false;                 // false: no arms (vehicle form)
     int head = -1, hips = -1, chest = -1;   // chest: the lowest spine bone above the hips (the torso twists there)
-    int thigh[2] = { -1, -1 }, knee[2] = { -1, -1 }, ankle[2] = { -1, -1 };
+    int spine[3] = { -1, -1, -1 };       // C_Spine01, C_Spine02, C_Spine03 (for 3-bone Boneworks procedural lean/twist)
+    int thigh[2] = { -1, -1 }, knee[2] = { -1, -1 }, ankle[2] = { -1, -1 }, toes[2] = { -1, -1 };
+    LegBind legBind[2];
+    float hipFwdSign = 1.0f;
 } g_sk;
 
 bool Starts(const wchar_t* s, const wchar_t* p) { return !wcsncmp(s, p, wcslen(p)); }
+
+// Orthonormal Mat3 from primary axis col0 (x) and secondary hint col1 (y), cols = x, y, z.
+Mat3 FrameCols(Vec3 x, Vec3 yHint)
+{
+    Vec3 c0 = Norm(x);
+    Vec3 c1 = Sub(yHint, Scale(c0, Dot(yHint, c0)));
+    if (Len(c1) < 1e-4f) c1 = fabsf(c0.z) < 0.9f ? Cross(c0, { 0, 0, 1 }) : Cross(c0, { 1, 0, 0 });
+    c1 = Norm(c1);
+    Vec3 c2 = Cross(c0, c1);
+    return { { { c0.x, c1.x, c2.x },
+               { c0.y, c1.y, c2.y },
+               { c0.z, c1.z, c2.z } } };
+}
+Mat3 Tr3(const Mat3& a)
+{
+    Mat3 r;
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) r.m[i][j] = a.m[j][i];
+    return r;
+}
+Mat3 PoseRotMat(const Pose& p)
+{
+    Vec3 u[3]; UnitAxes(p, u);
+    return { { { u[0].x, u[1].x, u[2].x },
+               { u[0].y, u[1].y, u[2].y },
+               { u[0].z, u[1].z, u[2].z } } };
+}
+void SetPoseRotMat(Pose& p, const Mat3& r, float scale = 1.0f)
+{
+    p.ax[0] = Scale(r.col(0), scale);
+    p.ax[1] = Scale(r.col(1), scale);
+    p.ax[2] = Scale(r.col(2), scale);
+}
+
+// Compute component-space bind pose for bone idx by composing ref[] from root.
+Pose RefCompPose(const Skeleton& k, int idx)
+{
+    if (idx < 0 || idx >= k.n) return { { { 1,0,0 }, { 0,1,0 }, { 0,0,1 } }, {} };
+    int chain[64], cn = 0;
+    for (int b = idx; b >= 0 && cn < 64; b = k.parent[b]) chain[cn++] = b;
+    Pose p = { { { 1,0,0 }, { 0,1,0 }, { 0,0,1 } }, {} };
+    for (int i = cn - 1; i >= 0; --i) p = Compose(k.ref[chain[i]], p);
+    return p;
+}
 
 // A RefSkeleton bone's bind pose relative to its parent.
 Pose RefLocal(const uint8_t* b)
@@ -220,9 +274,41 @@ Pose RefLocal(const uint8_t* b)
              { t[0], t[1], t[2] } };
 }
 
-// The player character: its robot model's name (e.g. one weapon setup per character), "" until one was seen.
+// The player character & current vehicle skeleton name (e.g. per-character weapon/vehicle seat calibration).
 static wchar_t g_character[64];
+static wchar_t g_vehicleName[64];
+static volatile bool g_vehicleIsJet = false;
+static volatile bool g_vehicleIsTank = false;
 static std::mutex g_characterMx;
+
+static bool IsJetName(const wchar_t* s)
+{
+    if (!s || !*s) return false;
+    static const wchar_t* const kJets[] = {
+        L"Jet", L"Plane", L"Starscream", L"Skywarp", L"Thundercracker", L"Slipstream",
+        L"Silverbolt", L"Jetfire", L"AirRaid", L"Air_Raid", L"Seeker", L"Flyer", L"Aerialbot"
+    };
+    for (const wchar_t* kw : kJets) {
+        size_t kl = wcslen(kw);
+        for (const wchar_t* p = s; *p; ++p)
+            if (!_wcsnicmp(p, kw, kl)) return true;
+    }
+    return false;
+}
+
+static bool IsTankName(const wchar_t* s)
+{
+    if (!s || !*s) return false;
+    static const wchar_t* const kTanks[] = {
+        L"Tank", L"Megatron", L"Brawl", L"Warpath", L"Demolishor", L"Tread", L"Onslaught", L"Scrapper"
+    };
+    for (const wchar_t* kw : kTanks) {
+        size_t kl = wcslen(kw);
+        for (const wchar_t* p = s; *p; ++p)
+            if (!_wcsnicmp(p, kw, kl)) return true;
+    }
+    return false;
+}
 
 bool ResolveSkeleton(uint8_t* mesh)
 {
@@ -234,7 +320,14 @@ bool ResolveSkeleton(uint8_t* mesh)
     if (!bones || n <= 0 || n > kMaxBones) return false;
     k.n = n;
     k.head = k.hips = k.chest = -1;
-    for (int s = 0; s < 2; s++) { k.arm[s] = { -1, -1, -1, -1, -1, -1 }; k.thigh[s] = k.knee[s] = k.ankle[s] = -1; }
+    k.spine[0] = k.spine[1] = k.spine[2] = -1;
+    k.clav[0] = k.clav[1] = -1;
+    k.hipFwdSign = 1.0f;
+    for (int s = 0; s < 2; s++) {
+        k.arm[s] = { -1, -1, -1, -1, -1, -1 };
+        k.thigh[s] = k.knee[s] = k.ankle[s] = k.toes[s] = -1;
+        k.legBind[s] = {};
+    }
     memset(k.fingers, 0xFF, sizeof(k.fingers));
     static const wchar_t* fingerNames[4] = { L"Finger02_Index0", L"Finger03_Middle0", L"Finger04_Ring0", L"Finger01_Thumb0" };
     static const wchar_t* side[2] = { L"L_", L"R_" };
@@ -252,8 +345,11 @@ bool ResolveSkeleton(uint8_t* mesh)
         const wchar_t* nm = NameOf(*(const unsigned*)b);
         if (!nm) continue;
         if (Starts(nm, L"C_Spine00_Hips")) k.hips = i;
+        else if (k.hips < 0 && (wcsstr(nm, L"Hips") || wcsstr(nm, L"Pelvis") || wcsstr(nm, L"Spine00"))) k.hips = i;
         if (Starts(nm, L"C_Spine04_Head_XB")) k.head = i;
-        if (Starts(nm, L"C_Spine01") && k.chest < 0) k.chest = i;
+        if (Starts(nm, L"C_Spine01") && k.chest < 0) { k.chest = i; k.spine[0] = i; }
+        if (Starts(nm, L"C_Spine02") && k.spine[1] < 0 && !wcsstr(nm, L"Robo")) k.spine[1] = i;
+        if (Starts(nm, L"C_Spine03") && k.spine[2] < 0 && !wcsstr(nm, L"Robo")) k.spine[2] = i;
         for (auto s : bind) if (Starts(nm, s)) k.bindPose[i] = true;
         if (wcsstr(nm, L"_Arm01_Clav_XB")) k.bindPose[i] = true;
         for (auto s : torso) if (wcsstr(nm, s)) k.group[i] = 1;
@@ -262,6 +358,7 @@ bool ResolveSkeleton(uint8_t* mesh)
             if (!Starts(nm, side[s])) continue;
             const wchar_t* r = nm + 2;
             Arm& a = k.arm[s];
+            if (Starts(r, L"Arm01_Clav_XB")) k.clav[s] = i;
             if (Starts(r, L"Arm02_Shoulder_XB")) a.shoulder = i;
             if (Starts(r, L"Arm03_Elbow_XB")) a.elbow = i;
             if (Starts(r, L"Arm04_Hand_XB")) a.hand = i;
@@ -274,6 +371,52 @@ bool ResolveSkeleton(uint8_t* mesh)
             if (Starts(r, L"Leg01_Thigh_XB")) k.thigh[s] = i;
             if (Starts(r, L"Leg02_Knee_XB")) k.knee[s] = i;
             if (Starts(r, L"Leg03_Ankle_XB")) k.ankle[s] = i;
+            if (Starts(r, L"Leg04_Toes") && k.toes[s] < 0) k.toes[s] = i;
+        }
+    }
+    // Precompute canonical sagittal leg frames from bind pose for singularity-free Boneworks SolveVRLeg
+    Vec3 bindFwd = { 1, 0, 0 };
+    if (k.thigh[0] >= 0 && k.thigh[1] >= 0) {
+        Vec3 pL = RefCompPose(k, k.thigh[0]).pos;
+        Vec3 pR = RefCompPose(k, k.thigh[1]).pos;
+        Vec3 hR = Sub(pR, pL); hR.z = 0.0f;
+        if (Len(hR) > 1e-3f) {
+            Vec3 f = Norm({ hR.y, -hR.x, 0.0f });
+            k.hipFwdSign = (f.x >= 0.0f) ? 1.0f : -1.0f;
+            bindFwd = Scale(f, k.hipFwdSign);
+        }
+    }
+    for (int s = 0; s < 2; ++s) {
+        if (k.thigh[s] >= 0 && k.knee[s] >= 0 && k.ankle[s] >= 0 &&
+            k.parent[k.knee[s]] == k.thigh[s] && k.parent[k.ankle[s]] == k.knee[s]) {
+            Pose tP = RefCompPose(k, k.thigh[s]);
+            Pose kP = RefCompPose(k, k.knee[s]);
+            Pose aP = RefCompPose(k, k.ankle[s]);
+            Vec3 tBind = Sub(kP.pos, tP.pos), sBind = Sub(aP.pos, kP.pos);
+            float l1 = Len(tBind), l2 = Len(sBind);
+            Vec3 footFwdBind = bindFwd;
+            float soleH = 14.0f;
+            if (k.toes[s] >= 0) {
+                Pose toP = RefCompPose(k, k.toes[s]);
+                Vec3 fBind = Sub(toP.pos, aP.pos); fBind.z = 0.0f;
+                if (Len(fBind) > 1.0f) footFwdBind = Norm(fBind);
+                if (Dot(footFwdBind, bindFwd) < 0.0f) footFwdBind = Scale(footFwdBind, -1.0f);
+                soleH = fminf(fmaxf(aP.pos.z - toP.pos.z + 6.0f, 8.0f), 60.0f);
+            }
+            if (l1 > 1.0f && l2 > 1.0f) {
+                Vec3 tDir = Norm(tBind), sDir = Norm(sBind);
+                Vec3 tFwd = Sub(bindFwd, Scale(tDir, Dot(bindFwd, tDir)));
+                Vec3 sFwd = Sub(bindFwd, Scale(sDir, Dot(bindFwd, sDir)));
+                if (Len(tFwd) > 0.1f && Len(sFwd) > 0.1f) {
+                    Mat3 tR = PoseRotMat(tP), kR = PoseRotMat(kP), aR = PoseRotMat(aP);
+                    LegBind& lb = k.legBind[s];
+                    lb.l1 = l1; lb.l2 = l2; lb.soleH = soleH;
+                    lb.tRefFrameT = Tr3(FrameCols(Mul(Tr3(tR), tDir), Mul(Tr3(tR), Norm(tFwd))));
+                    lb.sRefFrameT = Tr3(FrameCols(Mul(Tr3(kR), sDir), Mul(Tr3(kR), Norm(sFwd))));
+                    lb.footRefLocal = Mul(Tr3(FrameCols(footFwdBind, { 0, 0, 1 })), aR);
+                    lb.ok = true;
+                }
+            }
         }
     }
     // the arm armour: the game's weapon animations fold it away (the forearm looked bare with an empty hand or
@@ -285,8 +428,7 @@ bool ResolveSkeleton(uint8_t* mesh)
         if (p < 0 || !nm || !wcsstr(nm, L"Robo")) continue;
         for (int s = 0; s < 2; s++) if (p == k.arm[s].shoulder || p == k.arm[s].elbow) k.armour[i] = true;
     }
-    // on a mounted turret the eyes sit right over the shoulders and the grips pull the arms in: the pads and the
-    // clavicles' other parts filled the view (the clavicles and the arms themselves stay)
+    // Hide upper-arm shoulder pauldrons & clavicle armor parts in 1P so they never obstruct peripheral view
     for (int i = 0; i < n; i++) {
         int p = k.parent[i];
         k.shoulderGear[i] = false;
@@ -294,8 +436,9 @@ bool ResolveSkeleton(uint8_t* mesh)
         if (k.shoulderGear[p]) { k.shoulderGear[i] = true; continue; }
         const wchar_t* pn = NameOf(*(const unsigned*)(bones + p * kMeshBoneSize));
         for (int s = 0; s < 2; s++) {
-            if (i == k.arm[s].shoulder) continue;
-            if ((k.armour[i] && p == k.arm[s].shoulder) || (pn && wcsstr(pn, L"_Arm01_Clav_XB") && Starts(pn, side[s])))
+            if (i == k.arm[s].shoulder || i == k.arm[s].elbow) continue;
+            if (p == k.arm[s].shoulder || p == k.clav[s] ||
+                (pn && wcsstr(pn, L"_Arm01_Clav_XB") && Starts(pn, side[s])))
                 k.shoulderGear[i] = true;
         }
         if (k.shoulderGear[i]) {
@@ -310,13 +453,27 @@ bool ResolveSkeleton(uint8_t* mesh)
             k.armsOk = false;
     }
     const wchar_t* who = NameOf(*(const unsigned*)(mesh + 4));
-    if (k.armsOk && who) {   // the robot's model names the character (the vehicle form keeps the last one)
+    {
         std::lock_guard<std::mutex> lk(g_characterMx);
-        wcsncpy_s(g_character, who, _TRUNCATE);
+        if (k.armsOk && who) {
+            wcsncpy_s(g_character, who, _TRUNCATE);
+            g_vehicleName[0] = 0;
+            g_vehicleIsJet = false;
+            g_vehicleIsTank = false;
+        } else if (!k.armsOk && who) {
+            wcsncpy_s(g_vehicleName, who, _TRUNCATE);
+            g_vehicleIsJet = IsJetName(who) || IsJetName(g_character);
+            g_vehicleIsTank = !g_vehicleIsJet && (IsTankName(who) || IsTankName(g_character));
+        }
     }
-    Log("ik: skeleton %p %ls, %d bones, arms %s (L %d/%d/%d R %d/%d/%d weapon %d) head %d", mesh, who ? who : L"?", n,
-        k.armsOk ? "found" : "NOT found", k.arm[0].shoulder, k.arm[0].elbow, k.arm[0].hand, k.arm[1].shoulder, k.arm[1].elbow,
-        k.arm[1].hand, k.arm[1].weapon, k.head);
+    Log("ik: skeleton %p %ls, %d bones, arms %s (L %d/%d/%d R %d/%d/%d weapon %d) head %d spine %d/%d/%d legs L(%d/%d/%d/%d %s) R(%d/%d/%d/%d %s)%s",
+        mesh, who ? who : L"?", n, k.armsOk ? "found" : "NOT found",
+        k.arm[0].shoulder, k.arm[0].elbow, k.arm[0].hand,
+        k.arm[1].shoulder, k.arm[1].elbow, k.arm[1].hand, k.arm[1].weapon,
+        k.head, k.spine[0], k.spine[1], k.spine[2],
+        k.thigh[0], k.knee[0], k.ankle[0], k.toes[0], k.legBind[0].ok ? "ok" : "fb",
+        k.thigh[1], k.knee[1], k.ankle[1], k.toes[1], k.legBind[1].ok ? "ok" : "fb",
+        (!k.armsOk && g_vehicleIsJet) ? " [JET]" : "");
     return true;
 }
 
@@ -367,6 +524,13 @@ struct Gun {
     Vec3 grip;                       // front grip in gun space (gun units, unscaled)
 } g_gun;
 int g_gunSide = 1;              // the arm holding the gun (1 right; 0 left - VRGunHand)
+// Smooth Transformers weapon <-> empty-hand morph animation (0.0 = fully empty hand, 1.0 = fully deployed gun)
+static float g_gunMorph = 1.0f;
+static float g_swapMorph = 1.0f;
+static bool  g_gunMorphTargetWas = true;
+static uint8_t* g_morphLastSkel = nullptr;
+static float g_morphGunPhase = 1.0f;   // 0..1 eased gun deploy factor
+static float g_morphArmPhase = 0.0f;   // 0..1 eased forearm/hand unfold factor
 
 // The arm model: the robot's whole forearm (CP_<robot>Arm_SKEL), which the game attaches to the right forearm while
 // the gun is folded away (a grenade throw, a pickup, a melee attack). An empty right hand wears it, so it is a
@@ -562,13 +726,21 @@ void CaptureGun(const Att* r)
         in.pos.x, in.pos.y, in.pos.z, g_gun.size);
 }
 
-// The posed gun into its attachment entry, on the gun hand's bone.
+// The posed gun into its attachment entry, on the gun hand's bone (with smooth Cybertronian morph retract/fold).
 bool PlaceGunEntry(const Pose* pose)
 {
     Att* r = FindAtt(g_gun.comp);
     int hb = g_sk.arm[g_gunSide].hand;
     if (!r || !g_gun.entry || hb < 0) return false;
     Pose g = g_gun.pose;
+    const float gp = g_morphGunPhase;
+    if (gp < 0.999f) {
+        // Retract gun back into forearm and pitch-fold smoothly as it transforms into the robot arm
+        float inv = 1.0f - gp;
+        g.pos = Add(g.pos, Scale(g.ax[0], -16.0f * inv));
+        Mat3 fold = AxisAngle(g.ax[1], 14.0f * 0.0174533f * inv);
+        for (auto& a : g.ax) a = Mul(fold, a);
+    }
     for (auto& a : g.ax) a = Scale(a, g_gun.size);
     WriteEntry(r, g_gun.entry, g, hb, pose);
     return true;
@@ -593,7 +765,7 @@ uintptr_t g_readLo, g_readHi;
 bool Readable(const void* p, size_t n)
 {
     uintptr_t a = (uintptr_t)p;
-    if (a < 0x10000) return false;
+    if (a < 0x10000 || a + n < a) return false;
     if (a >= g_readLo && a + n <= g_readHi) return true;
     MEMORY_BASIC_INFORMATION mbi;
     if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return false;
@@ -773,7 +945,8 @@ void UpdateGun(uint8_t* mesh)
             CaptureGun(r);
         }
         g_gun.lastSeen = now;
-        SetScale(r, use ? g_cfg.weaponScale : 0.001f);
+        const float gunScaleLive = fmaxf(g_cfg.weaponScale * g_morphGunPhase, 0.001f);
+        SetScale(r, (use || g_morphGunPhase > 0.01f) ? gunScaleLive : 0.001f);
         // muzzle flashes: particle systems attached to the gun, right at the eyes; also gives the weapon's names
         uint8_t* fx = *(uint8_t**)(found + kCompAttachments);
         int fxCount = *(int*)(found + kCompAttachments + 4);
@@ -796,6 +969,11 @@ void UpdateGun(uint8_t* mesh)
             if (identify && tn) { names += L' '; names += tn; }
         }
         if (identify) {
+            if (g_morphLastSkel && skel && g_morphLastSkel != skel && use) {
+                g_swapMorph = 0.0f;   // mechanical deploy pop-in when switching between Weapon A and Weapon B
+                VRHaptic(g_gunSide, 0.36f, 0.04f);
+            }
+            g_morphLastSkel = skel;
             g_gun.skelMesh = skel;
             g_gun.scoped = MatchesScopeList(names);
             g_gun.hasGrip = false;
@@ -879,7 +1057,7 @@ float TwistAbout(Vec3 d, const Vec3 a[3], const Vec3 b[3])
 // the hand, the forearm takes half of the wrist's roll and the hand gets `handAx` at `handSize`. Both bones and the
 // armour on them are ArmSize thick (the upper arm also LimbThickness). With `holdAx` the forearm is part of the gun
 // instead (see SolveGunArm).
-const float kMaxReach = 1.4f;
+const float kMaxReach = 1.12f;
 const float kGunReach = 3.0f;   // the upper arm of the gun arm (the elbow stays in the gun's back end)
 float g_gunArmDbg[5];       // debug (armdump aim): the gun arm's upper arm and forearm, the shoulder to the elbow wanted, got
 void SolveArm(int side, Pose* pose, Vec3 wrist, const Vec3 ctrl[3], const Vec3 handAx[3], float handSize,
@@ -896,25 +1074,26 @@ void SolveArm(int side, Pose* pose, Vec3 wrist, const Vec3 ctrl[3], const Vec3 h
     Pose re = Compose(g_sk.ref[a.elbow], rs), rh = Compose(g_sk.ref[a.hand], re);
     float l1 = Len(Sub(re.pos, rs.pos)), l2 = Len(Sub(rh.pos, re.pos));
 
-    // shrug: the hand above the shoulder lifts the clavicle (up to 20 degrees)
+    // shrug: smoothstep lift of the clavicle when raising hand overhead (up to 18 deg)
     if (clav >= 0) {
+        auto smooth01 = [](float t) { t = fminf(fmaxf(t, 0.0f), 1.0f); return t * t * (3.0f - 2.0f * t); };
         Vec3 C = pose[clav].pos, c = Sub(rs.pos, C);
-        float lift = fminf(fmaxf(Dot(Sub(wrist, rs.pos), up) / fmaxf(l1 + l2, 1.0f), 0.0f), 1.0f);
+        float lift = smooth01(Dot(Sub(wrist, rs.pos), up) / fmaxf(l1 + l2, 1.0f));
         Vec3 axis = Cross(c, up);
         if (lift > 0.0f && Len(axis) > 1e-3f) {
-            Mat3 r = AxisAngle(Norm(axis), lift * 20.0f * 0.0174533f);
+            Mat3 r = AxisAngle(Norm(axis), lift * 18.0f * 0.0174533f);
             RotatePose(pose[clav], r);
             for (Pose* p : { &rs, &re, &rh }) { RotatePose(*p, r); p->pos = Add(C, Mul(r, Sub(p->pos, C))); }
         }
-        // reach: a hand near the end of the arm's reach draws the shoulder after it (forward, across, up - up to 25
-        // degrees about the clavicle's root), so the whole shoulder follows the hand
+        // reach: smooth continuous clavicle pull as hand extends or crosses torso (0.45..1.05 reach, up to 24 deg)
         Vec3 toW = Sub(wrist, C);
         c = Sub(rs.pos, C);
         float reach = Len(Sub(wrist, rs.pos)) / fmaxf(l1 + l2, 1.0f);
+        float reachW = smooth01((reach - 0.45f) / 0.60f);
         Vec3 axis2 = Cross(c, toW);
-        if (reach > 0.8f && Len(axis2) > 1e-3f && Len(toW) > 1e-3f) {
+        if (reachW > 0.001f && Len(axis2) > 1e-3f && Len(toW) > 1e-3f) {
             float want = acosf(fminf(fmaxf(Dot(Norm(c), Norm(toW)), -1.0f), 1.0f));
-            float ang = fminf(want, fminf((reach - 0.8f) / 0.3f, 1.0f) * 25.0f * 0.0174533f);
+            float ang = fminf(want * 0.65f, reachW * 24.0f * 0.0174533f);
             Mat3 r = AxisAngle(Norm(axis2), ang);
             RotatePose(pose[clav], r);
             for (Pose* p : { &rs, &re, &rh }) { RotatePose(*p, r); p->pos = Add(C, Mul(r, Sub(p->pos, C))); }
@@ -938,8 +1117,9 @@ void SolveArm(int side, Pose* pose, Vec3 wrist, const Vec3 ctrl[3], const Vec3 h
     l1 *= stretch;
     l2 *= stretch;
     float dist = fminf(fmaxf(Len(toT), fabsf(l1 - l2) + 0.5f), (l1 + l2) * 0.999f);
-    // pole: like a human elbow - behind the hand along the forearm, down, and out to the side
-    Vec3 pole = Norm(Add(Add(Scale(ctrl[0], -0.6f), Scale(up, -0.8f)), Scale(out, 0.5f)));
+    // hybrid anatomical elbow pole: back along forearm, down, out to side, plus natural forearm supination roll bias
+    float rollOutBias = Dot(handAx[2], out) * 0.18f;
+    Vec3 pole = Norm(Add(Add(Scale(ctrl[0], -0.58f), Scale(up, -0.82f)), Scale(out, 0.54f + rollOutBias)));
     Vec3 perp = Sub(pole, Scale(dir, Dot(pole, dir)));
     if (Len(perp) < 1e-3f) perp = Sub(out, Scale(dir, Dot(out, dir)));
     perp = Norm(perp);
@@ -1020,11 +1200,11 @@ void SolveArm(int side, Pose* pose, Vec3 wrist, const Vec3 ctrl[3], const Vec3 h
     StretchThin(sh, Sub(E, S), stretch1, g_cfg.limbThickness * thick);
     StretchThin(el, foreDir, stretch2, thick);
     if (holdAx) {
-        // the gun replaces the forearm and the hand (in the game nothing of them is left past the elbow): shrunk to
-        // a point at the elbow and inside the gun, not to stick out of it
+        // During weapon <-> hand morph, smoothly blend forearm/hand scale between concealed (0.01) and full handSize
         const float kGone = 0.01f;
-        for (auto& ax : el.ax) ax = Scale(ax, kGone);
-        handSize = kGone;
+        const float armK = kGone + (1.0f - kGone) * g_morphArmPhase;
+        for (auto& ax : el.ax) ax = Scale(ax, armK);
+        handSize = kGone + (handSize - kGone) * g_morphArmPhase;
     }
     pose[a.shoulder] = sh;
     pose[a.elbow] = el;
@@ -1041,8 +1221,488 @@ void SolveFreeArm(int side, Pose* pose, Vec3 target, const Vec3 ctrl[3])
     SolveArm(side, pose, target, ctrl, want, g_cfg.handScale);
 }
 
-// A leg of a crouching body: the hip went down, the ankle stays at `ankle` (its orientation too: the foot stays
-// flat) and the knee bends forward.
+// Rotate a bone and all of its descendants rigidly about `pivot` by `dR` (component space).
+void RotateSubtree(Pose* pose, int n, int rootBone, const Mat3& dR, Vec3 pivot)
+{
+    if (rootBone < 0 || rootBone >= n) return;
+    bool under[kMaxBones] = {};
+    under[rootBone] = true;
+    for (int i = rootBone; i < n; ++i) {
+        if (i != rootBone) {
+            int p = g_sk.parent[i];
+            if (p < 0 || !under[p]) continue;
+            under[i] = true;
+        }
+        pose[i].pos = Add(pivot, Mul(dR, Sub(pose[i].pos, pivot)));
+        RotatePose(pose[i], dR);
+    }
+}
+
+// Move a bone (and carry its descendants rigidly) to a new rotation `newRot` and position `newPos`.
+void MoveBoneSubtree(Pose* pose, int n, int rootBone, const Mat3& newRot, Vec3 newPos)
+{
+    if (rootBone < 0 || rootBone >= n) return;
+    Vec3 oldPos = pose[rootBone].pos;
+    Mat3 oldRot = PoseRotMat(pose[rootBone]);
+    Mat3 dR = Mul(newRot, Tr3(oldRot));
+    bool under[kMaxBones] = {};
+    under[rootBone] = true;
+    for (int i = rootBone; i < n; ++i) {
+        if (i != rootBone) {
+            int p = g_sk.parent[i];
+            if (p < 0 || !under[p]) continue;
+            under[i] = true;
+        }
+        pose[i].pos = Add(newPos, Mul(dR, Sub(pose[i].pos, oldPos)));
+        RotatePose(pose[i], dR);
+    }
+}
+
+// Singularity-free plane-locked 2-bone VR Leg IK solver (exact Bonelab sagittal knee hinge: zero outward twist,
+// zero sideways frog splay across 0..165 deg bend, flat terrain-aligned foot orientation).
+void SolveVRLeg(int side, Pose* pose, int n, Vec3 ankleWant, Vec3 kneePole, Vec3 footFwd, Vec3 footUp, bool useFootRot, bool* driven)
+{
+    int t = g_sk.thigh[side], k = g_sk.knee[side], a = g_sk.ankle[side];
+    if (t < 0 || k < 0 || a < 0 || t >= n || k >= n || a >= n || g_sk.parent[k] != t || g_sk.parent[a] != k) return;
+    Vec3 T = pose[t].pos, K = pose[k].pos, A = pose[a].pos;
+    float l1 = Len(Sub(K, T)), l2 = Len(Sub(A, K));
+    if (l1 < 1e-3f || l2 < 1e-3f) return;
+    Mat3 oldFootRot = PoseRotMat(pose[a]);
+    Vec3 toA = Sub(ankleWant, T);
+    float rawDist = Len(toA);
+    Vec3 dir = rawDist > 1e-3f ? Scale(toA, 1.0f / rawDist) : Scale(footUp, -1.0f);
+    float maxL = (l1 + l2) * 0.992f;
+    float minL = fabsf(l1 - l2) + 2.0f;
+    float dist = fminf(fmaxf(rawDist, minL), maxL);
+    Vec3 perp = Sub(kneePole, Scale(dir, Dot(kneePole, dir)));
+    if (Len(perp) < 1e-3f) perp = Sub(footFwd, Scale(dir, Dot(footFwd, dir)));
+    if (Len(perp) < 1e-3f) return;
+    perp = Norm(perp);
+    float cosA = fminf(fmaxf((l1 * l1 + dist * dist - l2 * l2) / (2.0f * l1 * dist), -1.0f), 1.0f);
+    float sinA = sqrtf(fmaxf(1.0f - cosA * cosA, 0.0f));
+    Vec3 K2 = Add(T, Scale(Add(Scale(dir, cosA), Scale(perp, sinA)), l1));
+    Vec3 A2 = Add(T, Scale(dir, dist));
+
+    const LegBind& lb = g_sk.legBind[side];
+    if (lb.ok) {
+        Vec3 planeN = Norm(Cross(dir, perp));
+        Vec3 tDir = Norm(Sub(K2, T));
+        Vec3 sDir = Norm(Sub(A2, K2));
+        Vec3 tFwd = Norm(Cross(planeN, tDir));
+        Vec3 sFwd = Norm(Cross(planeN, sDir));
+        Mat3 thighRot = Mul(FrameCols(tDir, tFwd), lb.tRefFrameT);
+        Mat3 kneeRot  = Mul(FrameCols(sDir, sFwd), lb.sRefFrameT);
+        MoveBoneSubtree(pose, n, t, thighRot, T);
+        MoveBoneSubtree(pose, n, k, kneeRot, K2);
+        Mat3 footRot = oldFootRot;
+        if (useFootRot) {
+            Vec3 ff = Sub(footFwd, Scale(footUp, Dot(footFwd, footUp)));
+            if (Len(ff) > 1e-3f) footRot = Mul(FrameCols(Norm(ff), Norm(footUp)), lb.footRefLocal);
+        }
+        MoveBoneSubtree(pose, n, a, footRot, A2);
+    } else {
+        Mat3 r1 = RotFromTo(Sub(K, T), Sub(K2, T));
+        RotateSubtree(pose, n, t, r1, T);
+        Mat3 r2 = RotFromTo(Sub(pose[a].pos, pose[k].pos), Sub(A2, K2));
+        MoveBoneSubtree(pose, n, k, Mul(r2, PoseRotMat(pose[k])), K2);
+        MoveBoneSubtree(pose, n, a, oldFootRot, A2);
+    }
+    driven[t] = driven[k] = driven[a] = true;
+}
+
+// Persistent Bonelab planted-foot & 3-bone spine VRIK state (world space)
+struct PlantedFoot {
+    bool  valid = false;
+    Vec3  posW = {};
+    Vec3  normalW = { 0, 0, 1 };
+    float yawRad = 0.0f;
+    bool  stepping = false;
+    float stepT = 1.0f;
+    Vec3  fromW = {}, toW = {};
+    float fromYaw = 0.0f, toYaw = 0.0f;
+};
+static PlantedFoot g_vrikFoot[2];
+static void* g_vrikFootPawn = nullptr;
+static LARGE_INTEGER g_vrikLastT = {}, g_vrikFreq = {};
+static float g_vrikStandW = 1.0f, g_vrikAirW = 0.0f;
+static float g_vrikSpinePitch = 0.0f, g_vrikSpineRoll = 0.0f, g_vrikSpineYaw = 0.0f;
+
+// Full Boneworks/Bonelab lower-body + 3-bone spine VRIK (runs on eye 0 before arm IK):
+// - Telescopic capsule height compensation + athletic squat with 22% pelvis counterbalance
+// - Planted-foot alternating stepper with WorldWallSweep terrain/slope grounding (zero foot slide!)
+// - Airborne/climbing athletic leg tuck dangle
+// - 3-vertebrae procedural spine lean (COM offset + crouch + sprint + landing spring + hand-reach twist)
+void ApplyBoneworksVRIK(Pose* pose, int n, const Pose& compToWorld, const Pose& worldToComp,
+                        float pelvisYawRel, float headYawRel, float dt, bool* driven)
+{
+    if (!g_cfg.crouchLegs || g_cfg.showBody <= 0 || WeaponsOnTurret()) {
+        g_vrikFoot[0].valid = g_vrikFoot[1].valid = false;
+        return;
+    }
+    for (int s = 0; s < 2; ++s) {
+        if (g_sk.thigh[s] < 0 || g_sk.knee[s] < 0 || g_sk.ankle[s] < 0 ||
+            g_sk.thigh[s] >= n || g_sk.knee[s] >= n || g_sk.ankle[s] >= n ||
+            g_sk.parent[g_sk.knee[s]] != g_sk.thigh[s] || g_sk.parent[g_sk.ankle[s]] != g_sk.knee[s])
+            return;
+    }
+
+    const float scale = fmaxf(Len(compToWorld.ax[0]), 1e-4f);
+    const float ws = fmaxf(CameraEffectiveWorldScale(), 50.0f);
+    const uintptr_t pawnU = (uintptr_t)g_pawn;
+
+    // Read pawn velocity & physics state (UE3 Actor.Velocity / Actor.physics)
+    static int oVel = -2, oPhys = -2;
+    if (oVel == -2) {
+        oVel = PropOffset("Engine.Actor.Velocity");
+        oPhys = PropOffset("Engine.Actor.physics");
+    }
+    float velF[3] = {};
+    if (oVel > 0) ReadMem(pawnU + oVel, velF, 12);
+    uint8_t phys = 1;
+    if (oPhys > 0) ReadMem(pawnU + oPhys, &phys, 1);
+
+    const bool inAir = (phys == 2);
+    const bool climbing = CameraIsClimbing();
+    const float hSpd = sqrtf(velF[0] * velF[0] + velF[1] * velF[1]);
+    const bool stickMoving = (hSpd > 75.0f) && !inAir && !climbing;
+
+    const float cylDelta = CameraCylCenterDeltaUU();
+    const float landDip = CameraLandDipUU();
+    const float legTuck = CameraLegTuck01();
+    const float drop = fmaxf(CameraHeadDropUU() - 0.04f * ws, 0.0f) + landDip;
+    const float sprint01 = VRBonelabSprint01();
+
+    const float bodyYawRad = g_bodyYaw + pelvisYawRel;
+    const float headYawRad = g_bodyYaw + headYawRel;
+    const Vec3 bodyFwdW   = { cosf(bodyYawRad), sinf(bodyYawRad), 0.0f };
+    const Vec3 bodyRightW = { -sinf(bodyYawRad), cosf(bodyYawRad), 0.0f };
+    const Vec3 upC        = Norm(DirTo(worldToComp, { 0, 0, 1 }));
+    const Vec3 pelvisFwd  = Norm(DirTo(worldToComp, bodyFwdW));
+    const Vec3 pelvisRight = Norm(DirTo(worldToComp, bodyRightW));
+
+    const float leg = Len(Sub(pose[g_sk.knee[0]].pos, pose[g_sk.thigh[0]].pos)) +
+                      Len(Sub(pose[g_sk.ankle[0]].pos, pose[g_sk.knee[0]].pos));
+    if (leg < 10.0f) return;
+
+    // 1) Telescopic capsule compensation + eye/shoulder torso elevation + squat drop + 22% Bonelab pelvis counterbalance
+    const float compShift = -cylDelta / scale;
+    const float crouchC = (legTuck > 0.05f || climbing) ? 0.0f : fminf(drop / scale, leg * 0.64f);
+    const float squatBackC = crouchC * 0.22f;
+
+    // Raise torso when animated idle/crouch posture sits below VR eye height, bounded so feet stay planted
+    static float s_torsoLiftC = 0.0f;
+    static void* s_torsoLiftPawn = nullptr;
+    if (s_torsoLiftPawn != g_pawn) { s_torsoLiftPawn = g_pawn; s_torsoLiftC = 0.0f; }
+    float wantLiftC = 0.0f, spineLiftC = 0.0f;
+    if (g_sk.head >= 0 || g_sk.chest >= 0) {
+        const int refBone = g_sk.head >= 0 ? g_sk.head : g_sk.chest;
+        const float boneEyeOffW = (g_sk.head >= 0) ? (0.04f * ws) : (0.28f * ws);
+        Vec3 refW = PointTo(compToWorld, Add(pose[refBone].pos, Scale(upC, compShift)));
+        float gapW = (g_viewPos.z - boneEyeOffW) - (refW.z - crouchC * scale);
+        float thighAboveAnkle = Dot(Sub(pose[g_sk.thigh[0]].pos, pose[g_sk.ankle[0]].pos), upC);
+        float maxStraightLiftC = fmaxf(leg * 1.02f - thighAboveAnkle, 0.0f);
+        float wantRawC = fminf(fmaxf(gapW / scale, 0.0f), (0.40f * ws) / scale);
+        wantLiftC = fminf(wantRawC, maxStraightLiftC);
+        spineLiftC = fminf(fmaxf(wantRawC - wantLiftC, 0.0f), (0.14f * ws) / scale);
+    }
+    if (dt > 0.0f) {
+        float kLift = fminf(dt / 0.10f, 1.0f);
+        s_torsoLiftC += (wantLiftC - s_torsoLiftC) * kLift;
+    } else {
+        s_torsoLiftC = wantLiftC;
+    }
+    if (s_torsoLiftC > 0.25f || spineLiftC > 0.25f) {
+        static DWORD s_liftLogAt = 0;
+        static float s_lastLoggedLift = -1.0f;
+        DWORD nwL = GetTickCount();
+        if (fabsf(s_torsoLiftC + spineLiftC - s_lastLoggedLift) > 2.5f && nwL - s_liftLogAt > 1500) {
+            s_liftLogAt = nwL;
+            s_lastLoggedLift = s_torsoLiftC + spineLiftC;
+            Log("ik: torso align lift=+%.1f uu spine=+%.1f uu (eyeZ=%.0f scale=%.0f crouchC=%.1f)",
+                s_torsoLiftC, spineLiftC, g_viewPos.z, ws, crouchC);
+        }
+    }
+
+    const float bodyDz = compShift + s_torsoLiftC - crouchC;
+
+    // Snapshot raw animated ankle world positions (compensated to standing ground plane) BEFORE shifting body
+    Vec3 animAnkleW[2];
+    for (int s = 0; s < 2; ++s) {
+        Vec3 aC = Add(pose[g_sk.ankle[s]].pos, Scale(upC, compShift));
+        animAnkleW[s] = PointTo(compToWorld, aC);
+    }
+
+    if (fabsf(bodyDz) > 1e-3f || squatBackC > 1e-3f) {
+        Vec3 shift = Sub(Scale(upC, bodyDz), Scale(pelvisFwd, squatBackC));
+        for (int i = 0; i < n; ++i) pose[i].pos = Add(pose[i].pos, shift);
+    }
+
+    // 2) Smooth mode weights (Standing/Planted vs Walking vs Airborne/Climbing)
+    const bool bonelabIK = g_cfg.physLocomotion != 0;
+    const float wantAir = (inAir || climbing || legTuck > 0.04f) ? 1.0f : 0.0f;
+    const float wantStand = (!stickMoving && wantAir < 0.5f) ? 1.0f : 0.0f;
+    if (dt > 0.0f) {
+        g_vrikAirW += (wantAir - g_vrikAirW) * fminf(dt / (climbing ? 0.045f : 0.09f), 1.0f);
+        g_vrikStandW += (wantStand - g_vrikStandW) * fminf(dt / 0.13f, 1.0f);
+        if (g_vrikAirW < 0.004f && wantAir == 0.0f) g_vrikAirW = 0.0f;
+        if (g_vrikStandW < 0.004f && wantStand == 0.0f) g_vrikStandW = 0.0f;
+    }
+
+    Vec3 T0W = PointTo(compToWorld, pose[g_sk.thigh[0]].pos);
+    Vec3 T1W = PointTo(compToWorld, pose[g_sk.thigh[1]].pos);
+    Vec3 hipMidW = Scale(Add(T0W, T1W), 0.5f);
+    float hipSpanW = Len(Sub(T1W, T0W));
+    const float stanceHalfW = fmaxf(hipSpanW * 0.58f, leg * scale * 0.145f);
+    const float soleH0 = g_sk.legBind[0].ok ? g_sk.legBind[0].soleH : 14.0f;
+    const float baseFloorZ = fminf(animAnkleW[0].z, animAnkleW[1].z) - soleH0 * scale;
+
+    // Terrain raycast cache (35 ms / 6 uu XY)
+    struct FloorSample { void* pawn; float x, y, z; Vec3 nrm; DWORD tick; };
+    static FloorSample s_fc[4] = {};
+    static int s_fcW = 0;
+    const DWORD nowFc = GetTickCount();
+    auto sampleFloor = [&](Vec3 refXY, float soleW, Vec3& outNormal) -> float {
+        for (int ci = 0; ci < 4; ++ci) {
+            if (s_fc[ci].pawn == g_pawn && (nowFc - s_fc[ci].tick) < 35u) {
+                float dx = s_fc[ci].x - refXY.x, dy = s_fc[ci].y - refXY.y;
+                if (dx * dx + dy * dy < 36.0f) { outNormal = s_fc[ci].nrm; return s_fc[ci].z + soleW; }
+            }
+        }
+        outNormal = { 0, 0, 1 };
+        float groundZ = baseFloorZ;
+        float pa[3] = { refXY.x, refXY.y, hipMidW.z + 10.0f };
+        float pb[3] = { refXY.x, refXY.y, baseFloorZ - 55.0f };
+        float hp[3] = {}, hn[3] = {}, ht = 1.0f;
+        uintptr_t ha = 0;
+        if (WorldWallSweep(pawnU, pa, pb, 6.0f, hp, hn, &ht, &ha) && ht > 0.05f && hn[2] >= 0.72f) {
+            Vec3 nrm = Norm({ hn[0], hn[1], hn[2] });
+            if (nrm.z < 0.90f) {
+                float hL = sqrtf(nrm.x * nrm.x + nrm.y * nrm.y);
+                float k = hL > 1e-4f ? (0.435f / hL) : 0.0f;
+                nrm = Norm({ nrm.x * k, nrm.y * k, 0.90f });
+            }
+            outNormal = nrm;
+            groundZ = hp[2];
+        }
+        s_fc[s_fcW] = { g_pawn, refXY.x, refXY.y, groundZ, outNormal, nowFc };
+        s_fcW = (s_fcW + 1) & 3;
+        return groundZ + soleW;
+    };
+
+    if (g_vrikFootPawn != g_pawn) {
+        g_vrikFootPawn = g_pawn;
+        g_vrikFoot[0].valid = g_vrikFoot[1].valid = false;
+    }
+
+    Vec3 footTargetW[2];
+    Vec3 footNormalW[2] = { { 0, 0, 1 }, { 0, 0, 1 } };
+    float footYawW[2] = { bodyYawRad, bodyYawRad };
+    float footPitchDeg[2] = { 0.0f, 0.0f };
+
+    if (bonelabIK) {
+        Vec3 homeW[2];
+        for (int s = 0; s < 2; ++s) {
+            float sideSign = (s == 0) ? -1.0f : 1.0f;
+            float soleW = (g_sk.legBind[s].ok ? g_sk.legBind[s].soleH : 14.0f) * scale;
+            homeW[s] = Add(Add(hipMidW, Scale(bodyFwdW, squatBackC * scale)), Scale(bodyRightW, sideSign * stanceHalfW));
+            homeW[s].z = sampleFloor(homeW[s], soleW, footNormalW[s]);
+            if (!g_vrikFoot[s].valid || Len(Sub(g_vrikFoot[s].posW, homeW[s])) > leg * scale * 1.45f) {
+                g_vrikFoot[s].valid = true;
+                g_vrikFoot[s].posW = homeW[s];
+                g_vrikFoot[s].normalW = footNormalW[s];
+                g_vrikFoot[s].yawRad = bodyYawRad;
+                g_vrikFoot[s].stepping = false;
+                g_vrikFoot[s].stepT = 1.0f;
+            }
+        }
+        if (g_vrikStandW > 0.05f && g_vrikAirW < 0.5f) {
+            const float stepDistThresh = leg * scale * 0.24f;
+            const float stepYawThresh = 0.56f;
+            if (!g_vrikFoot[0].stepping && !g_vrikFoot[1].stepping) {
+                int bestS = -1;
+                float bestScore = 0.0f;
+                for (int s = 0; s < 2; ++s) {
+                    Vec3 d = Sub(homeW[s], g_vrikFoot[s].posW);
+                    float distXY = sqrtf(d.x * d.x + d.y * d.y);
+                    float dYaw = fabsf(remainderf(bodyYawRad - g_vrikFoot[s].yawRad, 6.2831853f));
+                    float score = fmaxf(distXY / fmaxf(stepDistThresh, 1.0f), dYaw / stepYawThresh);
+                    if (score > 1.0f && score > bestScore) { bestScore = score; bestS = s; }
+                }
+                if (bestS >= 0) {
+                    PlantedFoot& pf = g_vrikFoot[bestS];
+                    pf.stepping = true; pf.stepT = 0.0f;
+                    pf.fromW = pf.posW; pf.toW = homeW[bestS];
+                    pf.fromYaw = pf.yawRad; pf.toYaw = bodyYawRad;
+                }
+            }
+            for (int s = 0; s < 2; ++s) {
+                PlantedFoot& pf = g_vrikFoot[s];
+                float soleW = (g_sk.legBind[s].ok ? g_sk.legBind[s].soleH : 14.0f) * scale;
+                if (pf.stepping) {
+                    pf.stepT += dt / 0.21f;
+                    pf.toW = homeW[s];
+                    pf.toYaw = bodyYawRad;
+                    if (pf.stepT >= 1.0f) {
+                        pf.stepping = false; pf.stepT = 1.0f;
+                        pf.posW = pf.toW; pf.yawRad = pf.toYaw;
+                    } else {
+                        float u = pf.stepT;
+                        float sm = u * u * (3.0f - 2.0f * u);
+                        pf.posW = Add(Scale(pf.fromW, 1.0f - sm), Scale(pf.toW, sm));
+                        pf.posW.z += sinf(u * 3.14159265f) * (leg * scale * 0.14f);
+                        pf.yawRad = pf.fromYaw + remainderf(pf.toYaw - pf.fromYaw, 6.2831853f) * sm;
+                        footPitchDeg[s] = -sinf(u * 3.14159265f) * 14.0f;
+                    }
+                } else {
+                    pf.posW.z = sampleFloor(pf.posW, soleW, pf.normalW);
+                }
+                footNormalW[s] = pf.normalW;
+            }
+        } else {
+            for (int s = 0; s < 2; ++s) {
+                float soleW = (g_sk.legBind[s].ok ? g_sk.legBind[s].soleH : 14.0f) * scale;
+                g_vrikFoot[s].stepping = false; g_vrikFoot[s].stepT = 1.0f;
+                Vec3 nrm;
+                float gz = sampleFloor(animAnkleW[s], soleW, nrm);
+                g_vrikFoot[s].posW = { animAnkleW[s].x, animAnkleW[s].y, inAir ? animAnkleW[s].z : gz };
+                g_vrikFoot[s].normalW = nrm;
+                g_vrikFoot[s].yawRad = bodyYawRad;
+                footNormalW[s] = nrm;
+            }
+        }
+
+        for (int s = 0; s < 2; ++s) {
+            Vec3 groundedAnim = animAnkleW[s];
+            if (!inAir && !climbing) {
+                float soleW = (g_sk.legBind[s].ok ? g_sk.legBind[s].soleH : 14.0f) * scale;
+                Vec3 nrm;
+                float floorZ = sampleFloor(animAnkleW[s], soleW, nrm);
+                float animLift = fmaxf(animAnkleW[s].z - (baseFloorZ + soleW), 0.0f);
+                groundedAnim.z = floorZ + animLift;
+                if (g_vrikStandW < 0.5f) footNormalW[s] = nrm;
+            }
+            footTargetW[s] = Add(Scale(groundedAnim, 1.0f - g_vrikStandW), Scale(g_vrikFoot[s].posW, g_vrikStandW));
+            footYawW[s] = bodyYawRad + remainderf(g_vrikFoot[s].yawRad - bodyYawRad, 6.2831853f) * g_vrikStandW;
+        }
+
+        if (g_vrikAirW > 0.005f) {
+            const float tk = fminf(fmaxf(legTuck, 0.0f), 1.0f);
+            const float hangYawRad = climbing ? headYawRad : bodyYawRad;
+            const Vec3 hangFwdW = { cosf(hangYawRad), sinf(hangYawRad), 0.0f };
+            const Vec3 hangRightW = { -sinf(hangYawRad), cosf(hangYawRad), 0.0f };
+            const float velFwd = climbing ? 0.0f : (velF[0] * hangFwdW.x + velF[1] * hangFwdW.y);
+            const float strideBias = climbing ? 0.0f : (fminf(fmaxf(velFwd / 1400.0f, -1.0f), 1.0f) * (leg * scale * 0.14f));
+            const float effAirW = climbing ? 1.0f : g_vrikAirW;
+            for (int s = 0; s < 2; ++s) {
+                float sideSign = (s == 0) ? -1.0f : 1.0f;
+                float hangLen = climbing ? (leg * scale * 0.64f) : (leg * scale * (0.84f - 0.42f * tk));
+                float fwdOff = climbing ? (-leg * scale * 0.12f)
+                    : ((s == 0 ? strideBias : -strideBias) * (1.0f - 0.7f * tk) - leg * scale * (0.06f + 0.14f * tk));
+                Vec3 airAnkle = Add(hipMidW, Add(Scale(hangRightW, sideSign * stanceHalfW), Scale(hangFwdW, fwdOff)));
+                airAnkle.z = hipMidW.z - hangLen;
+                footTargetW[s] = Add(Scale(footTargetW[s], 1.0f - effAirW), Scale(airAnkle, effAirW));
+                footNormalW[s] = Norm(Add(Scale(footNormalW[s], 1.0f - effAirW), Scale(Vec3{ 0, 0, 1 }, effAirW)));
+                footYawW[s] = hangYawRad;
+                footPitchDeg[s] += effAirW * (climbing ? 12.0f : (15.0f * (1.0f - 0.35f * tk)));
+            }
+        }
+
+        // Slope pelvis dip adaptation
+        if (g_vrikStandW > 0.2f && g_vrikAirW < 0.2f && !climbing) {
+            float maxReach = leg * scale * 0.96f;
+            float needDipW = 0.0f;
+            for (int s = 0; s < 2; ++s) {
+                float d = Len(Sub(footTargetW[s], s == 0 ? T0W : T1W));
+                if (d > maxReach) needDipW = fmaxf(needDipW, d - maxReach);
+            }
+            needDipW = fminf(needDipW, leg * scale * 0.22f) * g_vrikStandW;
+            if (needDipW > 0.5f) {
+                Vec3 dipV = Scale(upC, -needDipW / scale);
+                for (int i = 0; i < n; ++i) pose[i].pos = Add(pose[i].pos, dipV);
+            }
+        }
+
+        // Solve BOTH legs via sagittal SolveVRLeg
+        if (g_vrikStandW > 0.02f || g_vrikAirW > 0.02f || crouchC > 0.5f || landDip > 0.5f) {
+            for (int s = 0; s < 2; ++s) {
+                float sideSign = (s == 0) ? -1.0f : 1.0f;
+                Vec3 fFwdW = { cosf(footYawW[s]), sinf(footYawW[s]), 0.0f };
+                Vec3 fRightW = { -sinf(footYawW[s]), cosf(footYawW[s]), 0.0f };
+                Vec3 refFwdW = climbing ? fFwdW : bodyFwdW;
+                Vec3 refRightW = climbing ? fRightW : bodyRightW;
+                Vec3 kneePoleW = Norm(Add(Add(Scale(refFwdW, 0.70f), Scale(fFwdW, 0.30f)), Scale(refRightW, sideSign * 0.08f)));
+                Vec3 fUpW = footNormalW[s];
+                if (fabsf(footPitchDeg[s]) > 0.5f) {
+                    float pr = footPitchDeg[s] * 0.0174533f;
+                    fFwdW = Norm(Add(Scale(fFwdW, cosf(pr)), Scale(fUpW, -sinf(pr))));
+                    fUpW = Norm(Cross(fRightW, fFwdW));
+                    if (fUpW.z < 0.0f) fUpW = Scale(fUpW, -1.0f);
+                }
+                SolveVRLeg(s, pose, n, PointTo(worldToComp, footTargetW[s]),
+                           Norm(DirTo(worldToComp, kneePoleW)),
+                           Norm(DirTo(worldToComp, fFwdW)),
+                           Norm(DirTo(worldToComp, fUpW)), true, driven);
+            }
+        }
+
+        // 3) 3-Bone Procedural Spine Lean (COM offset + squat pitch + Bonelab sprint lean + landing spring)
+        int spValid = 0;
+        for (int k = 0; k < 3; ++k) if (g_sk.spine[k] >= 0 && g_sk.spine[k] < n) ++spValid;
+        if (spValid > 0) {
+            Vec3 footMidW = Scale(Add(footTargetW[0], footTargetW[1]), 0.5f);
+            Vec3 overFeet = Sub(g_viewPos, footMidW);
+            float fwdM = (overFeet.x * bodyFwdW.x + overFeet.y * bodyFwdW.y) / ws;
+            float sideM = (overFeet.x * bodyRightW.x + overFeet.y * bodyRightW.y) / ws;
+            float leanFwdDeg  = fminf(fmaxf(fwdM * 24.0f, -10.0f), 16.0f);
+            float leanSideDeg = fminf(fmaxf(sideM * 22.0f, -14.0f), 14.0f);
+            float crouchPitchDeg = (crouchC / leg) * 24.0f;
+            float sprintPitchDeg = 0.0f;   // no walk/sprint forward swing leaking into shoulders/arms
+            float landPitchDeg   = fminf(landDip / 45.0f, 1.0f) * 9.0f;
+            float targetPitch = climbing ? 4.0f : fminf(fmaxf(leanFwdDeg + crouchPitchDeg + sprintPitchDeg + landPitchDeg, -10.0f), 26.0f);
+            float targetRoll  = climbing ? 0.0f : leanSideDeg;
+            float targetYaw   = climbing ? 0.0f : fminf(fmaxf(remainderf(headYawRad - bodyYawRad, 6.2831853f) * 57.29578f * 0.28f, -22.0f), 22.0f);
+            float spAlpha = fminf(dt / 0.08f, 1.0f);
+            g_vrikSpinePitch += (targetPitch - g_vrikSpinePitch) * spAlpha;
+            g_vrikSpineRoll  += (targetRoll  - g_vrikSpineRoll)  * spAlpha;
+            g_vrikSpineYaw   += (targetYaw   - g_vrikSpineYaw)   * spAlpha;
+            if (fabsf(g_vrikSpinePitch) > 0.3f || fabsf(g_vrikSpineRoll) > 0.3f || fabsf(g_vrikSpineYaw) > 0.3f) {
+                const float w3[3] = { 0.25f, 0.35f, 0.40f };
+                float wSum = 0.0f;
+                for (int k = 0; k < 3; ++k) if (g_sk.spine[k] >= 0 && g_sk.spine[k] < n) wSum += w3[k];
+                const float kDeg2Rad = 0.0174533f;
+                Vec3 pitchAxis = Norm(Cross(upC, pelvisFwd));
+                for (int k = 0; k < 3; ++k) {
+                    int sb = g_sk.spine[k];
+                    if (sb < 0 || sb >= n) continue;
+                    float frac = w3[k] / fmaxf(wSum, 0.01f);
+                    Mat3 dR = Mul(AxisAngle(upC, g_vrikSpineYaw * frac * kDeg2Rad),
+                              Mul(AxisAngle(pitchAxis, g_vrikSpinePitch * frac * kDeg2Rad),
+                                  AxisAngle(pelvisFwd, g_vrikSpineRoll * frac * kDeg2Rad)));
+                    RotateSubtree(pose, n, sb, dR, pose[sb].pos);
+                }
+            }
+        }
+        // Bounded upper-spine lift when eyes sit above max leg extension so shoulders never droop while feet stay planted
+        if (spineLiftC > 0.1f && g_sk.chest >= 0 && g_sk.chest < n) {
+            bool upTree[kMaxBones] = {};
+            Vec3 upShift = Scale(upC, spineLiftC);
+            for (int i = 0; i < n; ++i) {
+                int p = g_sk.parent[i];
+                upTree[i] = (i == g_sk.chest) || (p >= 0 && upTree[p] && i != g_sk.thigh[0] && i != g_sk.thigh[1]);
+                if (upTree[i]) pose[i].pos = Add(pose[i].pos, upShift);
+            }
+        }
+    } else if (crouchC > 0.01f) {
+        Vec3 kneeFwd[2] = {
+            Norm(Add(pelvisFwd, Scale(pelvisRight, -0.08f))),
+            Norm(Add(pelvisFwd, Scale(pelvisRight,  0.08f)))
+        };
+        for (int s = 0; s < 2; ++s)
+            SolveVRLeg(s, pose, n, PointTo(worldToComp, animAnkleW[s]), kneeFwd[s], pelvisFwd, upC, true, driven);
+    }
+}
+
+// A leg of a crouching body: legacy fallback kept for reference.
 void CrouchLeg(int side, Pose* pose, Vec3 ankle, Vec3 fwd, bool* driven)
 {
     int t = g_sk.thigh[side], k = g_sk.knee[side], a = g_sk.ankle[side];
@@ -1253,6 +1913,10 @@ void PlaceBelt(uint8_t* comp, const Pose* pose, const Pose& compToWorld)
         Vec3 rel = Sub(Scale(InFrame(Sub(at, hips.pos), u), 1.0f / s), Scale(centre, size / s));
         float* loc = (float*)(e + 8);
         loc[0] = rel.x; loc[1] = rel.y; loc[2] = rel.z;
+        int* rot = (int*)(e + 0x14);
+        rot[0] = rot[1] = rot[2] = 0;
+        float* asc = (float*)(e + 0x20);
+        asc[0] = asc[1] = asc[2] = 1.0f;
         // its size the same whatever the hips' scale
         *(float*)(belt + kCompScale) = size / s;
         static DWORD logAt;
@@ -1265,6 +1929,19 @@ void PlaceBelt(uint8_t* comp, const Pose* pose, const Pose& compToWorld)
         }
         return;
     }
+}
+
+static std::mutex g_wristFrameMx;
+static float g_wristAxisW[2][3];
+static float g_wristNormW[2][3];
+static DWORD g_wristFrameAt[2];
+
+static void StoreWristFrame(int side, const Vec3& ax, const Vec3& nrm)
+{
+    std::lock_guard<std::mutex> lk(g_wristFrameMx);
+    g_wristAxisW[side][0] = ax.x; g_wristAxisW[side][1] = ax.y; g_wristAxisW[side][2] = ax.z;
+    g_wristNormW[side][0] = nrm.x; g_wristNormW[side][1] = nrm.y; g_wristNormW[side][2] = nrm.z;
+    g_wristFrameAt[side] = GetTickCount() | 1;
 }
 
 void OnSkelPose(uint8_t* comp)
@@ -1313,21 +1990,43 @@ void OnSkelPose(uint8_t* comp)
         static bool moved[kMaxBones], driven[kMaxBones];
         for (int i = 0; i < n; i++) { anim[i] = pose[i] = Load(bases + i * 16); moved[i] = driven[i] = false; }
 
+        const bool xformOut = CameraTransformOutside();
+        const bool showFullBody = CameraCutsceneGlideOutside() || xformOut;
+        if (xformOut) {
+            if (g_gun.entry) if (Att* r = FindAtt(g_gun.comp)) RestoreEntry(r, g_gun.entry);
+            if (Att* ar = g_armComp ? FindAtt(g_armComp) : nullptr) {
+                if (g_armEntry) RestoreEntry(ar, g_armEntry);
+                if (ar->sized) { RestoreScale(g_armComp); ar->sized = false; }
+            }
+            if (eye == 0) {
+                memcpy(g_frozen, anim, n * sizeof(Pose));
+                g_frozenCount = n;
+                g_frozenL2W = compToWorld;
+                g_frozenPawn = pawnNow;
+                g_gunWorldValid = false;
+            }
+            posed++;
+            return;
+        }
+
         // hand targets in the world, from the pawn's position now and the latched yaw (as the camera does)
-        // the eye base as the camera has it (glides when transforming, seated on a turret)
+        // the eye base as the camera has it (including stick/room crouch vertical shift, glides when transforming, seated on a turret)
         Vec3f eb = CameraEyeBase({ pawnNow.x, pawnNow.y, pawnNow.z }, g_bodyYaw);
-        Vec3 base = { eb.x, eb.y, eb.z };
+        Vec3 base = { eb.x, eb.y, eb.z + CameraBaseVerticalShiftUU() };
         for (int s = 0; s < 2; s++) {
             Hand& h = g_hand[s];
             h.pos = Add(base, YawRotate(h.localPos, g_bodyYaw));
             for (int k = 0; k < 3; k++) h.ax[k] = YawRotate(h.localAx[k], g_bodyYaw);
+            // While gripping a ledge/wall during physical climbing, anchor the hand solidly at the world grab point!
+            float climbPos[3] = {};
+            if (CameraClimbHandActive(s) && CameraClimbHandWorld(s, climbPos))
+                h.pos = { climbPos[0], climbPos[1], climbPos[2] };
         }
 
         // ---- 2. body ----
-        // spine and clavicles in the bind pose, standing on the animated hips' position
+        // spine and clavicles in the static bind pose on bind hips (no idle/walking bob/sway in arms/shoulders)
         if (g_sk.hips >= 0) {
             Pose hips = Compose(g_sk.ref[g_sk.hips], g_sk.ref[0]);
-            hips.pos = anim[g_sk.hips].pos;
             for (int i = 0; i < n; i++) {
                 int p = g_sk.parent[i];
                 if (p < 0) continue;
@@ -1344,9 +2043,14 @@ void OnSkelPose(uint8_t* comp)
         //    the head never gets more than 90 degrees away from it; walking (stick or room) lines it up at once
         //  - the chest twists over the pelvis toward where the hands are (between them, in front); without hands, a
         //    little with the head (12% of its angle up to 30 degrees, 45% beyond); at most 60 degrees
-        float crouch = 0.0f;   // how far the body went down (component units)
         static float pelvisYaw, chestYaw;   // relative to g_bodyYaw, as g_headYaw
+        float vrikDt = 0.016f;
         if (eye == 0) {
+            if (!g_vrikFreq.QuadPart) QueryPerformanceFrequency(&g_vrikFreq);
+            LARGE_INTEGER nowT; QueryPerformanceCounter(&nowT);
+            vrikDt = g_vrikLastT.QuadPart ? (float)((nowT.QuadPart - g_vrikLastT.QuadPart) / (double)g_vrikFreq.QuadPart) : 0.016f;
+            if (vrikDt < 0.001f || vrikDt > 0.1f) vrikDt = 0.016f;
+            g_vrikLastT = nowT;
             const float deg = 0.0174533f, pi2 = 6.2831853f;
             static DWORD torsoAt;
             static bool stepping;
@@ -1371,14 +2075,20 @@ void OnSkelPose(uint8_t* comp)
                 if (d.x * cosf(g_headYaw) + d.y * sinf(g_headYaw) > 0.3f * g_cfg.worldScale) ahead++;
             }
             float off = remainderf(g_headYaw - pelvisYaw, pi2);
-            if (walking || fabsf(off) > (ahead == 2 ? 75.0f : 50.0f) * deg) stepping = true;
-            if (stepping) {
-                pelvisYaw += off * (1.0f - expf(-dt * (walking ? 10.0f : 6.0f)));
-                off = remainderf(g_headYaw - pelvisYaw, pi2);
-                if (!walking && fabsf(off) < 3.0f * deg) stepping = false;
+            if (CameraIsClimbing()) {
+                pelvisYaw = g_headYaw;
+                off = 0.0f;
+                stepping = false;
+            } else {
+                if (walking || fabsf(off) > (ahead == 2 ? 75.0f : 50.0f) * deg) stepping = true;
+                if (stepping) {
+                    pelvisYaw += off * (1.0f - expf(-dt * (walking ? 10.0f : 6.0f)));
+                    off = remainderf(g_headYaw - pelvisYaw, pi2);
+                    if (!walking && fabsf(off) < 3.0f * deg) stepping = false;
+                }
+                off = fminf(fmaxf(off, -90.0f * deg), 90.0f * deg);
+                pelvisYaw = g_headYaw - off;
             }
-            off = fminf(fmaxf(off, -90.0f * deg), 90.0f * deg);
-            pelvisYaw = g_headYaw - off;
             float a = fabsf(off);
             float target = pelvisYaw + copysignf(a < 30.0f * deg ? 0.12f * a : 0.12f * 30.0f * deg + 0.45f * (a - 30.0f * deg), off);
             if (count && sum.x * sum.x + sum.y * sum.y > 1e-6f) {
@@ -1398,23 +2108,18 @@ void OnSkelPose(uint8_t* comp)
             float meshYaw = atan2f(compToWorld.ax[0].y, compToWorld.ax[0].x);
             float turn = remainderf(g_bodyYaw + pelvisYaw - meshYaw, 6.2831853f);
             Vec3 shift = {};
+            const float worldS = fmaxf(CameraEffectiveWorldScale(), 50.0f);
+            Vec3 neckBackW = YawRotate({ -0.07f * worldS, 0.0f, 0.0f }, g_bodyYaw + g_headYaw);
             if (g_cfg.bodyFollowHead) {
-                Vec3 w = YawRotate({ g_headOffset.x, g_headOffset.y, 0.0f }, g_bodyYaw);
+                Vec3 w = Add(YawRotate({ g_headOffset.x, g_headOffset.y, 0.0f }, g_bodyYaw), neckBackW);
                 shift = DirTo(worldToComp, w);
+            } else {
+                shift = DirTo(worldToComp, neckBackW);
             }
             // on a mounted turret the eyes are raised (camera.cpp): the body goes up with them (along the seat's up:
             // the mesh is pitched with the gun)
             if (float lift = CameraTurretLift())
                 shift = Add(shift, Scale(Vec3{ 0, 0, 1 }, lift / fmaxf(Len(compToWorld.ax[0]), 1e-3f)));
-            // crouching (the head lower than at the start): the body goes down with the eyes - the feet stay on
-            // the floor and the knees bend (below)
-            float drop = -g_headOffset.z - 0.05f * g_cfg.worldScale;
-            if (drop > 0.0f && g_sk.ankle[0] >= 0 && g_sk.ankle[1] >= 0 && g_sk.knee[0] >= 0 && g_sk.knee[1] >= 0 && g_sk.thigh[0] >= 0 && g_sk.thigh[1] >= 0) {
-                const int t = g_sk.thigh[0], k = g_sk.knee[0], a = g_sk.ankle[0];
-                float leg = Len(Sub(pose[k].pos, pose[t].pos)) + Len(Sub(pose[a].pos, pose[k].pos));
-                crouch = fminf(drop / fmaxf(Len(compToWorld.ax[0]), 1e-3f), leg * 0.6f);
-                shift = Add(shift, Scale(Norm(DirTo(worldToComp, { 0, 0, 1 })), -crouch));
-            }
             for (int i = 0; i < n; i++) {
                 pose[i].pos = Add(YawRotate(pose[i].pos, turn), shift);
                 for (auto& a : pose[i].ax) a = YawRotate(a, turn);
@@ -1434,13 +2139,9 @@ void OnSkelPose(uint8_t* comp)
                 }
             }
         }
+        // Full Boneworks/Bonelab VRIK: planted-foot alternating stepping, crouch + pelvis counterbalance, 3-bone spine
+        ApplyBoneworksVRIK(pose, n, compToWorld, worldToComp, pelvisYaw, g_headYaw, vrikDt, driven);
         for (int i = 0; i < n; i++) anim[i] = pose[i];   // from here on: the body as the arms start from
-        if (crouch > 0.0f) {
-            Vec3 up = Norm(DirTo(worldToComp, { 0, 0, 1 }));
-            float yaw = g_bodyYaw + pelvisYaw;
-            Vec3 fwd = Norm(DirTo(worldToComp, { cosf(yaw), sinf(yaw), 0 }));
-            for (int s = 0; s < 2; s++) CrouchLeg(s, pose, Add(pose[g_sk.ankle[s]].pos, Scale(up, crouch)), fwd, driven);
-        }
 
         // the robot's arm span (wrist to wrist, arms out: shoulders apart + both arms' bone lengths - rigid, so any
         // pose gives it), in world units; with the player's own span (T-pose in the setup) it sets the world's scale:
@@ -1464,19 +2165,22 @@ void OnSkelPose(uint8_t* comp)
             }
             // you fit into the robot (VRChat-like): the world is scaled so your eye height is the robot's - a big
             // robot sees a world that is small around you, and its arms reach as yours do
-            float userEye = g_cfg.userEyeHeight;
-            if (g_cfg.autoScale && userEye > 0.8f && g_robotEye > 10.0f) {
-                float ws = fminf(fmaxf(g_robotEye / userEye, 60.0f), 900.0f);
+            float userEye = fmaxf(g_cfg.userEyeHeight, 1.38f);
+            if (g_cfg.autoScale && g_robotEye > 10.0f) {
+                float wsEye = g_robotEye / userEye;
+                float wsSpan = (g_robotSpan > 40.0f && g_cfg.userArmSpan > 0.9f) ? (g_robotSpan / g_cfg.userArmSpan) : wsEye;
+                float ws = fminf(fmaxf(fminf(wsEye, wsSpan * 0.95f), 110.0f), 210.0f);
                 static float logged;
                 if (fabsf(ws - logged) > logged * 0.03f) {
-                    Log("ik: robot eye height %.0f units, player %.2f m -> world scale %.0f (arm span %.0f)", g_robotEye, userEye, ws, g_robotSpan);
+                    Log("ik: robot eye height %.0f units, player %.2f m (span %.2f m) -> world scale %.0f (arm span %.0f)",
+                        g_robotEye, userEye, g_cfg.userArmSpan, ws, g_robotSpan);
                     logged = ws;
                 }
                 g_cfg.worldScale = ws;
             }
         }
 
-        // ---- 3. arms ----
+        // ---- 3. arms + smooth weapon <-> hand Cybertronian morph animation ----
         static float ikWeight = 1.0f;
         static DWORD lastTick;
         DWORD nowTick = GetTickCount();
@@ -1485,9 +2189,26 @@ void OnSkelPose(uint8_t* comp)
         bool yield = g_cfg.abilityYield > 0.0f && nowTick - VRAbilityPressedAt() < (DWORD)(g_cfg.abilityYield * 1000.0f);
         ikWeight = yield ? fmaxf(ikWeight - step, 0.0f) : fminf(ikWeight + step, 1.0f);
 
-        UpdateGun(comp);
         int melee = WeaponsMeleeHeld();
-        bool gunArm = g_gun.held;   // the gun arm (g_gunSide) posed from the gun
+        const bool wantGunNow = (melee != (VRGunHand() == 0 ? 0 : 1)) && (VRGunHand() >= 0);
+        if (eye == 0) {
+            if (wantGunNow != g_gunMorphTargetWas) {
+                g_gunMorphTargetWas = wantGunNow;
+                VRHaptic(g_gunSide, 0.42f, 0.045f);
+                VRSound(wantGunNow ? kSndTake : kSndBack);
+                Log("ik: weapon morph -> %s (from %.2f)", wantGunNow ? "DEPLOY GUN" : "EMPTY HAND", g_gunMorph);
+            }
+            const float targetM = wantGunNow ? 1.0f : 0.0f;
+            const float mStep = vrikDt / 0.26f;
+            if (g_gunMorph < targetM) g_gunMorph = fminf(targetM, g_gunMorph + mStep);
+            else if (g_gunMorph > targetM) g_gunMorph = fmaxf(targetM, g_gunMorph - mStep);
+            if (g_swapMorph < 1.0f) g_swapMorph = fminf(1.0f, g_swapMorph + vrikDt / 0.18f);
+            auto sm = [](float u) { u = fminf(fmaxf(u, 0.0f), 1.0f); return u * u * (3.0f - 2.0f * u); };
+            g_morphGunPhase = sm((g_gunMorph - 0.28f) / 0.72f) * sm(g_swapMorph);
+            g_morphArmPhase = sm((0.72f - g_gunMorph) / 0.72f);
+        }
+        UpdateGun(comp);
+        bool gunArm = g_gun.held || (g_gun.comp && g_morphGunPhase > 0.01f && melee != g_gunSide);   // kept posed during morph-out!
         for (int s = 0; s < 2; s++) for (int b : { g_sk.arm[s].shoulder, g_sk.arm[s].elbow, g_sk.arm[s].hand }) driven[b] = true;
         g_padValid[0] = g_padValid[1] = false;
         bool solved[2] = {}, gunPlaced = false, armPlaced = false;
@@ -1577,8 +2298,9 @@ void OnSkelPose(uint8_t* comp)
             }
             // the gun into its attachment, relative to the hand as posed (a blend below carries it along)
             if (g_gun.entry && gunArm && g_gun.posed) gunPlaced = PlaceGunEntry(pose);
-            // the arm model on the empty right forearm (not while the right hand holds the melee weapon)
-            if (g_armEntry && solved[1] && !(g_gunSide == 1 && gunArm) && melee != 1 && g_padValid[1] && !WeaponsIsMeleeComp(g_armComp) && !WeaponsIsFlipped(g_armComp))
+            // the arm model on the empty (or morphing!) right forearm (not while the right hand holds the melee weapon)
+            const bool showArmMorph = !(g_gunSide == 1 && gunArm) || (g_gunSide == 1 && g_morphArmPhase > 0.01f);
+            if (g_armEntry && solved[1] && showArmMorph && melee != 1 && g_padValid[1] && !WeaponsIsMeleeComp(g_armComp) && !WeaponsIsFlipped(g_armComp))
                 armPlaced = PlaceArmModel(pose);
             if (ikWeight < 1.0f)
                 for (int s = 0; s < 2; s++)
@@ -1592,18 +2314,18 @@ void OnSkelPose(uint8_t* comp)
             if (Att* r = FindAtt(g_gun.comp)) RestoreEntry(r, g_gun.entry);
         if (Att* ar = g_armComp ? FindAtt(g_armComp) : nullptr) {
             if (g_armEntry && !armPlaced) RestoreEntry(ar, g_armEntry);
-            // the game's arm model (a grenade throw) under the gun in the right hand: hidden, the gun is the arm
-            if (gunArm && g_gunSide == 1 && melee != 1 && !WeaponsIsMeleeComp(g_armComp)) SetScale(ar, 0.001f);
-            else if (ar->sized) { RestoreScale(g_armComp); ar->sized = false; }
+            // Smooth Cybertronian unfold/retract of the forearm shell during weapon <-> empty-hand morph
+            if (g_gunSide == 1 && melee != 1 && !WeaponsIsMeleeComp(g_armComp)) {
+                if (g_morphArmPhase < 0.01f && gunArm) SetScale(ar, 0.001f);
+                else if (g_morphArmPhase < 0.99f) SetScale(ar, fmaxf(g_morphArmPhase, 0.001f));
+                else if (ar->sized) { RestoreScale(g_armComp); ar->sized = false; }
+            } else if (ar->sized) { RestoreScale(g_armComp); ar->sized = false; }
         }
-        // the right hand empty for a moment (not between two guns): the arm model goes on (weapons.cpp attaches
-        // it, IKArmModelUpdate)
+        // Keep the arm shell attached whenever right hand is empty OR actively morphing (zero pop-in delay!)
         if (eye == 0) {
-            bool rightFree = g_cfg.handIK && g_hand[1].valid && melee != 1 && !(g_gunSide == 1 && gunArm);
-            static DWORD freeSince;
-            if (!rightFree) freeSince = 0;
-            else if (!freeSince) freeSince = nowTick;
-            g_armWanted = rightFree && nowTick - freeSince >= 200;
+            bool rightFreeOrMorph = g_cfg.handIK && g_hand[1].valid && melee != 1 &&
+                                    (!(g_gunSide == 1 && wantGunNow) || g_morphArmPhase > 0.01f);
+            g_armWanted = rightFreeOrMorph;
             g_armWantedTick = nowTick;
         }
         // a hand the player moves is the whole hand, as in the bind pose (the game's weapon animations shrink the
@@ -1662,12 +2384,102 @@ void OnSkelPose(uint8_t* comp)
             // was thin and pointed; normal only for the moment a grenade's animation played)
             if (inHand[i] == 0 && inArm[i] > 0 && freeHand[inArm[i] - 1]) { pose[i] = Compose(g_sk.ref[i], pose[p]); changed[i] = true; continue; }
             if (p >= 0 && changed[p]) { pose[i] = Compose(Compose(anim[i], Inverse(anim[p])), pose[p]); changed[i] = true; }
-            bool hide = i == g_sk.head || (g_sk.group[i] == 1 && g_cfg.showBody < 2) || (g_sk.group[i] == 2 && g_cfg.showBody == 0);
-            if (hide) { for (auto& a : pose[i].ax) a = Scale(a, 0.01f); changed[i] = true; }
+            int cubeFace = -1;
+            bool cubeHide = CameraCubemapOverride(cubeFace);
+            bool hide = cubeHide || (!showFullBody && (i == g_sk.head || (g_sk.group[i] == 1 && g_cfg.showBody < 2) || (g_sk.group[i] == 2 && g_cfg.showBody == 0)));
+            if (hide) { for (auto& a : pose[i].ax) a = Scale(a, 1e-4f); changed[i] = true; }
         }
-        if (WeaponsOnTurret())   // the shoulder pads out of the view (ResolveSkeleton)
+        {
+            int cubeFace = -1;
+            if (CameraCubemapOverride(cubeFace)) {
+                for (int i = 0; i < n; i++) for (auto& a : pose[i].ax) a = Scale(a, 1e-4f);
+            }
+        }
+        // Stage 5.1: record solved forearm axis (elbow -> wrist) & true flat dorsal normal in world space for smartwatch
+        for (int s = 0; s < 2; ++s) {
+            int eb = g_sk.arm[s].elbow, hb = g_sk.arm[s].hand;
+            if (eb >= 0 && hb >= 0 && eb < n && hb < n) {
+                Vec3 ew = PointTo(compToWorld, pose[eb].pos);
+                Vec3 hw = PointTo(compToWorld, pose[hb].pos);
+                Vec3 ax = Norm(Sub(hw, ew));
+                Vec3 ref = { 0, 0, 1 };
+                bool gotBoneDorsal = false;
+
+                // Old thumb-cross reference (kept only for one-time calibration delta log)
+                Vec3 thumbDorsalW = {};
+                bool haveThumbCross = false;
+                int fb = g_sk.arm[s].finger, tb = g_sk.arm[s].thumb;
+                if (fb >= 0 && tb >= 0 && fb < n && tb < n) {
+                    Vec3 fp = PointTo(compToWorld, pose[fb].pos);
+                    Vec3 tp = PointTo(compToWorld, pose[tb].pos);
+                    Vec3 fW = Sub(fp, hw), tW = Sub(tp, hw);
+                    if (Len(fW) > 1e-2f && Len(tW) > 1e-2f) {
+                        Vec3 td = (s == 0) ? Cross(Norm(fW), Norm(tW)) : Cross(Norm(tW), Norm(fW));
+                        if (Len(td) > 0.1f) { thumbDorsalW = Norm(td); haveThumbCross = true; }
+                    }
+                }
+
+                // True knuckle-plane dorsal normal (index-middle-ring plane, 0.00 deg flush with back of hand)
+                const auto& fbs = g_sk.fingers[s];
+                if (fbs[0][0] >= 0 && fbs[1][0] >= 0 && fbs[2][0] >= 0 && fbs[3][0] >= 0 &&
+                    g_sk.parent[fbs[0][0]] == hb && g_sk.parent[fbs[1][0]] == hb &&
+                    g_sk.parent[fbs[2][0]] == hb && g_sk.parent[fbs[3][0]] == hb) {
+                    Vec3 along  = Norm(g_sk.ref[fbs[1][0]].pos);
+                    Vec3 across = Norm(Sub(g_sk.ref[fbs[0][0]].pos, g_sk.ref[fbs[2][0]].pos));
+                    Vec3 palm   = Norm(Cross(along, across));
+                    if (Len(palm) > 0.1f) {
+                        if (Dot(palm, g_sk.ref[fbs[3][0]].pos) < 0.0f) palm = Scale(palm, -1.0f);
+                        palm = Scale(palm, g_cfg.fingerPalmSign < 0 ? -1.0f : 1.0f);
+                        Vec3 dL = Scale(palm, -1.0f);
+                        Vec3 hAx[3]; UnitAxes(pose[hb], hAx);
+                        Vec3 dC = Add(Add(Scale(hAx[0], dL.x), Scale(hAx[1], dL.y)), Scale(hAx[2], dL.z));
+                        Vec3 cAx[3]; UnitAxes(compToWorld, cAx);
+                        Vec3 dW = Add(Add(Scale(cAx[0], dC.x), Scale(cAx[1], dC.y)), Scale(cAx[2], dC.z));
+                        if (Len(dW) > 0.1f) {
+                            ref = Norm(dW);
+                            gotBoneDorsal = true;
+                            static void* s_calSkel = nullptr;
+                            if (eye == 0 && s == 0 && s_calSkel != g_sk.mesh) {
+                                s_calSkel = g_sk.mesh;
+                                float deltaDeg = haveThumbCross
+                                    ? acosf(fminf(fmaxf(Dot(ref, thumbDorsalW), -1.0f), 1.0f)) * 57.29578f
+                                    : 0.0f;
+                                Log("ik: wrist dorsal frame calibrated (knuckle-vs-old delta %.1f deg)", deltaDeg);
+                            }
+                        }
+                    }
+                }
+                if (!gotBoneDorsal && haveThumbCross) { ref = thumbDorsalW; gotBoneDorsal = true; }
+                if (!gotBoneDorsal && g_hand[s].valid) {
+                    float sign = (s == 0) ? -0.9578f : 0.9578f;
+                    ref = Add(Scale(g_hand[s].ax[1], sign), Scale(g_hand[s].ax[2], 0.2873f));
+                }
+                Vec3 nrm = Sub(ref, Scale(ax, Dot(ref, ax)));
+                if (Len(nrm) > 0.1f) {
+                    nrm = Norm(nrm);
+                    StoreWristFrame(s, ax, nrm);
+                }
+            }
+        }
+        if (!showFullBody) {
+            // In 1P keep only elbows -> forearms -> hands visible: collapse clavicles, upper-arm biceps, and shoulder armor
+            for (int s = 0; s < 2; ++s) {
+                const int cb = g_sk.clav[s], sb = g_sk.arm[s].shoulder, eb = g_sk.arm[s].elbow;
+                Vec3 collapsePt = (eb >= 0 && eb < n) ? pose[eb].pos : ((sb >= 0 && sb < n) ? pose[sb].pos : Vec3{});
+                if (cb >= 0 && cb < n) {
+                    for (auto& a : pose[cb].ax) a = Scale(a, 1e-4f);
+                    pose[cb].pos = collapsePt;
+                    changed[cb] = true;
+                }
+                if (sb >= 0 && sb < n) {
+                    for (auto& a : pose[sb].ax) a = Scale(a, 1e-4f);
+                    pose[sb].pos = collapsePt;
+                    changed[sb] = true;
+                }
+            }
             for (int i = 0; i < n; i++)
-                if (g_sk.shoulderGear[i]) { for (auto& a : pose[i].ax) a = Scale(a, 0.01f); changed[i] = true; }
+                if (g_sk.shoulderGear[i]) { for (auto& a : pose[i].ax) a = Scale(a, 1e-4f); changed[i] = true; }
+        }
         if (eye == 0 && g_armDump && g_gun.comp) {   // ... and the gun's own bones
             uint8_t* gc = g_gun.comp;
             float* gb = *(float**)(gc + kCompSpaceBases);
@@ -1791,11 +2603,329 @@ void ArmModelBindPose(uint8_t* comp)
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
+// ---------------------------------------------------------------------------------------------
+// Stage 2.7 & 2.8: Multiplayer remote VR pose publishing & native-proportion remote VR IK.
+// Non-VR (flat) players never publish VrNetPosePkt, so they keep 100% vanilla UE3 animations with zero desync.
+struct RemoteSkel {
+    void* mesh = nullptr;
+    int n = 0;
+    bool valid = false;
+    int parent[kMaxBones];
+    Pose ref[kMaxBones];
+    int head = -1, spine = -1;
+    Arm arm[2];
+    int fingers[2][4][2];
+    float upperLen[2] = {}, foreLen[2] = {};
+    float bindEyeH = 160.0f;
+};
+static std::unordered_map<void*, RemoteSkel> g_remoteSkels;
+
+static void Mat3ToQuatXYZW(const Mat3& m, float q[4])
+{
+    float tr = m.m[0][0] + m.m[1][1] + m.m[2][2];
+    if (tr > 0.0f) {
+        float s = sqrtf(tr + 1.0f) * 2.0f;
+        q[3] = 0.25f * s;
+        q[0] = (m.m[2][1] - m.m[1][2]) / s;
+        q[1] = (m.m[0][2] - m.m[2][0]) / s;
+        q[2] = (m.m[1][0] - m.m[0][1]) / s;
+    } else if (m.m[0][0] > m.m[1][1] && m.m[0][0] > m.m[2][2]) {
+        float s = sqrtf(1.0f + m.m[0][0] - m.m[1][1] - m.m[2][2]) * 2.0f;
+        q[3] = (m.m[2][1] - m.m[1][2]) / s;
+        q[0] = 0.25f * s;
+        q[1] = (m.m[0][1] + m.m[1][0]) / s;
+        q[2] = (m.m[0][2] + m.m[2][0]) / s;
+    } else if (m.m[1][1] > m.m[2][2]) {
+        float s = sqrtf(1.0f + m.m[1][1] - m.m[0][0] - m.m[2][2]) * 2.0f;
+        q[3] = (m.m[0][2] - m.m[2][0]) / s;
+        q[0] = (m.m[0][1] + m.m[1][0]) / s;
+        q[1] = 0.25f * s;
+        q[2] = (m.m[1][2] + m.m[2][1]) / s;
+    } else {
+        float s = sqrtf(1.0f + m.m[2][2] - m.m[0][0] - m.m[1][1]) * 2.0f;
+        q[3] = (m.m[1][0] - m.m[0][1]) / s;
+        q[0] = (m.m[0][2] + m.m[2][0]) / s;
+        q[1] = (m.m[1][2] + m.m[2][1]) / s;
+        q[2] = 0.25f * s;
+    }
+    float l = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (l > 1e-6f) { for (int i = 0; i < 4; ++i) q[i] /= l; }
+    else { q[0] = q[1] = q[2] = 0.0f; q[3] = 1.0f; }
+}
+
+static Mat3 QuatXYZWToMat3(const float q[4])
+{
+    float x = q[0], y = q[1], z = q[2], w = q[3];
+    return { {
+        { 1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y) },
+        { 2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x) },
+        { 2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y) }
+    } };
+}
+
+static void PublishLocalVRPoseIfMP()
+{
+    if (!g_pawn) return;
+    const int sim = NetRemoteIkSimMode();
+    if (!sim && !EngineIsMultiplayer((uintptr_t)g_pawn)) return;
+    static DWORD lastPub = 0;
+    DWORD now = GetTickCount();
+    const bool inVeh = IKPawnIsVehicle();
+    if (now - lastPub < (inVeh ? 100u : 35u)) return;
+    lastPub = now;
+
+    Vec3f loc = {};
+    if (!ReadActorLocation(g_pawn, loc)) return;
+
+    VrNetPosePkt pkt = {};
+    pkt.magic = kVrPoseMagic;
+    pkt.version = 1;
+    pkt.nameHash = EnginePawnPlayerNameHash((uintptr_t)g_pawn);
+    pkt.pawnLoc[0] = loc.x; pkt.pawnLoc[1] = loc.y; pkt.pawnLoc[2] = loc.z;
+    pkt.bodyYawRad = g_bodyYaw;
+    pkt.standEyeM = std::min(std::max(g_cfg.userEyeHeight > 0.8f ? g_cfg.userEyeHeight : 1.65f, 1.35f), 2.00f);
+    pkt.crouchFrac = 0.0f;
+    pkt.headQ[3] = pkt.handQ[0][3] = pkt.handQ[1][3] = 1.0f;
+
+    if (inVeh) {
+        pkt.flags |= kVrPoseInVehicle;
+        NetPublishLocalVRPose(pkt);
+        return;
+    }
+
+    // Head orientation in world space from bodyYaw + headYaw
+    float hy = g_bodyYaw + g_headYaw;
+    Mat3 hMat = { { { cosf(hy), -sinf(hy), 0 }, { sinf(hy), cosf(hy), 0 }, { 0, 0, 1 } } };
+    Mat3ToQuatXYZW(hMat, pkt.headQ);
+    pkt.flags |= kVrPoseHeadOk;
+
+    const float ws = std::max(g_cfg.worldScale, 50.0f);
+    for (int s = 0; s < 2; ++s) {
+        if (!g_hand[s].valid) continue;
+        pkt.flags |= (s == 0) ? kVrPoseLeftOk : kVrPoseRightOk;
+        Vec3 offW = YawRotate(g_hand[s].localPos, g_bodyYaw);
+        pkt.handFromHeadM[s][0] = offW.x / ws;
+        pkt.handFromHeadM[s][1] = offW.y / ws;
+        pkt.handFromHeadM[s][2] = offW.z / ws;
+        Vec3 ax0 = Norm(YawRotate(g_hand[s].localAx[0], g_bodyYaw));
+        Vec3 ax1 = Norm(YawRotate(g_hand[s].localAx[1], g_bodyYaw));
+        Vec3 ax2 = Norm(YawRotate(g_hand[s].localAx[2], g_bodyYaw));
+        Mat3 hm = { { { ax0.x, ax1.x, ax2.x }, { ax0.y, ax1.y, ax2.y }, { ax0.z, ax1.z, ax2.z } } };
+        Mat3ToQuatXYZW(hm, pkt.handQ[s]);
+        float curls[4] = {};
+        VRFingerCurls(s, curls);
+        for (int f = 0; f < 4; ++f) {
+            float c = std::min(std::max(curls[f], 0.0f), 1.0f);
+            pkt.fingerCurl[s][f] = (uint8_t)lroundf(c * 255.0f);
+        }
+    }
+    int gh = VRGunHand();
+    if (gh >= 0) {
+        pkt.flags |= kVrPoseHasWeapon;
+        if (gh == 0) pkt.flags |= kVrPoseWeaponLeft;
+    }
+    NetPublishLocalVRPose(pkt);
+}
+
+static const RemoteSkel* GetRemoteSkel(uint8_t* mesh)
+{
+    if (!mesh) return nullptr;
+    auto it = g_remoteSkels.find(mesh);
+    if (it != g_remoteSkels.end()) return it->second.valid ? &it->second : nullptr;
+    if (g_remoteSkels.size() > 64) g_remoteSkels.clear();
+
+    RemoteSkel rsk;
+    rsk.mesh = mesh;
+    uint8_t* bones = *(uint8_t**)(mesh + kMeshRefSkeleton);
+    int n = *(int*)(mesh + kMeshRefSkeleton + 4);
+    if (!bones || n <= 0 || n > kMaxBones) { g_remoteSkels[mesh] = rsk; return nullptr; }
+    rsk.n = n;
+    for (int s = 0; s < 2; ++s) rsk.arm[s] = { -1, -1, -1, -1, -1, -1 };
+    memset(rsk.fingers, 0xFF, sizeof(rsk.fingers));
+    static const wchar_t* fingerNames[4] = { L"Finger02_Index0", L"Finger03_Middle0", L"Finger04_Ring0", L"Finger01_Thumb0" };
+    static const wchar_t* side[2] = { L"L_", L"R_" };
+
+    static Pose bind[kMaxBones];
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* b = bones + i * kMeshBoneSize;
+        int par = *(const int*)(b + 0x34);
+        if (par < 0 || par >= i) par = -1;
+        rsk.parent[i] = par;
+        rsk.ref[i] = RefLocal(b);
+        bind[i] = par >= 0 ? Compose(rsk.ref[i], bind[par]) : rsk.ref[i];
+        const wchar_t* nm = NameOf(*(const unsigned*)b);
+        if (!nm) continue;
+        if (Starts(nm, L"C_Spine04_Head_XB")) rsk.head = i;
+        if (Starts(nm, L"C_Spine02")) rsk.spine = i;
+        for (int s = 0; s < 2; ++s) {
+            if (!Starts(nm, side[s])) continue;
+            const wchar_t* r = nm + 2;
+            if (Starts(r, L"Arm02_Shoulder_XB")) rsk.arm[s].shoulder = i;
+            if (Starts(r, L"Arm03_Elbow_XB")) rsk.arm[s].elbow = i;
+            if (Starts(r, L"Arm04_Hand_XB")) rsk.arm[s].hand = i;
+            if (Starts(r, L"Finger03_Middle01")) rsk.arm[s].finger = i;
+            if (Starts(r, L"Finger01_Thumb01")) rsk.arm[s].thumb = i;
+            for (int f = 0; f < 4; ++f)
+                if (Starts(r, fingerNames[f]) && (r[wcslen(fingerNames[f])] == L'1' || r[wcslen(fingerNames[f])] == L'2'))
+                    rsk.fingers[s][f][r[wcslen(fingerNames[f])] - L'1'] = i;
+        }
+    }
+    rsk.valid = true;
+    for (int s = 0; s < 2; ++s) {
+        const Arm& a = rsk.arm[s];
+        if (a.shoulder < 0 || a.elbow < 0 || a.hand < 0 || rsk.parent[a.elbow] != a.shoulder || rsk.parent[a.hand] != a.elbow) {
+            rsk.valid = false;
+            break;
+        }
+        rsk.upperLen[s] = std::max(Len(Sub(bind[a.elbow].pos, bind[a.shoulder].pos)), 1.0f);
+        rsk.foreLen[s]  = std::max(Len(Sub(bind[a.hand].pos, bind[a.elbow].pos)), 1.0f);
+    }
+    if (rsk.head >= 0 && bind[rsk.head].pos.z > 60.0f) rsk.bindEyeH = bind[rsk.head].pos.z;
+    auto& ref = g_remoteSkels[mesh];
+    ref = rsk;
+    return ref.valid ? &ref : nullptr;
+}
+
+static void MoveSubtreeRemote(Pose* pose, int n, const int* parent, int root, const Pose& want)
+{
+    Pose old = pose[root];
+    Pose invOld = Inverse(old);
+    pose[root] = want;
+    bool inSub[kMaxBones] = {};
+    inSub[root] = true;
+    for (int i = root + 1; i < n; ++i) {
+        int p = parent[i];
+        if (p >= 0 && inSub[p]) {
+            inSub[i] = true;
+            pose[i] = Compose(Compose(pose[i], invOld), want);
+        }
+    }
+}
+
+static void ApplyRemoteVRIK(uint8_t* comp, const RemoteSkel& rsk, const VrNetPosePkt& posePkt)
+{
+    if (!rsk.valid || (posePkt.flags & kVrPoseInVehicle)) return;
+    float* bases = *(float**)(comp + kCompSpaceBases);
+    int n = *(int*)(comp + kCompSpaceBases + 4);
+    if (!bases || n != rsk.n || n > kMaxBones) return;
+
+    Pose l2w = Load((const float*)(comp + kCompLocalToWorld));
+    Pose w2c = Inverse(l2w);
+    static Pose pose[kMaxBones];
+    for (int i = 0; i < n; ++i) pose[i] = Load(bases + i * 16);
+
+    const float standM = std::min(std::max(posePkt.standEyeM, 1.35f), 2.00f);
+    const float m2c = rsk.bindEyeH / standM;
+    Vec3 eyePosC = (rsk.head >= 0) ? pose[rsk.head].pos : Vec3{ 0, 0, rsk.bindEyeH };
+
+    // 2-bone analytical arm IK in component space (native proportions, zero limb distortion)
+    for (int s = 0; s < 2; ++s) {
+        const uint8_t okBit = (s == 0) ? kVrPoseLeftOk : kVrPoseRightOk;
+        if (!(posePkt.flags & okBit)) continue;
+        const Arm& a = rsk.arm[s];
+        Vec3 offW = { posePkt.handFromHeadM[s][0] * m2c, posePkt.handFromHeadM[s][1] * m2c, posePkt.handFromHeadM[s][2] * m2c };
+        Vec3 target = Add(eyePosC, DirTo(w2c, offW));
+        Vec3 S = pose[a.shoulder].pos;
+        Vec3 d = Sub(target, S);
+        float dist = Len(d);
+        float l1 = rsk.upperLen[s], l2 = rsk.foreLen[s];
+        float maxReach = (l1 + l2) * 0.995f, minReach = fabsf(l1 - l2) + 1.0f;
+        if (dist < minReach) { d = Scale(Norm(d), minReach); dist = minReach; }
+        else if (dist > maxReach) { d = Scale(Norm(d), maxReach); dist = maxReach; target = Add(S, d); }
+        Vec3 uDir = Norm(d);
+        // Elbow pole: slightly outward and down/back from torso
+        Vec3 pole = Norm(Sub(pose[a.elbow].pos, S));
+        Vec3 bend = Sub(pole, Scale(uDir, Dot(pole, uDir)));
+        if (Len(bend) < 0.05f) bend = Norm(Cross(uDir, Vec3{ 0, 0, s ? 1.0f : -1.0f }));
+        else bend = Norm(bend);
+        float cosA = std::min(std::max((l1 * l1 + dist * dist - l2 * l2) / (2.0f * l1 * dist), -1.0f), 1.0f);
+        float sinA = sqrtf(std::max(0.0f, 1.0f - cosA * cosA));
+        Vec3 E = Add(S, Add(Scale(uDir, l1 * cosA), Scale(bend, l1 * sinA)));
+
+        // Rotate shoulder bone to point toward E
+        Vec3 curShDir = Norm(Sub(pose[a.elbow].pos, S));
+        Vec3 newShDir = Norm(Sub(E, S));
+        Pose shWant = pose[a.shoulder];
+        RotatePose(shWant, RotFromTo(curShDir, newShDir));
+        MoveSubtreeRemote(pose, n, rsk.parent, a.shoulder, shWant);
+
+        // Rotate elbow bone to point toward target
+        Vec3 curElDir = Norm(Sub(pose[a.hand].pos, pose[a.elbow].pos));
+        Vec3 newElDir = Norm(Sub(target, pose[a.elbow].pos));
+        Pose elWant = pose[a.elbow];
+        RotatePose(elWant, RotFromTo(curElDir, newElDir));
+        MoveSubtreeRemote(pose, n, rsk.parent, a.elbow, elWant);
+
+        // Orient hand bone to match remote controller quaternion
+        Mat3 ctrlW = QuatXYZWToMat3(posePkt.handQ[s]);
+        Vec3 cAx[3] = { Norm(DirTo(w2c, ctrlW.col(0))), Norm(DirTo(w2c, ctrlW.col(1))), Norm(DirTo(w2c, ctrlW.col(2))) };
+        Orthonormalize(cAx);
+        if (a.finger >= 0 && a.thumb >= 0) {
+            Vec3 curF = Norm(Sub(pose[a.finger].pos, pose[a.hand].pos));
+            Vec3 curT = Norm(Sub(pose[a.thumb].pos, pose[a.hand].pos));
+            Vec3 fromAx[3] = { curF, curT, Cross(curF, curT) };
+            Orthonormalize(fromAx);
+            Vec3 inward = Scale(cAx[1], s ? -0.3f : 0.3f);
+            Vec3 toAx[3] = { cAx[0], Norm(Add(cAx[2], inward)), Cross(cAx[0], Norm(Add(cAx[2], inward))) };
+            Orthonormalize(toAx);
+            Pose hWant = pose[a.hand];
+            RotatePose(hWant, FrameToFrame(fromAx, toAx));
+            hWant.pos = target;
+            MoveSubtreeRemote(pose, n, rsk.parent, a.hand, hWant);
+        }
+    }
+
+    for (int i = 0; i < n; ++i) Store(pose[i], bases + i * 16);
+}
+
+static void OnRemoteSkelPose(uint8_t* comp)
+{
+    if (!comp || (!NetHasRemotePoses() && NetRemoteIkSimMode() == 0)) return;
+    __try {
+        uint8_t* owner = *(uint8_t**)(comp + kCompOwner);
+        if (!owner || owner == g_pawn) return;
+        if (*(uint8_t**)(owner + kPawnMesh) != comp) return;
+        uint8_t* mesh = *(uint8_t**)(comp + kCompSkelMesh);
+        const RemoteSkel* rsk = GetRemoteSkel(mesh);
+        if (!rsk) return;
+
+        Vec3f loc = {};
+        if (!ReadActorLocation(owner, loc)) return;
+        uint32_t nameH = EnginePawnPlayerNameHash((uintptr_t)owner);
+
+        NetRemotePose remotes[16];
+        int nr = NetGetRemotePoses(remotes, 16);
+        int best = -1;
+        float bestD2 = 450.0f * 450.0f;
+        for (int i = 0; i < nr; ++i) {
+            const auto& p = remotes[i].curr;
+            if (nameH && p.nameHash && nameH == p.nameHash) { best = i; break; }
+            float dx = p.pawnLoc[0] - loc.x, dy = p.pawnLoc[1] - loc.y, dz = p.pawnLoc[2] - loc.z;
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < bestD2) { bestD2 = d2; best = i; }
+        }
+        if (best >= 0) {
+            // Interpolate smoothly between prev and curr packets
+            const NetRemotePose& rp = remotes[best];
+            VrNetPosePkt interp = rp.curr;
+            DWORD span = rp.currTick > rp.prevTick ? (rp.currTick - rp.prevTick) : 40;
+            if (span > 5 && span < 400) {
+                float alpha = std::min(std::max((float)(GetTickCount() - rp.currTick) / (float)span, 0.0f), 1.0f);
+                for (int s = 0; s < 2; ++s)
+                    for (int k = 0; k < 3; ++k)
+                        interp.handFromHeadM[s][k] = rp.prev.handFromHeadM[s][k] + (rp.curr.handFromHeadM[s][k] - rp.prev.handFromHeadM[s][k]) * alpha;
+            }
+            ApplyRemoteVRIK(comp, *rsk, interp);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 int __fastcall HookSkelUpdate(void* self, void* edx, uint8_t* comp, void* arg)
 {
     int r = g_origSkelUpdate(self, edx, comp, arg);
     OnSkelPose(comp);
     if (comp && comp == g_armComp && g_armOurs && !g_armBindOff) ArmModelBindPose(comp);
+    OnRemoteSkelPose(comp);
     return r;
 }
 
@@ -1849,6 +2979,7 @@ void IKSetFrame(int eye, const float headOffset[3], float bodyYaw, float headYaw
     g_headOffset = { headOffset[0], headOffset[1], headOffset[2] };
     g_bodyYaw = bodyYaw;
     g_headYaw = headYaw;
+    if (eye == 0) PublishLocalVRPoseIfMP();
 }
 
 void IKSetHand(int hand, bool valid, const float pos[3], const float axes[3][3])
@@ -1866,9 +2997,22 @@ bool IKHandWorld(int hand, float pos[3], float fwd[3], float rel[3])
     Vec3f pl;
     if (!g_pawn || !h.valid || GetTickCount() - g_inputTick > 250 || !ReadActorLocation(g_pawn, pl)) return false;
     Vec3f eb = CameraEyeBase(pl, g_bodyYaw);
+    eb.z += CameraBaseVerticalShiftUU();
     Vec3 base = { eb.x, eb.y, eb.z };
     Vec3 r = YawRotate(h.localPos, g_bodyYaw), p = Add(base, r), f = Norm(YawRotate(h.localAx[0], g_bodyYaw));
     for (int k = 0; k < 3; k++) { pos[k] = Comp(p, k); fwd[k] = Comp(f, k); rel[k] = Comp(r, k); }
+    return true;
+}
+
+bool IKHandLocal(int hand, float localPos[3], float& bodyYawOut)
+{
+    if (hand < 0 || hand > 1) return false;
+    const Hand& h = g_hand[hand];
+    if (!g_pawn || !h.valid || GetTickCount() - g_inputTick > 250) return false;
+    localPos[0] = h.localPos.x;
+    localPos[1] = h.localPos.y;
+    localPos[2] = h.localPos.z;
+    bodyYawOut = g_bodyYaw;
     return true;
 }
 
@@ -2065,6 +3209,45 @@ unsigned IKMirrorBone(unsigned boneName)
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
     return 0;
+}
+
+bool IKWristWatchFrame(int hand, float axisWorld[3], float normalWorld[3])
+{
+    if (hand < 0 || hand > 1 || !axisWorld || !normalWorld) return false;
+    std::lock_guard<std::mutex> lk(g_wristFrameMx);
+    if (!g_wristFrameAt[hand] || GetTickCount() - g_wristFrameAt[hand] > 300) return false;
+    memcpy(axisWorld, g_wristAxisW[hand], 12);
+    memcpy(normalWorld, g_wristNormW[hand], 12);
+    return true;
+}
+
+std::wstring IKVehicleName()
+{
+    std::lock_guard<std::mutex> lk(g_characterMx);
+    return g_vehicleName;
+}
+
+bool IKVehicleIsJet() { return g_vehicleIsJet; }
+bool IKVehicleIsTank() { return g_vehicleIsTank; }
+
+void IKDebugBones()
+{
+    const Skeleton& k = g_sk;
+    std::wstring ch = IKCharacter(), veh = IKVehicleName();
+    Log("bones: mesh=%p n=%d armsOk=%d char='%ls' veh='%ls' jet=%d tank=%d",
+        k.mesh, k.n, k.armsOk ? 1 : 0, ch.c_str(), veh.c_str(), g_vehicleIsJet ? 1 : 0, g_vehicleIsTank ? 1 : 0);
+    Log("bones: hips=%d spine=(%d,%d,%d) head=%d clav=(%d,%d)",
+        k.hips, k.spine[0], k.spine[1], k.spine[2], k.head, k.clav[0], k.clav[1]);
+    Log("bones: L_arm=(%d/%d/%d wpn=%d) R_arm=(%d/%d/%d wpn=%d)",
+        k.arm[0].shoulder, k.arm[0].elbow, k.arm[0].hand, k.arm[0].weapon,
+        k.arm[1].shoulder, k.arm[1].elbow, k.arm[1].hand, k.arm[1].weapon);
+    Log("bones: L_leg=(%d/%d/%d toes=%d bind=%s l1=%.1f l2=%.1f sole=%.1f) R_leg=(%d/%d/%d toes=%d bind=%s l1=%.1f l2=%.1f sole=%.1f)",
+        k.thigh[0], k.knee[0], k.ankle[0], k.toes[0], k.legBind[0].ok ? "ok" : "no", k.legBind[0].l1, k.legBind[0].l2, k.legBind[0].soleH,
+        k.thigh[1], k.knee[1], k.ankle[1], k.toes[1], k.legBind[1].ok ? "ok" : "no", k.legBind[1].l1, k.legBind[1].l2, k.legBind[1].soleH);
+    Log("bones: vrik standW=%.2f airW=%.2f spine=(p=%.1f r=%.1f y=%.1f) foot0=(valid=%d step=%d) foot1=(valid=%d step=%d)",
+        g_vrikStandW, g_vrikAirW, g_vrikSpinePitch, g_vrikSpineRoll, g_vrikSpineYaw,
+        g_vrikFoot[0].valid ? 1 : 0, g_vrikFoot[0].stepping ? 1 : 0,
+        g_vrikFoot[1].valid ? 1 : 0, g_vrikFoot[1].stepping ? 1 : 0);
 }
 
 void IKInstall()

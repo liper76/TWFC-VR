@@ -10,6 +10,7 @@
 #include <algorithm>
 
 bool IKHandWorld(int hand, float pos[3], float fwd[3], float rel[3]);   // ik.cpp
+bool IKHandLocal(int hand, float localPos[3], float& bodyYawOut);    // ik.cpp
 
 namespace {
 
@@ -46,10 +47,21 @@ const unsigned kTraceWorld = 0x2286, kTraceWorldAndPawns = 0x2286 | 1;
 const int kActorInstigator = 0x94;
 uint8_t* g_seen[16];                   // grenades of the player already looked at (thrown with the button: they get weight too)
 
-float g_prevPos[3];
+float g_prevLocalPos[3];
 bool g_prevValid;
-float g_vel[3];                        // hand velocity, world (Unreal units/s), smoothed
+float g_localVel[3];                   // body-local hand velocity (Unreal units/s, walking excluded), smoothed
+struct VelSample { DWORD tick; float vel[3]; };
+VelSample g_velRing[8];
+int g_velHead, g_velCount;
+float g_bodyYaw;
 LARGE_INTEGER g_prevT;
+
+void ResetThrowMotion()
+{
+    g_prevValid = false;
+    memset(g_localVel, 0, sizeof(g_localVel));
+    g_velHead = g_velCount = 0;
+}
 
 const wchar_t* NameOf(unsigned fname)
 {
@@ -64,7 +76,7 @@ const wchar_t* NameOf(unsigned fname)
 // the space mines' spikes, nor the ones dying robots drop (Martyrdom) or the killstreak's
 bool GrenadeProjectileClass(const wchar_t* n)
 {
-    if (wcsncmp(n, L"TnProjectile", 12) || (!wcsstr(n, L"Grenade") && !wcsstr(n, L"Mine") && !wcsstr(n, L"Flash"))) return false;
+    if (wcsncmp(n, L"TnProjectile", 12) || (!wcsstr(n, L"Grenade") && !wcsstr(n, L"Mine") && !wcsstr(n, L"Kamikaze") && !wcsstr(n, L"Flash"))) return false;
     return !wcsstr(n, L"Launcher") && !wcsstr(n, L"Spike") && !wcsstr(n, L"Martyr") && !wcsstr(n, L"Killstreak") && !wcsstr(n, L"Data");
 }
 
@@ -142,6 +154,54 @@ uint8_t* GrenadeWeapon(uint8_t* pawn, int* count)
 const int kActorRotation = 0xE4, kActorRotationRate = 0x168, kActorComponents = 0x50, kAudioVolume = 0x110;
 int g_savedRate[3];
 float g_savedVolume[4];
+uint8_t g_savedPhysics = 2;
+bool g_savedCollide = true;
+
+void FreezeHeldPhysics(uint8_t* a, bool freeze)
+{
+    static int s_oPhysics = -2, s_oAccel = -2, s_oCollide = -2;
+    static uint32_t s_mCollide = 0;
+    if (s_oPhysics == -2 && EngineReady()) {
+        s_oPhysics = PropOffset("Engine.Actor.Physics");
+        s_oAccel = PropOffset("Engine.Actor.Acceleration");
+        s_oCollide = PropOffset("Engine.Actor.bCollideActors", &s_mCollide);
+        Log("grenades: offsets Physics +0x%X, Accel +0x%X, bCollideActors +0x%X (mask %08X)",
+            s_oPhysics, s_oAccel, s_oCollide, s_mCollide);
+    }
+    if (!a) return;
+    __try {
+        if (freeze) {
+            if (s_oPhysics > 0) {
+                uint8_t curP = *(uint8_t*)(a + s_oPhysics);
+                if (curP != 0) g_savedPhysics = curP;
+                *(uint8_t*)(a + s_oPhysics) = 0;   // PHYS_None
+            }
+            if (s_oAccel > 0) {
+                float* ac = (float*)(a + s_oAccel);
+                ac[0] = ac[1] = ac[2] = 0.0f;
+            }
+            if (s_oCollide > 0 && s_mCollide) {
+                uint32_t* cf = (uint32_t*)(a + s_oCollide);
+                if (*cf & s_mCollide) g_savedCollide = true;
+                *cf &= ~s_mCollide;
+            }
+            float* v = (float*)(a + kActorVelocity);
+            v[0] = v[1] = v[2] = 0.0f;
+        } else {
+            if (s_oCollide > 0 && s_mCollide && g_savedCollide) {
+                *(uint32_t*)(a + s_oCollide) |= s_mCollide;
+            }
+            if (s_oAccel > 0) {
+                float* ac = (float*)(a + s_oAccel);
+                ac[0] = ac[1] = ac[2] = 0.0f;
+            }
+            if (s_oPhysics > 0) {
+                *(uint8_t*)(a + s_oPhysics) = g_savedPhysics ? g_savedPhysics : 2;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
 
 void ForEachAudio(uint8_t* a, void (*fn)(uint8_t* comp, int i))
 {
@@ -243,26 +303,70 @@ void FlyStep(uint8_t* pawn, DWORD now)
     memcpy(f.pos, next, sizeof(next));
 }
 
-void LetGo(uint8_t* pawn, const float hand[3])
+void LetGo(uint8_t* pawn, const float hand[3], const float fwd[3])
 {
+    bool mine = IsMine(g_grenade);
+    const float ws = fmaxf(g_cfg.worldScale, 50.0f);
+    DWORD now = GetTickCount();
+    float lv[3] = { g_localVel[0], g_localVel[1], g_localVel[2] };
+    float bestSpdSq = lv[0] * lv[0] + lv[1] * lv[1] + lv[2] * lv[2];
+    for (int i = 0; i < g_velCount; i++) {
+        const auto& s = g_velRing[i];
+        if (now - s.tick <= 85u) {
+            float sp2 = s.vel[0] * s.vel[0] + s.vel[1] * s.vel[1] + s.vel[2] * s.vel[2];
+            if (sp2 > bestSpdSq) {
+                bestSpdSq = sp2;
+                lv[0] = s.vel[0]; lv[1] = s.vel[1]; lv[2] = s.vel[2];
+            }
+        }
+    }
+    const float cy = cosf(g_bodyYaw), sy = sinf(g_bodyYaw);
+    float wv[3] = { lv[0] * cy - lv[1] * sy, lv[0] * sy + lv[1] * cy, lv[2] };
+    float spd = sqrtf(wv[0] * wv[0] + wv[1] * wv[1] + wv[2] * wv[2]);
+    // Brisk natural throws without pulling trigger auto-arm both grenades & mines so they launch cleanly
+    if (!g_armed && spd > (mine ? 1.6f : 1.8f) * ws) g_armed = true;
     if (g_armed) {
+        FreezeHeldPhysics(g_grenade, false);
         float v[3];
         bool dbg = InterlockedExchange(&g_debugVelSet, 0) != 0;
-        for (int k = 0; k < 3; k++) v[k] = (dbg ? g_debugVel[k] * g_cfg.worldScale : g_vel[k]) * g_cfg.grenadeThrowScale;
-        MoveActorTo(g_grenade, hand, true);
+        for (int k = 0; k < 3; k++) v[k] = (dbg ? g_debugVel[k] * g_cfg.worldScale : wv[k]) * g_cfg.grenadeThrowScale;
+        const float maxThrowSpd = fmaxf(13.0f * ws, 2600.0f);
+        float curSpd = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (curSpd > maxThrowSpd) {
+            float cap = maxThrowSpd / curSpd;
+            v[0] *= cap; v[1] *= cap; v[2] *= cap;
+        }
+        float launchPos[3] = { hand[0], hand[1], hand[2] };
+        if (mine) {
+            float vLen = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            float dir[3] = { fwd[0], fwd[1], fwd[2] };
+            if (vLen > 120.0f) { dir[0] = v[0] / vLen; dir[1] = v[1] / vLen; dir[2] = v[2] / vLen; }
+            float dl = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+            if (dl > 1e-4f) { dir[0] /= dl; dir[1] /= dl; dir[2] /= dl; }
+            else { dir[0] = 1.0f; dir[1] = 0.0f; dir[2] = 0.2f; }
+            // Spawn clear forward of hand/head capsule so mine never touches player on frame 0
+            for (int k = 0; k < 3; k++) launchPos[k] = hand[k] + dir[k] * (0.30f * ws);
+            float minSpd = fmaxf(3.4f * ws, 700.0f);
+            float useSpd = fmaxf(vLen, minSpd);
+            v[0] = dir[0] * useSpd;
+            v[1] = dir[1] * useSpd;
+            v[2] = dir[2] * useSpd + 0.16f * useSpd;
+        }
+        MoveActorTo(g_grenade, launchPos, true);
         SetVelocity(g_grenade, v);
-        bool mine = IsMine(g_grenade);
-        if (!mine) g_fly = { g_grenade, { hand[0], hand[1], hand[2] }, { v[0], v[1], v[2] }, -1.0f, GetTickCount() };
+        if (!mine) g_fly = { g_grenade, { launchPos[0], launchPos[1], launchPos[2] }, { v[0], v[1], v[2] }, -1.0f, GetTickCount() };
         __try { memcpy(g_grenade + kActorRotationRate, g_savedRate, sizeof(g_savedRate)); } __except (EXCEPTION_EXECUTE_HANDLER) {}   // spins in flight
-        VRHaptic(g_hand,0.5f, 0.04f);
-        Log("grenades: %s at %.0f units/s", mine ? "mine let go (the game flies it)" : "thrown", sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
+        VRHaptic(g_hand, 0.5f, 0.04f);
+        VRSound(kSndThrow);
+        Log("grenades: %s at %.0f units/s", mine ? "mine launched clear of head" : "thrown", sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
     } else {
         // back into the pouch: the count is given back; the grenade waits out of the world for the next grab
         int count = 0;
         if (uint8_t* w = GrenadeWeapon(pawn, &count)) *(int*)(w + kWeaponReserve) = count + 1;
         g_spare = g_grenade;
         g_sparePos[0] = hand[0]; g_sparePos[1] = hand[1]; g_sparePos[2] = hand[2] - 60000.0f;
-        VRHaptic(g_hand,0.2f, 0.03f);
+        VRHaptic(g_hand, 0.2f, 0.03f);
+        VRSound(kSndBack);
         Log("grenades: put back");
     }
     g_grenade = nullptr;
@@ -387,12 +491,15 @@ unsigned HipsBone(uint8_t* mesh)
     uint8_t* skel = *(uint8_t**)(mesh + kCompSkelMesh);
     uint8_t* bones = skel ? *(uint8_t**)(skel + kMeshRefSkeleton) : nullptr;
     int n = skel ? *(int*)(skel + kMeshRefSkeleton + 4) : 0;
+    unsigned fallback = 0;
     for (int i = 0; bones && i < n && i < 256; i++) {
         unsigned name = *(unsigned*)(bones + i * kMeshBoneSize);
         const wchar_t* s = NameOf(name);
-        if (s && !wcsncmp(s, L"C_Spine00_Hips", 14)) return name;
+        if (!s) continue;
+        if (!wcsncmp(s, L"C_Spine00_Hips", 14)) return name;
+        if (!fallback && (wcsstr(s, L"Hips") || wcsstr(s, L"Pelvis") || wcsstr(s, L"Spine00"))) fallback = name;
     }
-    return 0;
+    return fallback;
 }
 
 // takes every model hung on a belt off again, as it was
@@ -496,10 +603,68 @@ bool GrenadeWeaponClass(const wchar_t* cls)
     return !wcsncmp(cls, L"TnWeapon", 8) && (wcsstr(cls, L"Grenade") || wcsstr(cls, L"Mines") || wcsstr(cls, L"FlashBang")) && !wcsstr(cls, L"Launcher");
 }
 
+static std::mutex g_grenInfoMx;
+static int g_grenInfoCount = 0;
+static wchar_t g_grenInfoName[40] = {};
+static wchar_t g_grenInfoCls[48] = {};
+static bool g_grenInfoMine = false;
+static bool g_grenInfoValid = false;
+
+bool GrenadesGetInfo(int& count, wchar_t nameOut[40], bool& isMine, wchar_t clsOut[48])
+{
+    std::lock_guard<std::mutex> lk(g_grenInfoMx);
+    count = g_grenInfoCount;
+    isMine = g_grenInfoMine;
+    if (nameOut) wcscpy_s(nameOut, 40, g_grenInfoName);
+    if (clsOut) wcscpy_s(clsOut, 48, g_grenInfoCls);
+    return g_grenInfoValid;
+}
+
+static void ReadGrenadeClassName(uint8_t* gw, wchar_t gname[40], wchar_t gcls[48], bool& mine)
+{
+    if (!gw) return;
+    __try {
+        const wchar_t* cls = NameOf(*(unsigned*)(gw + 4));
+        if (cls) {
+            wcsncpy_s(gcls, 48, cls, _TRUNCATE);
+            mine = wcsstr(cls, L"Mine") != nullptr;
+            const wchar_t* s = !wcsncmp(cls, L"TnWeapon", 8) ? cls + 8 : cls;
+            size_t k = 0;
+            for (size_t i = 0; s[i] && k + 2 < 40; i++) {
+                if (i && iswupper(s[i]) && !iswupper(s[i - 1])) gname[k++] = L' ';
+                gname[k++] = s[i];
+            }
+            gname[k] = 0;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static void SetGrenadeInfo(bool valid, int count, const wchar_t* name, const wchar_t* cls, bool mine)
+{
+    std::lock_guard<std::mutex> lk(g_grenInfoMx);
+    g_grenInfoValid = valid;
+    g_grenInfoCount = count;
+    g_grenInfoMine = mine;
+    if (name) wcscpy_s(g_grenInfoName, name);
+    else g_grenInfoName[0] = 0;
+    if (cls) wcscpy_s(g_grenInfoCls, cls);
+    else g_grenInfoCls[0] = 0;
+}
+
 // game thread, once per frame; pawn = first-person player pawn (null = none)
 void GrenadesUpdate(void* pawnPtr)
 {
     uint8_t* pawn = (uint8_t*)pawnPtr;
+    if (pawn) {
+        int c = 0;
+        uint8_t* gw = GrenadeWeapon(pawn, &c);
+        wchar_t gname[40] = {}, gcls[48] = {};
+        bool mine = false;
+        ReadGrenadeClassName(gw, gname, gcls, mine);
+        SetGrenadeInfo(gw != nullptr, gw ? (c + (g_spare ? 1 : 0)) : 0, gname, gcls, mine);
+    } else {
+        SetGrenadeInfo(false, 0, nullptr, nullptr, false);
+    }
     LARGE_INTEGER t, f;
     QueryPerformanceCounter(&t);
     QueryPerformanceFrequency(&f);
@@ -512,35 +677,66 @@ void GrenadesUpdate(void* pawnPtr)
         if (*(uint8_t**)kGWorld != g_beltWorld) { g_beltRecCount = 0; g_belt = g_beltMesh = g_beltWeapon = nullptr; g_beltMeshAt = 0; }
     }
     bool vehicle = pawn && IKPawnIsVehicle();
-    if (pawn) UpdateBelt(pawn, g_cfg.grenadeGrab && g_cfg.grenadeBelt && !vehicle);
-    if (!pawn || vehicle || !g_cfg.grenadeGrab) { g_state = Idle; g_grenade = g_spare = g_fly.actor = nullptr; g_prevValid = false; return; }
+    if (pawn) UpdateBelt(pawn, false);
+    if (!pawn || vehicle || !g_cfg.grenadeGrab) { g_state = Idle; g_grenade = g_spare = g_fly.actor = nullptr; ResetThrowMotion(); return; }
 
+    const float ws = fmaxf(g_cfg.worldScale, 50.0f);
+    DWORD now = GetTickCount();
     float pos[3], fwd[3], rel[3];
     bool hand = IKHandWorld(g_hand, pos, fwd, rel);
-    if (hand && g_prevValid && dt > 0) {
-        // the hand's own motion in the world (walking adds to a throw, as it would)
-        float a = fminf(dt / 0.03f, 1.0f);
-        for (int k = 0; k < 3; k++) g_vel[k] += ((pos[k] - g_prevPos[k]) / dt - g_vel[k]) * a;
+    float localPos[3] = {}, bodyYaw = g_bodyYaw;
+    bool localOk = hand && IKHandLocal(g_hand, localPos, bodyYaw);
+    if (localOk) {
+        g_bodyYaw = bodyYaw;
+        if (g_prevValid && dt > 0.003f) {
+            float inst[3] = {
+                (localPos[0] - g_prevLocalPos[0]) / dt,
+                (localPos[1] - g_prevLocalPos[1]) / dt,
+                (localPos[2] - g_prevLocalPos[2]) / dt
+            };
+            float instSpd = sqrtf(inst[0] * inst[0] + inst[1] * inst[1] + inst[2] * inst[2]);
+            if (instSpd <= 7.5f * ws) {
+                float a = fminf(dt / 0.035f, 1.0f);
+                for (int k = 0; k < 3; k++) g_localVel[k] += (inst[k] - g_localVel[k]) * a;
+                g_velRing[g_velHead] = { now, { g_localVel[0], g_localVel[1], g_localVel[2] } };
+                g_velHead = (g_velHead + 1) % 8;
+                if (g_velCount < 8) g_velCount++;
+            }
+        } else if (!g_prevValid) {
+            memset(g_localVel, 0, sizeof(g_localVel));
+            g_velHead = g_velCount = 0;
+        }
+        memcpy(g_prevLocalPos, localPos, sizeof(localPos));
+        g_prevValid = true;
+    } else {
+        ResetThrowMotion();
     }
-    if (hand) memcpy(g_prevPos, pos, sizeof(pos));
-    g_prevValid = hand;
-    DWORD now = GetTickCount();
     // the grenade sits in the palm, a little in front of the wrist
     float held[3] = { pos[0] + fwd[0] * 10.0f, pos[1] + fwd[1] * 10.0f, pos[2] + fwd[2] * 10.0f };
 
     if (grab && g_state == Idle) {
         int count = 0;
-        if (!GrenadeWeapon(pawn, &count) || count <= 0) {
+        uint8_t* gw = GrenadeWeapon(pawn, &count);
+        bool wantMine = false;
+        if (gw) {
+            const wchar_t* gcn = NameOf(*(unsigned*)(gw + 4));
+            wantMine = gcn && wcsstr(gcn, L"Mine") != nullptr;
+        }
+        if (g_spare && (!Alive(g_spare) || IsMine(g_spare) != wantMine)) g_spare = nullptr;
+        if (!gw || count <= 0) {
             VRHaptic(g_hand,0.15f, 0.02f);
             Log("grenades: none left");
-        } else if (g_spare && Alive(g_spare)) {
+        } else if (g_spare) {
             // the one put back
-            if (uint8_t* w = GrenadeWeapon(pawn, &count)) *(int*)(w + kWeaponReserve) = count - 1;
+            *(int*)(gw + kWeaponReserve) = count - 1;
             g_grenade = g_spare;
             g_spare = nullptr;
+            FreezeHeldPhysics(g_grenade, true);
             Remember(g_grenade);
             g_state = Holding;
             g_armed = false;
+            memset(g_localVel, 0, sizeof(g_localVel));
+            g_velHead = g_velCount = 0;
             VRHaptic(g_hand,0.5f, 0.05f);
         } else {
             g_spare = nullptr;
@@ -549,6 +745,8 @@ void GrenadesUpdate(void* pawnPtr)
             g_state = Waiting;
             g_stateAt = now;
             g_armed = false;
+            memset(g_localVel, 0, sizeof(g_localVel));
+            g_velHead = g_velCount = 0;
         }
     }
     if (arm && g_state != Idle && !g_armed) {
@@ -567,8 +765,13 @@ void GrenadesUpdate(void* pawnPtr)
             Remember(g_grenade);   // (not taken again for a button throw once it is let go)
             Hush(g_grenade, true);
             Shrink(g_grenade);
+            FreezeHeldPhysics(g_grenade, true);
+            if (hand) {
+                TurnWithHand(g_grenade, fwd);
+                MoveActorTo(g_grenade, held, true);
+            }
             VRHaptic(g_hand,0.5f, 0.05f);
-            Log("grenades: in the hand (%p)", g_grenade);
+            Log("grenades: in the hand (%p%s)", g_grenade, IsMine(g_grenade) ? ", mine" : "");
         } else if (now - g_stateAt > 1500) {
             Log("grenades: the game threw none");
             g_state = Idle;
@@ -580,13 +783,13 @@ void GrenadesUpdate(void* pawnPtr)
         if (!Alive(g_spare)) g_spare = nullptr;
     }
     if (g_spare) {
-        float zero[3] = {};
+        FreezeHeldPhysics(g_spare, true);
         MoveActorTo(g_spare, g_sparePos, true);
-        SetVelocity(g_spare, zero);
     }
-    // a grenade thrown with the button (the game's own throw flies almost straight): it gets the same weight
+    // Button-thrown grenades & mines: catch spawned mines immediately so they launch forward from hand/gaze instead of
+    // spawning inside the player's head, and apply ballistic weight to button-thrown grenades.
     static DWORD scanAt;
-    if (!g_fly.actor && g_state == Idle && g_cfg.grenadeGravity > 0.0f && now - scanAt > 50) {
+    if (!g_fly.actor && g_state == Idle && now - scanAt > 15) {
         scanAt = now;
         Grenades all;
         FindGrenades(all);
@@ -594,9 +797,33 @@ void GrenadesUpdate(void* pawnPtr)
             uint8_t* a = all.a[i];
             if (a == g_spare || Contains(g_seen, a)) continue;
             Remember(a);
-            if (IsMine(a)) continue;
             __try {
                 if (*(uint8_t**)(a + kActorInstigator) != pawn) continue;
+                if (IsMine(a)) {
+                    const float ws = fmaxf(g_cfg.worldScale, 50.0f);
+                    float gazePos[3] = {}, gazeFwd[3] = {};
+                    float orig[3] = {}, dir[3] = {};
+                    if (hand) {
+                        for (int k = 0; k < 3; k++) { orig[k] = pos[k]; dir[k] = fwd[k]; }
+                    } else if (CameraHeadGaze(gazePos, gazeFwd)) {
+                        for (int k = 0; k < 3; k++) { orig[k] = gazePos[k]; dir[k] = gazeFwd[k]; }
+                    } else {
+                        const float* l = (const float*)(a + kActorLocation);
+                        const float* v = (const float*)(a + kActorVelocity);
+                        for (int k = 0; k < 3; k++) { orig[k] = l[k]; dir[k] = v[k]; }
+                    }
+                    float dl = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+                    if (dl > 1e-4f) { dir[0] /= dl; dir[1] /= dl; dir[2] /= dl; }
+                    else { dir[0] = 1.0f; dir[1] = 0.0f; dir[2] = 0.2f; }
+                    float launchPos[3] = { orig[0] + dir[0] * (0.48f * ws), orig[1] + dir[1] * (0.48f * ws), orig[2] + dir[2] * (0.48f * ws) };
+                    float launchSpd = fmaxf(4.2f * ws, 850.0f);
+                    float launchVel[3] = { dir[0] * launchSpd, dir[1] * launchSpd, dir[2] * launchSpd + 120.0f };
+                    MoveActorTo(a, launchPos, true);
+                    SetVelocity(a, launchVel);
+                    Log("grenades: button-thrown mine relocated clear of head (%.0f u/s)", launchSpd);
+                    continue;
+                }
+                if (g_cfg.grenadeGravity <= 0.0f) continue;
                 const float* l = (const float*)(a + kActorLocation);
                 const float* v = (const float*)(a + kActorVelocity);
                 g_fly = { a, { l[0], l[1], l[2] }, { v[0], v[1], v[2] }, -1.0f, now };
@@ -617,11 +844,10 @@ void GrenadesUpdate(void* pawnPtr)
             g_aliveAt = now;
             if (!Alive(g_grenade)) { g_state = Idle; g_grenade = nullptr; return; }
         }
-        if (release || !hand) { LetGo(pawn, held); return; }
-        float zero[3] = {};
-        MoveActorTo(g_grenade, held, true);
+        if (release || !hand) { LetGo(pawn, held, fwd); return; }
+        FreezeHeldPhysics(g_grenade, true);
         TurnWithHand(g_grenade, fwd);
-        SetVelocity(g_grenade, zero);
+        MoveActorTo(g_grenade, held, true);
     } else if (release && g_state == Waiting) {
         // let go before the grenade came: it is caught and handled on arrival
         g_reqRelease = 1;

@@ -174,31 +174,35 @@ static void Desc(ID3D11Resource* r, char* out, size_t n)
     }
 }
 
-static bool EnsureLayers(UINT w, UINT h)
+static bool EnsureLayer(int idx, UINT w, UINT h)
 {
-    if (g_layers[0].tex && g_hudW == w && g_hudH == h) return true;
-    for (HudLayer& l : g_layers) {
-        if (l.srv) l.srv->Release();
-        if (l.rtv) l.rtv->Release();
-        if (l.tex) l.tex->Release();
-        l = HudLayer();
+    if (idx < 0 || idx >= kHudLayers) return false;
+    if (g_hudW != w || g_hudH != h) {
+        for (HudLayer& l : g_layers) {
+            if (l.srv) l.srv->Release();
+            if (l.rtv) l.rtv->Release();
+            if (l.tex) l.tex->Release();
+            l = HudLayer();
+        }
+        g_hudW = w;
+        g_hudH = h;
     }
-    g_hudW = g_hudH = 0;
+    HudLayer& l = g_layers[idx];
+    if (l.tex) return true;
     D3D11_TEXTURE2D_DESC d = { w, h, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT,
                                D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0 };
-    for (HudLayer& l : g_layers) {
-        HRESULT hr = g_dev->CreateTexture2D(&d, nullptr, &l.tex);
-        if (SUCCEEDED(hr)) hr = g_dev->CreateRenderTargetView(l.tex, nullptr, &l.rtv);
-        if (SUCCEEDED(hr)) hr = g_dev->CreateShaderResourceView(l.tex, nullptr, &l.srv);
-        if (FAILED(hr) || !l.rtv || !l.srv) {
-            if (!g_layersFailed) Log("hud: layer textures %ux%u FAILED (%08lX)", w, h, (unsigned long)hr);
-            g_layersFailed = FAILED(hr) ? hr : E_FAIL;
-            return false;
-        }
+    HRESULT hr = g_dev->CreateTexture2D(&d, nullptr, &l.tex);
+    if (SUCCEEDED(hr)) hr = g_dev->CreateRenderTargetView(l.tex, nullptr, &l.rtv);
+    if (SUCCEEDED(hr)) hr = g_dev->CreateShaderResourceView(l.tex, nullptr, &l.srv);
+    if (FAILED(hr) || !l.rtv || !l.srv) {
+        if (l.srv) { l.srv->Release(); l.srv = nullptr; }
+        if (l.rtv) { l.rtv->Release(); l.rtv = nullptr; }
+        if (l.tex) { l.tex->Release(); l.tex = nullptr; }
+        if (!g_layersFailed) Log("hud: layer %d texture %ux%u FAILED (%08lX)", idx, w, h, (unsigned long)hr);
+        g_layersFailed = FAILED(hr) ? hr : E_FAIL;
+        return false;
     }
-    g_hudW = w;
-    g_hudH = h;
-    Log("hud: layer textures %ux%u", w, h);
+    Log("hud: layer %d texture %ux%u", idx, w, h);
     return true;
 }
 
@@ -218,7 +222,7 @@ static void BeforeDraw(ID3D11DeviceContext* c)
     UINT w, h, rw, rh;
     if (!TexSize(g_bbTex, w, h)) return;
     if (g_curRT != g_bbTex && (!g_hudMovie || !TexSize(g_curRT, rw, rh) || rw != w || rh != h)) return;
-    if (!EnsureLayers(w, h)) return;
+    if (!EnsureLayer(g_hudLayer, w, h)) return;
     HudLayer& l = g_layers[g_hudLayer];
     if (!l.cleared) {
         const FLOAT zero[4] = { 0, 0, 0, 0 };
@@ -626,14 +630,15 @@ void TraceEndFrame(ID3D11ShaderResourceView* layers[kHudLayers], ID3D11Resource*
     }
     g_movieRT = nullptr;
     g_movieDraws = 0;
-    if (g_hudSave && g_hudActive && g_layers[0].tex) {
+    if (g_hudSave && g_hudActive) {
         g_hudSave = 0;
         bool GameDrawingRightEye();
-        Log("hud: saved (pass %d): eyes %ld draws, panel %ld, reticle %ld", GameDrawingRightEye() ? 2 : 1, g_layers[kHudEyes].draws,
-            g_layers[kHudPanel].draws, g_layers[kHudReticle].draws);
-        SaveLayer(g_layers[kHudEyes], L"hud_eyes.bmp");
-        SaveLayer(g_layers[kHudPanel], L"hud_panel.bmp");
-        SaveLayer(g_layers[kHudReticle], L"hud_reticle.bmp");
+        Log("hud: saved (pass %d): eyes %ld draws, panel %ld, reticle %ld, subtitles %ld", GameDrawingRightEye() ? 2 : 1,
+            g_layers[kHudEyes].draws, g_layers[kHudPanel].draws, g_layers[kHudReticle].draws, g_layers[kHudSubtitles].draws);
+        if (g_layers[kHudEyes].tex)      SaveLayer(g_layers[kHudEyes], L"hud_eyes.bmp");
+        if (g_layers[kHudPanel].tex)     SaveLayer(g_layers[kHudPanel], L"hud_panel.bmp");
+        if (g_layers[kHudReticle].tex)   SaveLayer(g_layers[kHudReticle], L"hud_reticle.bmp");
+        if (g_layers[kHudSubtitles].tex) SaveLayer(g_layers[kHudSubtitles], L"hud_subtitles.bmp");
     }
     *gameBB = (g_copySeen || g_bbDrawnThisFrame) ? g_bbTex : nullptr;
     g_hudActive = g_hudWanted;

@@ -357,8 +357,25 @@ static bool OffWheelClass(const wchar_t* cls)
     return false;
 }
 
+static bool IsVehicleWeaponClass(const wchar_t* cls)
+{
+    if (!cls) return false;
+    static const wchar_t* const kinds[] = { L"Vehicle", L"Plane", L"Jet", L"Tank", L"Car", L"Truck", L"Buggy", L"Chopper" };
+    for (const wchar_t* k : kinds)
+        if (wcsstr(cls, k)) return true;
+    return false;
+}
+
 void UpdateList(uint8_t* pawn, bool vehicle, DWORD now)
 {
+    static bool s_prevVeh = false;
+    static DWORD s_formChangedAt = 0;
+    if (vehicle != s_prevVeh) {
+        s_prevVeh = vehicle;
+        s_formChangedAt = now;
+        memset(g_unreachable, 0, sizeof(g_unreachable));
+        g_want = nullptr;
+    }
     void* cur = *(void**)(pawn + kPawnWeapon);
     uint8_t* inv = *(uint8_t**)(pawn + kPawnInvManager);
     void* live[17] = {};
@@ -372,12 +389,31 @@ void UpdateList(uint8_t* pawn, bool vehicle, DWORD now)
         Prune(g_vehicleWeapons, live, liveCount);
         Prune(g_unreachable, live, liveCount);
     }
-    if (cur) Remember(vehicle ? g_vehicleWeapons : g_handWeapons, cur);
+    if (cur && now - s_formChangedAt >= 1500 && !CameraTransformOutside()) {
+        const wchar_t* curCls = NameOf(*(unsigned*)((uint8_t*)cur + 4));
+        if (vehicle) {
+            if (!Contains(g_handWeapons, 16, cur) || IsVehicleWeaponClass(curCls))
+                Remember(g_vehicleWeapons, cur);
+        } else {
+            if (!IsVehicleWeaponClass(curCls))
+                Remember(g_handWeapons, cur);
+        }
+    }
+    bool hasAnyNamedVehWep = false;
+    for (int i = 0; i < chainCount; i++) {
+        uint8_t* w = (uint8_t*)live[i];
+        const wchar_t* cls = NameOf(*(unsigned*)(w + 4));
+        if (cls && !GrenadeWeaponClass(cls) && !OffWheelClass(cls) && IsVehicleWeaponClass(cls)) {
+            hasAnyNamedVehWep = true;
+            break;
+        }
+    }
     WeaponList l;
     void* ptrs[8] = {};
     if (cur && !vehicle) {   // (the setup of the gun in hand follows it even when the wheel leaves it out)
         const wchar_t* cls = NameOf(*(unsigned*)((uint8_t*)cur + 4));
-        if (cls && !GrenadeWeaponClass(cls) && !OffWheelClass(cls) && *(int*)((uint8_t*)cur + kWeaponGroup) != 50) DisplayName(cls, l.held, 40);
+        if (cls && !GrenadeWeaponClass(cls) && !OffWheelClass(cls) && !IsVehicleWeaponClass(cls) && *(int*)((uint8_t*)cur + kWeaponGroup) != 50)
+            DisplayName(cls, l.held, 40);
     }
     wchar_t left[256] = {};   // (for the log: the ones left out)
     for (int i = 0; i < chainCount && l.count < 8; i++) {
@@ -386,21 +422,26 @@ void UpdateList(uint8_t* pawn, bool vehicle, DWORD now)
         int group = *(int*)(w + kWeaponGroup);
         const wchar_t* cls = NameOf(*(unsigned*)(w + 4));
         if (!cls) continue;
-        bool guessVehicle = group == 1 || wcsstr(cls, L"Vehicle") || wcsstr(cls, L"Plane");
+        bool guessVehicle = IsVehicleWeaponClass(cls);
+        bool isVehWep = Contains(g_vehicleWeapons, 16, w) || guessVehicle;
         // grenades are thrown with their own button, the "next weapon" button never reaches them
         bool grenade = GrenadeWeaponClass(cls);
-        bool out = grenade || OffWheelClass(cls) || Contains(g_unreachable, 16, w) ||
-                   (!hand && (Contains(g_vehicleWeapons, 16, w) || guessVehicle || group == 50));
+        bool wrongForm = vehicle
+            ? (hasAnyNamedVehWep ? !guessVehicle : (!isVehWep && (hand || w != cur)))
+            : (guessVehicle || (!hand && (isVehWep || group == 50)));
+        bool skipUnreach = !vehicle && Contains(g_unreachable, 16, w);
+        bool out = grenade || OffWheelClass(cls) || skipUnreach || wrongForm;
         if (out) {
             if (!grenade) {
                 wchar_t s[128];
                 _snwprintf_s(s, _TRUNCATE, L"%ls%ls (%d%ls)", left[0] ? L", " : L"", cls, group,
-                             Contains(g_unreachable, 16, w) ? L" unreachable" : Contains(g_vehicleWeapons, 16, w) ? L" vehicle" : L"");
+                             skipUnreach ? L" unreachable" : isVehWep ? L" vehicle" : L"");
                 wcsncat_s(left, s, _TRUNCATE);
             }
             continue;
         }
         if (w == cur) l.current = l.count;
+        wcsncpy_s(l.cls[l.count], cls, _TRUNCATE);
         DisplayName(cls, l.name[l.count], 40);
         ptrs[l.count++] = w;
     }
@@ -430,8 +471,14 @@ void UpdateSwitch(uint8_t* pawn, DWORD now)
     // back where we started (a whole round of "next weapon") or out of tries: that weapon cannot be reached this
     // way - stop, and leave it out of the wheel from now on
     if (g_tries <= 0 || (g_pressAt && cur == g_switchStart && cur != g_pressFrom)) {
-        Remember(g_unreachable, want);
-        Log("weapons: cannot switch to that weapon - left out of the wheel");
+        const wchar_t* wcls = nullptr;
+        __try { wcls = NameOf(*(unsigned*)((uint8_t*)want + 4)); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        if (!IKPawnIsVehicle() && !IsVehicleWeaponClass(wcls)) {
+            Remember(g_unreachable, want);
+            Log("weapons: cannot switch to that weapon - left out of the wheel");
+        } else {
+            Log("weapons: vehicle weapon switch timed out");
+        }
         g_want = nullptr;
         return;
     }
@@ -678,6 +725,59 @@ void WeaponsInstall()
 
 bool g_debugGod;   // debug "god 1|0": the player's health kept up (tests in a boss fight; not saved)
 
+static bool  g_vehShotValid;
+static float g_vehShotStart[3], g_vehShotDir[3];
+static volatile DWORD g_vehShotTick;
+
+static void RedirectVehicleProjectiles(uint8_t* pawn, DWORD now)
+{
+    if (!g_vehShotValid || (now - g_vehShotTick) >= 350 || !pawn) return;
+    static uintptr_t s_done[32] = {};
+    static int s_doneNext = 0;
+    float dAim = CameraAimHitMeters() > 2.0f ? CameraAimHitMeters() * fmaxf(g_cfg.worldScale, 50.0f) : 12000.0f;
+    float target[3] = {
+        g_vehShotStart[0] + g_vehShotDir[0] * dAim,
+        g_vehShotStart[1] + g_vehShotDir[1] * dAim,
+        g_vehShotStart[2] + g_vehShotDir[2] * dAim
+    };
+    uint8_t* world = *(uint8_t**)kGWorld;
+    uint8_t** levels = world ? *(uint8_t***)(world + kWorldLevels) : nullptr;
+    int levelCount = world ? *(int*)(world + kWorldLevels + 4) : 0;
+    for (int l = 0; levels && l < levelCount && l < 64; l++) {
+        uint8_t* level = levels[l];
+        if (!level) continue;
+        uint8_t** actors = *(uint8_t***)(level + kLevelActors);
+        int count = *(int*)(level + kLevelActors + 4);
+        for (int i = 0; actors && i < count && i < 20000; i++) {
+            uint8_t* a = actors[i];
+            if (!a) continue;
+            uintptr_t au = (uintptr_t)a;
+            bool seen = false;
+            for (uintptr_t d : s_done) if (d == au) { seen = true; break; }
+            if (seen) continue;
+            if (*(uint8_t**)(a + 0x94) != pawn) continue;   // Actor.Instigator
+            const wchar_t* nm = NameOf(*(unsigned*)(a + 4));
+            if (!nm || wcsncmp(nm, L"TnProjectile", 12)) continue;
+            if (wcsstr(nm, L"Grenade") || wcsstr(nm, L"Mine") || wcsstr(nm, L"Flash")) continue;
+            s_done[s_doneNext] = au;
+            s_doneNext = (s_doneNext + 1) & 31;
+            const float* loc = (const float*)(a + kActorLocation);
+            float* vel = (float*)(a + 0xF0);
+            int* rot = (int*)(a + kActorRotation);
+            float spd = sqrtf(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
+            if (spd < 50.0f) spd = 3500.0f;
+            float dir[3] = { target[0] - loc[0], target[1] - loc[1], target[2] - loc[2] };
+            float dl = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+            if (dl < 50.0f) { dir[0] = g_vehShotDir[0]; dir[1] = g_vehShotDir[1]; dir[2] = g_vehShotDir[2]; dl = 1.0f; }
+            dir[0] /= dl; dir[1] /= dl; dir[2] /= dl;
+            vel[0] = dir[0] * spd; vel[1] = dir[1] * spd; vel[2] = dir[2] * spd;
+            rot[0] = (int)(asinf(fmaxf(-1.0f, fminf(1.0f, dir[2]))) * 65536.0f / 6.2831853f);
+            rot[1] = (int)(atan2f(dir[1], dir[0]) * 65536.0f / 6.2831853f);
+            rot[2] = 0;
+        }
+    }
+}
+
 void WeaponsUpdate(void* pawnPtr)
 {
     uint8_t* pawn = (uint8_t*)pawnPtr;
@@ -700,6 +800,7 @@ void WeaponsUpdate(void* pawnPtr)
         if (!pawn || !mesh || !g_origDetach) { g_onTurret = false; return; }
         UpdateTurrets(pawn, now);
         bool vehicle = IKPawnIsVehicle();
+        if (vehicle) RedirectVehicleProjectiles(pawn, now);
         UpdateFireHaptics(pawn, vehicle, now);
         TrackAttachments(mesh, now);
         UpdateMelee(mesh, vehicle, now);
@@ -823,6 +924,25 @@ static PFN_WorldLineCheck g_origWorldLineCheck;
 static float g_shotStart[3], g_shotDir[3];
 static volatile DWORD g_shotTick;
 
+void WeaponsSetVehicleShot(bool valid, const float origin[3], const float dir[3])
+{
+    if (!valid || !origin || !dir) {
+        g_vehShotValid = false;
+        return;
+    }
+    float len = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+    if (len < 1e-4f) {
+        g_vehShotValid = false;
+        return;
+    }
+    for (int k = 0; k < 3; k++) {
+        g_vehShotStart[k] = origin[k];
+        g_vehShotDir[k]   = dir[k] / len;
+    }
+    g_vehShotTick = GetTickCount();
+    g_vehShotValid = true;
+}
+
 void WeaponsTurretShotStart(const float start[3], const float dir[3])
 {
     memcpy(g_shotStart, start, sizeof g_shotStart);
@@ -834,7 +954,10 @@ static int __fastcall HookWorldLineCheck(void* world, void* edx, uint8_t* hit, u
                                          const float* end, const float* start, unsigned flags, const float* extent,
                                          void* a, void* b)
 {
-    if (!g_onTurret || !g_pawn || source != (uint8_t*)g_pawn || GetCurrentThreadId() != GameThreadId())
+    if (!g_pawn || source != (uint8_t*)g_pawn || GetCurrentThreadId() != GameThreadId())
+        return g_origWorldLineCheck(world, edx, hit, source, unused, end, start, flags, extent, a, b);
+    const bool vehShot = IKPawnIsVehicle() && g_vehShotValid && (GetTickCount() - g_vehShotTick) < 250;
+    if (!g_onTurret && !vehShot)
         return g_origWorldLineCheck(world, edx, hit, source, unused, end, start, flags, extent, a, b);
     float s2[3], e2[3];
     bool moved = false;
@@ -843,12 +966,22 @@ static int __fastcall HookWorldLineCheck(void* world, void* edx, uint8_t* hit, u
         float d[3] = { start[0] - p[0], start[1] - p[1], start[2] - p[2] };
         float l[3] = { end[0] - start[0], end[1] - start[1], end[2] - start[2] };
         float len = sqrtf(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
-        float along = len > 0.0f ? (l[0] * g_shotDir[0] + l[1] * g_shotDir[1] + l[2] * g_shotDir[2]) / len : 0.0f;
-        float o[3] = { start[0] - g_shotStart[0], start[1] - g_shotStart[1], start[2] - g_shotStart[2] };
-        if (GetTickCount() - g_shotTick < 250 && len > 5000.0f && along > 0.995f &&
-            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 400.0f * 400.0f && o[0] * o[0] + o[1] * o[1] + o[2] * o[2] > 1.0f) {
-            for (int k = 0; k < 3; k++) { s2[k] = g_shotStart[k]; e2[k] = g_shotStart[k] + l[k]; }
-            moved = true;
+        if (vehShot) {
+            if (len > 600.0f && d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 1400.0f * 1400.0f) {
+                for (int k = 0; k < 3; k++) {
+                    s2[k] = g_vehShotStart[k];
+                    e2[k] = g_vehShotStart[k] + g_vehShotDir[k] * len;
+                }
+                moved = true;
+            }
+        } else {
+            float along = len > 0.0f ? (l[0] * g_shotDir[0] + l[1] * g_shotDir[1] + l[2] * g_shotDir[2]) / len : 0.0f;
+            float o[3] = { start[0] - g_shotStart[0], start[1] - g_shotStart[1], start[2] - g_shotStart[2] };
+            if (GetTickCount() - g_shotTick < 250 && len > 5000.0f && along > 0.995f &&
+                d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 400.0f * 400.0f && o[0] * o[0] + o[1] * o[1] + o[2] * o[2] > 1.0f) {
+                for (int k = 0; k < 3; k++) { s2[k] = g_shotStart[k]; e2[k] = g_shotStart[k] + l[k]; }
+                moved = true;
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { moved = false; }
     if (moved) { start = s2; end = e2; }
@@ -889,6 +1022,19 @@ bool InstallShotHook()
            MH_EnableHook((void*)kWorldLineCheck) == MH_OK;
 }
 
+int WeaponsWorldLineCheck(void* hit, void* source, const float* end, const float* start, unsigned flags, const float* extent)
+{
+    if (!hit || !end || !start || !extent) return 1;
+    __try {
+        void* world = *(void**)kGWorld;
+        if (!world) return 1;
+        PFN_WorldLineCheck fn = g_origWorldLineCheck ? g_origWorldLineCheck : (PFN_WorldLineCheck)0x1167C9B0;
+        return fn(world, nullptr, (uint8_t*)hit, (uint8_t*)source, nullptr, end, start, flags, extent, nullptr, nullptr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 1;
+    }
+}
+
 void WeaponsGetList(WeaponList& out)
 {
     std::lock_guard<std::mutex> lock(g_listMutex);
@@ -905,8 +1051,8 @@ void WeaponsSelect(int index)
 
 void WeaponsSetMeleeHand(int hand)
 {
-    if (hand != g_meleeHand) Log("weapons: melee weapon %s", hand < 0 ? "put away" : hand ? "to the right hand" : "to the left hand");
-    g_meleeHand = hand;
+    (void)hand;
+    g_meleeHand = -1;
 }
 
 int WeaponsMeleeHand() { return g_meleeHand; }

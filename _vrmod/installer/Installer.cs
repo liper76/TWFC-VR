@@ -16,16 +16,16 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("TWFC VR mod setup")]
 [assembly: AssemblyProduct("Transformers: War for Cybertron VR mod")]
-[assembly: AssemblyVersion("1.0.7.0")]
-[assembly: AssemblyFileVersion("1.0.7.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 static class Setup
 {
 #if STEAM   // TWFC-VR-Setup-Steam.exe: the same installer for the Steam version (always writes steam_appid.txt)
-    public const string Version = "1.0.7 Steam";
+    public const string Version = "1.1.0 Steam";
     public const bool SteamBuild = true;
 #else
-    public const string Version = "1.0.7";
+    public const string Version = "1.1.0";
     public const bool SteamBuild = false;
 #endif
     public const string KnownExeMd5 = "69acde90af160650ee5f60fff2f57d50";
@@ -93,19 +93,21 @@ static class Setup
     }
     // Resource name -> path relative to the game folder
     static readonly string[,] Payload = {
-        { "xinput1_3.dll",     @"BinariesVR\xinput1_3.dll" },
-        { "openxr_loader.dll", @"BinariesVR\openxr_loader.dll" },
-        { "D3D9.dll",          @"BinariesVR\D3D9.dll" },
-        { "dgVoodoo.conf",     @"BinariesVR\dgVoodoo.conf" },
-        { "launch_en.bat",     @"Launch VR.bat" },
-        { "launch_ru.bat",     "\u0417\u0430\u043f\u0443\u0441\u043a VR.bat" },
-        { "readme_en.txt",     @"VR mod - instructions.txt" },
-        { "readme_ru.txt",     "VR-\u043c\u043e\u0434 \u2014 \u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0446\u0438\u044f.txt" },
-        { "controls_en.png",   @"VR controls.png" },
-        { "controls_ru.png",   "VR \u0443\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0435.png" },
+        { "xinput1_3.dll",           @"BinariesVR\xinput1_3.dll" },
+        { "twfcvr_steam_bridge.exe", @"BinariesVR\steam_bridge\twfcvr_steam_bridge.exe" },
+        { "openxr_loader.dll",       @"BinariesVR\openxr_loader.dll" },
+        { "D3D9.dll",                @"BinariesVR\D3D9.dll" },
+        { "dgVoodoo.conf",           @"BinariesVR\dgVoodoo.conf" },
+        { "launch_en.bat",           @"Launch VR.bat" },
+        { "launch_ru.bat",           "\u0417\u0430\u043f\u0443\u0441\u043a VR.bat" },
+        { "readme_en.txt",           @"VR mod - instructions.txt" },
+        { "readme_ru.txt",           "VR-\u043c\u043e\u0434 \u2014 \u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0446\u0438\u044f.txt" },
+        { "controls_en.png",         @"VR controls.png" },
+        { "controls_ru.png",         "VR \u0443\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0435.png" },
+        { "wfc_cybertron.jpg",       @"BinariesVR\menu_rooms\wfc_cybertron.jpg" },
     };
     // Files the mod writes while it runs (removed on uninstall)
-    static readonly string[] RunFiles = { "twfcvr.ini", "twfcvr.log", "twfcvr_2.log", "twfcvr_headset.txt", "TWFC.exe.noLAA" };
+    static readonly string[] RunFiles = { "twfcvr.ini", "twfcvr.log", "twfcvr_2.log", "twfcvr_headset.txt", "twfcvr_servers.txt", "TWFC.exe.noLAA" };
 
     public static bool Ru;
     public static string T(string en, string ru) { return Ru ? ru : en; }
@@ -275,8 +277,20 @@ static class Setup
         for (int i = 0; i < Payload.GetLength(0); i++) {
             var data = Res(Payload[i, 0]);
             if (data == null) continue;
-            File.WriteAllBytes(Path.Combine(game, Payload[i, 1]), data);
+            string dst = Path.Combine(game, Payload[i, 1]);
+            Directory.CreateDirectory(Path.GetDirectoryName(dst));
+            File.WriteAllBytes(dst, data);
             log(Payload[i, 1]);
+        }
+        // Multiplayer Steam Spacewar P2P bridge helper folder
+        string bridgeDir = Path.Combine(vr, "steam_bridge");
+        Directory.CreateDirectory(bridgeDir);
+        File.WriteAllText(Path.Combine(bridgeDir, "steam_appid.txt"), "480");
+        string steamApiSrc = Path.Combine(bin, "Steam_api.dll");
+        if (!File.Exists(steamApiSrc)) steamApiSrc = Path.Combine(bin, "steam_api.dll");
+        if (File.Exists(steamApiSrc)) {
+            File.Copy(steamApiSrc, Path.Combine(bridgeDir, "Steam_api.dll"), true);
+            log(@"BinariesVR\steam_bridge\Steam_api.dll");
         }
         string ini = Path.Combine(vr, "twfcvr.ini");
         if (File.Exists(ini)) {
@@ -297,8 +311,15 @@ static class Setup
         foreach (var f in RunFiles) names.Add(Path.Combine(vr, f));
         names.Add(Path.Combine(vr, "twfcvr.ini.bak"));
         for (int i = 0; i < Payload.GetLength(0); i++) names.Add(Path.Combine(game, Payload[i, 1]));
+        string bridgeDir = Path.Combine(vr, "steam_bridge");
+        names.Add(Path.Combine(bridgeDir, "steam_appid.txt"));
+        names.Add(Path.Combine(bridgeDir, "Steam_api.dll"));
+        names.Add(Path.Combine(bridgeDir, "steam_bridge.log"));
         foreach (var n in names)
             if (File.Exists(n)) { File.Delete(n); log(T("deleted ", "\u0443\u0434\u0430\u043b\u0451\u043d ") + n.Substring(game.Length).TrimStart('\\')); }
+        string roomsDir = Path.Combine(vr, "menu_rooms");
+        try { if (Directory.Exists(roomsDir) && Directory.GetFileSystemEntries(roomsDir).Length == 0) Directory.Delete(roomsDir); } catch { }
+        try { if (Directory.Exists(bridgeDir) && Directory.GetFileSystemEntries(bridgeDir).Length == 0) Directory.Delete(bridgeDir); } catch { }
         try { if (Directory.Exists(vr) && Directory.GetFileSystemEntries(vr).Length == 0) Directory.Delete(vr); } catch { }
         if (File.Exists(ShortcutPath())) { File.Delete(ShortcutPath()); log(T("Desktop shortcut deleted", "\u042f\u0440\u043b\u044b\u043a \u0443\u0434\u0430\u043b\u0451\u043d")); }
     }

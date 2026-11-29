@@ -1,5 +1,6 @@
 // TWFC VR mod - entry point. Loaded by the game as xinput1_3.dll (proxy).
 #include "common.h"
+#include "net.h"
 #include "default_ini.h"
 #include <stdio.h>
 #include <stdarg.h>
@@ -186,10 +187,35 @@ static void LoadConfig()
         g_cfg.english = ru ? 0 : 1;
     }
     g_cfg.bodyFollowHead = (int)IniFloat(ini, L"VR", L"BodyFollowHead", (float)g_cfg.bodyFollowHead);
+    g_cfg.crouchLegs = (int)IniFloat(ini, L"VR", L"CrouchLegs", (float)g_cfg.crouchLegs);
+    g_cfg.tightWallApproach = (int)IniFloat(ini, L"VR", L"TightWallApproach", (float)g_cfg.tightWallApproach);
+    g_cfg.handCollision = (int)IniFloat(ini, L"VR", L"HandCollision", (float)g_cfg.handCollision);
+    g_cfg.physPushback = (int)IniFloat(ini, L"VR", L"PhysPushback", (float)g_cfg.physPushback);
+    g_cfg.physLocomotion = (int)IniFloat(ini, L"VR", L"PhysLocomotion", (float)g_cfg.physLocomotion);
+    g_cfg.bonelabSprint = (int)IniFloat(ini, L"VR", L"BonelabSprint", (float)g_cfg.bonelabSprint);
+    g_cfg.physClimb = (int)IniFloat(ini, L"VR", L"PhysClimb", (float)g_cfg.physClimb);
+    g_cfg.physWeight = IniFloat(ini, L"VR", L"PhysWeight", g_cfg.physWeight);
+    g_cfg.stickCrouch = (int)IniFloat(ini, L"VR", L"StickCrouch", (float)g_cfg.stickCrouch);
+    g_cfg.shoulderWidth = IniFloat(ini, L"VR", L"ShoulderWidth", g_cfg.shoulderWidth);
     g_cfg.vehicleCamera = (int)IniFloat(ini, L"VR", L"VehicleCamera", (float)g_cfg.vehicleCamera);
     g_cfg.chaseDistance = IniFloat(ini, L"VR", L"ChaseDistance", g_cfg.chaseDistance);
     g_cfg.chaseHeight = IniFloat(ini, L"VR", L"ChaseHeight", g_cfg.chaseHeight);
     g_cfg.vehicleHeadAim = (int)IniFloat(ini, L"VR", L"VehicleHeadAim", (float)g_cfg.vehicleHeadAim);
+    g_cfg.vehicleLeftSteer = (int)IniFloat(ini, L"VR", L"VehicleLeftSteer", (float)g_cfg.vehicleLeftSteer);
+    g_cfg.boostSteerLead = IniFloat(ini, L"VR", L"BoostSteerLead", g_cfg.boostSteerLead);
+    g_cfg.boostCamFollow = (int)IniFloat(ini, L"VR", L"BoostCamFollow", (float)g_cfg.boostCamFollow);
+    g_cfg.boostCamFollowDelay = IniFloat(ini, L"VR", L"BoostCamFollowDelay", g_cfg.boostCamFollowDelay);
+    g_cfg.jetCameraLock = (int)IniFloat(ini, L"VR", L"JetCameraLock", (float)g_cfg.jetCameraLock);
+    g_cfg.immersiveVehicle = (int)IniFloat(ini, L"VR", L"ImmersiveVehicle", (float)g_cfg.immersiveVehicle);
+    g_cfg.immersiveHeadRot = (int)IniFloat(ini, L"VR", L"ImmersiveHeadRot", (float)g_cfg.immersiveHeadRot);
+    g_cfg.vehicleHeadLeash = IniFloat(ini, L"VR", L"VehicleHeadLeash", g_cfg.vehicleHeadLeash);
+    g_cfg.vehicleRoofClamp = (int)IniFloat(ini, L"VR", L"VehicleRoofClamp", (float)g_cfg.vehicleRoofClamp);
+    g_cfg.transformMode = (int)IniFloat(ini, L"VR", L"TransformMode", (float)g_cfg.transformMode);
+    g_cfg.floorMatchScale = (int)IniFloat(ini, L"VR", L"FloorMatchScale", (float)g_cfg.floorMatchScale);
+    g_cfg.playerHeight = IniFloat(ini, L"VR", L"PlayerHeight", g_cfg.playerHeight);
+    g_cfg.menuCurved = (int)IniFloat(ini, L"VR", L"MenuCurved", (float)g_cfg.menuCurved);
+    g_cfg.menuCurveDeg = IniFloat(ini, L"VR", L"MenuCurveDeg", g_cfg.menuCurveDeg);
+    g_cfg.menuRoomTheme = (int)IniFloat(ini, L"VR", L"MenuRoomTheme", (float)g_cfg.menuRoomTheme);
     g_cfg.vehicleEyeHeight = IniFloat(ini, L"VR", L"VehicleEyeHeight", g_cfg.vehicleEyeHeight);
     g_cfg.vehicleEyeForward = IniFloat(ini, L"VR", L"VehicleEyeForward", g_cfg.vehicleEyeForward);
     g_cfg.moveByHead = (int)IniFloat(ini, L"Input", L"MoveByHead", (float)g_cfg.moveByHead);
@@ -208,6 +234,14 @@ static void LoadConfig()
     g_cfg.stickOuterDeadzone = IniFloat(ini, L"Input", L"StickOuterDeadzone", g_cfg.stickOuterDeadzone);
     g_cfg.weaponHaptics = (int)IniFloat(ini, L"Input", L"WeaponHaptics", (float)g_cfg.weaponHaptics);
     g_cfg.weaponHapticsStrength = IniFloat(ini, L"Input", L"WeaponHapticsStrength", g_cfg.weaponHapticsStrength);
+    g_cfg.recoilScale = IniFloat(ini, L"Input", L"RecoilScale", g_cfg.recoilScale);
+    g_cfg.throwAssist = (int)IniFloat(ini, L"Input", L"ThrowAssist", (float)g_cfg.throwAssist);
+    g_cfg.zoneHaptics = (int)IniFloat(ini, L"Input", L"ZoneHaptics", (float)g_cfg.zoneHaptics);
+    g_cfg.transformGesture = (int)IniFloat(ini, L"Input", L"TransformGesture", (float)g_cfg.transformGesture);
+    g_cfg.motionBlur = (int)IniFloat(ini, L"VR", L"MotionBlur", IniFloat(ini, L"Input", L"MotionBlur", (float)g_cfg.motionBlur));
+    g_cfg.disableDof = (int)IniFloat(ini, L"VR", L"DisableDof", IniFloat(ini, L"Input", L"DisableDof", (float)g_cfg.disableDof));
+    g_cfg.cutsceneExitGlide = (int)IniFloat(ini, L"VR", L"CutsceneExitGlide", IniFloat(ini, L"Input", L"CutsceneExitGlide", (float)g_cfg.cutsceneExitGlide));
+    g_cfg.cutsceneMode = (int)IniFloat(ini, L"VR", L"CutsceneMode", IniFloat(ini, L"Input", L"CutsceneMode", (float)g_cfg.cutsceneMode));
     g_cfg.hitHaptics = (int)IniFloat(ini, L"Input", L"HitHaptics", (float)g_cfg.hitHaptics);
     g_cfg.hitHapticsStrength = IniFloat(ini, L"Input", L"HitHapticsStrength", g_cfg.hitHapticsStrength);
     g_cfg.gameRumble = (int)IniFloat(ini, L"Input", L"GameRumble", (float)g_cfg.gameRumble);
@@ -215,14 +249,55 @@ static void LoadConfig()
     g_cfg.alwaysFocused = (int)IniFloat(ini, L"Input", L"AlwaysFocused", (float)g_cfg.alwaysFocused);
     g_cfg.blockMouseKeyboard = (int)IniFloat(ini, L"Input", L"BlockMouseKeyboard", (float)g_cfg.blockMouseKeyboard);
     g_cfg.buttonHints = (int)IniFloat(ini, L"HUD", L"ButtonHints", (float)g_cfg.buttonHints);
+    g_cfg.promptIcons = (int)IniFloat(ini, L"HUD", L"PromptIcons", (float)g_cfg.promptIcons);
+    g_cfg.wristMenu = (int)IniFloat(ini, L"HUD", L"WristMenu", IniFloat(ini, L"VR", L"WristMenu", (float)g_cfg.wristMenu));
+    g_cfg.holoWeaponSelect = (int)IniFloat(ini, L"Input", L"HoloWeaponSelect", (float)g_cfg.holoWeaponSelect);
+    g_cfg.subtitleLayer = (int)IniFloat(ini, L"HUD", L"SubtitleLayer", (float)g_cfg.subtitleLayer);
+    g_cfg.subtitleScale = IniFloat(ini, L"HUD", L"SubtitleScale", g_cfg.subtitleScale);
+    g_cfg.skipHold = IniFloat(ini, L"Input", L"SkipHold", g_cfg.skipHold);
+    g_cfg.uiSound = (int)IniFloat(ini, L"Input", L"UISound", IniFloat(ini, L"Input", L"TechSound", (float)g_cfg.uiSound));
+    g_cfg.uiSoundVolume = IniFloat(ini, L"Input", L"UISoundVolume", IniFloat(ini, L"Input", L"TechSoundVolume", g_cfg.uiSoundVolume));
+    g_cfg.damageVignette = (int)IniFloat(ini, L"HUD", L"DamageVignette", IniFloat(ini, L"VR", L"DamageVignette", (float)g_cfg.damageVignette));
+    // Deprecated / removed player-facing features kept off unconditionally so older twfcvr.ini files stay clean
+    g_cfg.scope = 0;
+    g_cfg.immersiveVehicle = 0;
+    g_cfg.immersiveHeadRot = 0;
+    g_cfg.boostCamFollow = 0;
+    g_cfg.grenadeBelt = 0;
+    g_cfg.zoneHaptics = 0;
     g_cfg.debugAutomation = (int)IniFloat(ini, L"Debug", L"Automation", 0.0f);
+    g_cfg.debugDumps = (int)IniFloat(ini, L"Debug", L"Dumps", 0.0f);
     g_cfg.logFps = (int)IniFloat(ini, L"Debug", L"LogFps", 0.0f);
     g_cfg.probeCamera = (int)IniFloat(ini, L"Debug", L"ProbeCamera", 0.0f);
     g_cfg.fakeHmd = (int)IniFloat(ini, L"Debug", L"FakeHmd", 0.0f);
+    g_cfg.netUseTcpDriver = (int)IniFloat(ini, L"Network", L"NetUseTcpDriver", (float)g_cfg.netUseTcpDriver);
+    g_cfg.netSteamAppId = (int)IniFloat(ini, L"Network", L"NetSteamAppId", (float)g_cfg.netSteamAppId);
+    g_cfg.netControlPort = (int)IniFloat(ini, L"Network", L"NetControlPort", (float)g_cfg.netControlPort);
+    g_cfg.netGamePort = (int)IniFloat(ini, L"Network", L"NetGamePort", (float)g_cfg.netGamePort);
+    g_cfg.netTunnelPort = (int)IniFloat(ini, L"Network", L"NetTunnelPort", (float)g_cfg.netTunnelPort);
+    g_cfg.netQueryPort = (int)IniFloat(ini, L"Network", L"NetQueryPort", (float)g_cfg.netQueryPort);
+    g_cfg.netPosePort = (int)IniFloat(ini, L"Network", L"NetPosePort", (float)g_cfg.netPosePort);
+    g_cfg.netBridgePosePort = (int)IniFloat(ini, L"Network", L"NetBridgePosePort", (float)g_cfg.netBridgePosePort);
+    {
+        wchar_t waddr[96] = {};
+        GetPrivateProfileStringW(L"Network", L"NetDirectAddr", L"127.0.0.1:7777", waddr, 96, ini.c_str());
+        int n = 0;
+        for (; waddr[n] && n < 94; ++n) g_cfg.netDirectAddr[n] = (char)(waddr[n] < 128 ? waddr[n] : '?');
+        g_cfg.netDirectAddr[n] = 0;
+    }
+}
+
+static std::mutex g_cfgMutex;
+
+void ConfigFlushIni()
+{
+    std::lock_guard<std::mutex> lk(g_cfgMutex);
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, (ModDir() + L"twfcvr.ini").c_str());
 }
 
 void ConfigReloadIfChanged()
 {
+    std::lock_guard<std::mutex> lk(g_cfgMutex);
     static FILETIME last;
     static std::wstring lastWho;   // another character: its own weapon size
     WIN32_FILE_ATTRIBUTE_DATA a;
@@ -250,12 +325,14 @@ static DWORD WINAPI InitThread(LPVOID)
         Log("unsupported TWFC.exe build - game patches disabled");
     } else {
         GameStartPatchThread();
+        EngineScanStart();
         IKInstall();
         WeaponsInstall();
         InputBlockInstall();
         HintsInstall();
         GfxInstall();
         GameInstallMovieHook();
+        NetStart();
     }
     FocusStart();
     if (g_cfg.debugAutomation) DebugStart();
@@ -289,6 +366,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
         // The game's code: patched now, or (the Steam version's DRM wrapper) once the wrapper has decrypted it.
         if (GameCodeEncrypted()) GameStartWhenDecrypted(StartGamePatches);
         else StartGamePatches();
+    } else if (reason == DLL_PROCESS_DETACH) {
+        NetShutdown();
     }
     return TRUE;
 }

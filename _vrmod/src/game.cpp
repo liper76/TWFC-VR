@@ -163,7 +163,9 @@ __declspec(naked) static void HookUpdateTime()
 static void __stdcall OnFrameDelta()
 {
     if (!g_gameThread) g_gameThread = GetCurrentThreadId();
-    GfxTick();   // the mod's requests to the Scaleform movies (game thread)
+    PerfEndFrame();
+    { PerfScope pf(kPerfGfx); GfxTick(); }   // the mod's requests to the Scaleform movies (game thread)
+    DebugTick();                             // queued engine/script debug commands (game thread)
     double* dt = (double*)addr::kGDeltaTime;
     if (g_cfg.logCameraSeq > 0) Log("seq: frame dt %.2f ms (held %.2f)", *dt * 1000.0, g_heldDelta * 1000.0);
     int eye;
@@ -607,7 +609,7 @@ static void __stdcall HookDrawViewport(void* viewport)
 
     // Pass 1: Left Eye
     g_inStereoPair = true;
-    g_origDrawViewport(viewport);
+    { LARGE_INTEGER t0 = PerfNow(); g_origDrawViewport(viewport); PerfAddSince(kPerfEye0, t0); }
 
     // Pass 2: Right Eye (same world state, separate FSceneViewState for per-eye motion blur & occlusion queries)
     __try { SetCameraView(right); } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -639,7 +641,7 @@ static void __stdcall HookDrawViewport(void* viewport)
         ++*(volatile long*)0x12A2E3DC;   // GFrameNumber
         ++*(volatile long*)0x12A363F0;   // GFrameNumberRenderThread
     }
-    g_origDrawViewport(viewport);
+    { LARGE_INTEGER t0 = PerfNow(); g_origDrawViewport(viewport); PerfAddSince(kPerfEye1, t0); }
     g_drawingRightEye = false;
     g_inStereoPair = false;
 
@@ -682,8 +684,9 @@ static void __stdcall HookSharedOcclusionTest(void* records, void* obj, void* vi
     if (!*visible) g_occHidden[eye]++;
 }
 
-// debug: the player camera actor of the last camera update
+// debug: the player camera actor & player controller of the last camera update
 void* GameCameraActor() { return g_frameView ? (uint8_t*)g_frameView - 0x324 : nullptr; }
+void* GamePlayerController() { return g_framePC; }
 
 static void __fastcall HookUpdateViewTarget(void* self, void* edx, uint8_t* outVT, float dt)
 {
@@ -728,27 +731,136 @@ void GameInstallSplitHook(uintptr_t fn)
         Log("split: hook at %08X FAILED", (unsigned)fn);
 }
 
-// Bink movies (intros, story videos, some loading screens): while one decodes frames the headset shows the virtual
-// screen - the game keeps ticking its camera under them, so they counted as gameplay and sat in front of the eyes.
+// Bink movies (intros, story videos, loading screens): tracks open Bink handles and filters
+// unskippable looping WFC loading/startup/blank movies (TF_LoadingScreen*, LoadingScreenAlpha,
+// TF_InitialStartup*, Blank, BG_*). Skippable movies (logos, FMVs) can be skipped cleanly by
+// holding a face button ([Input] SkipHold) which jumps FrameNum to Frames on the next DoFrame.
+typedef void*(__stdcall* BinkOpenFn)(const char* name, unsigned flags);
 typedef int(__stdcall* BinkDoFrameFn)(void* bink);
+typedef void(__stdcall* BinkCloseFn)(void* bink);
+static BinkOpenFn g_origBinkOpen;
 static BinkDoFrameFn g_origBinkDoFrame;
-static volatile DWORD g_movieTick;
+static BinkCloseFn g_origBinkClose;
+
+static const int kMaxBinkMovies = 8;
+static struct { void* bink; char name[64]; bool skippable; } g_binkList[kMaxBinkMovies];
+static CRITICAL_SECTION g_binkCS;
+static bool g_binkCSInit;
+static volatile DWORD g_movieTick;      // skippable movie decoded a frame then
+static volatile DWORD g_anyMovieTick;   // any Bink movie (including loading screens)
+static volatile LONG g_movieSkip;
+
+static bool IsWfcSkippableMovie(const char* n)
+{
+    if (!n || !n[0]) return true;   // unknown handle opened before hook: allow skip
+    if (!_strnicmp(n, "TF_LoadingScreen", 16)) return false;
+    if (!_strnicmp(n, "LoadingScreen", 13)) return false;
+    if (!_strnicmp(n, "TF_InitialStartup", 17)) return false;
+    if (!_strnicmp(n, "Blank", 5)) return false;
+    if (!_strnicmp(n, "BG_", 3)) return false;
+    return true;
+}
+
+static int FindBinkSlot(void* bink)
+{
+    for (int i = 0; i < kMaxBinkMovies; i++) if (g_binkList[i].bink == bink) return i;
+    return -1;
+}
+
+static void* __stdcall HookBinkOpen(const char* name, unsigned flags)
+{
+    void* b = g_origBinkOpen(name, flags);
+    if (!b) return b;
+    char base[64] = "";
+    if (name && !(flags & 0x00800000u)) {   // skip BINKFILEHANDLE
+        __try {
+            const char* s = name;
+            for (const char* p = name; *p; p++) if (*p == '\\' || *p == '/') s = p + 1;
+            int k = 0;
+            for (; s[k] && s[k] != '.' && k < 63; k++) base[k] = s[k];
+            base[k] = 0;
+            for (int j = 0; j < k; j++) if (base[j] < 32 || base[j] > 126) { base[0] = 0; break; }
+        } __except (EXCEPTION_EXECUTE_HANDLER) { base[0] = 0; }
+    }
+    bool skip = IsWfcSkippableMovie(base);
+    if (g_binkCSInit) {
+        EnterCriticalSection(&g_binkCS);
+        int i = FindBinkSlot(nullptr);
+        if (i < 0) i = 0;
+        g_binkList[i].bink = b;
+        strcpy_s(g_binkList[i].name, base);
+        g_binkList[i].skippable = skip;
+        LeaveCriticalSection(&g_binkCS);
+    }
+    unsigned frames = 0;
+    __try { frames = *(unsigned*)((char*)b + 0x08); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    Log("movie: %s opened, %u frames%s", base[0] ? base : "(handle)", frames, skip ? "" : " (not skippable)");
+    return b;
+}
 
 static int __stdcall HookBinkDoFrame(void* bink)
 {
-    g_movieTick = GetTickCount();
-    return g_origBinkDoFrame(bink);
+    DWORD now = GetTickCount();
+    g_anyMovieTick = now;
+    bool skippable = true;
+    char mvName[64] = "";
+    if (g_binkCSInit) {
+        EnterCriticalSection(&g_binkCS);
+        int i = FindBinkSlot(bink);
+        if (i >= 0) {
+            skippable = g_binkList[i].skippable;
+            strcpy_s(mvName, g_binkList[i].name);
+        }
+        LeaveCriticalSection(&g_binkCS);
+    }
+    if (skippable) g_movieTick = now;
+    int r = g_origBinkDoFrame(bink);
+    if (bink && skippable && InterlockedExchange(&g_movieSkip, 0)) {
+        __try {
+            unsigned* f = (unsigned*)((char*)bink + 0x08);   // Bink 1.x: Frames (+8), FrameNum (+0xC)
+            Log("movie: %s skipped at frame %u of %u", mvName[0] ? mvName : "(bink)", f[1], f[0]);
+            if (f[0] > 1 && f[0] < 1000000) f[1] = f[0];
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    return r;
+}
+
+static void __stdcall HookBinkClose(void* bink)
+{
+    if (g_binkCSInit) {
+        EnterCriticalSection(&g_binkCS);
+        int i = FindBinkSlot(bink);
+        if (i >= 0) {
+            Log("movie: %s closed", g_binkList[i].name[0] ? g_binkList[i].name : "(bink)");
+            g_binkList[i].bink = nullptr;
+        }
+        LeaveCriticalSection(&g_binkCS);
+    }
+    g_origBinkClose(bink);
+}
+
+void GameMovieSkip()
+{
+    if (!GameMoviePlaying()) { Log("movie: skipmovie ignored (no skippable movie playing)"); return; }
+    InterlockedExchange(&g_movieSkip, 1);
+    Log("movie: skip requested");
 }
 
 void GameInstallMovieHook()
 {
+    if (!g_binkCSInit) { InitializeCriticalSection(&g_binkCS); g_binkCSInit = true; }
     HMODULE bink = LoadLibraryW(L"binkw32.dll");
-    void* fn = bink ? (void*)GetProcAddress(bink, "_BinkDoFrame@4") : nullptr;
-    bool ok = fn && MH_CreateHook(fn, (void*)HookBinkDoFrame, (void**)&g_origBinkDoFrame) == MH_OK && MH_EnableHook(fn) == MH_OK;
-    Log("game: movie detection %s", ok ? "installed" : "FAILED");
+    void* fnOpen = bink ? (void*)GetProcAddress(bink, "_BinkOpen@8") : nullptr;
+    void* fnDo   = bink ? (void*)GetProcAddress(bink, "_BinkDoFrame@4") : nullptr;
+    void* fnCls  = bink ? (void*)GetProcAddress(bink, "_BinkClose@4") : nullptr;
+    bool ok = fnDo && MH_CreateHook(fnDo, (void*)HookBinkDoFrame, (void**)&g_origBinkDoFrame) == MH_OK && MH_EnableHook(fnDo) == MH_OK;
+    if (fnOpen && MH_CreateHook(fnOpen, (void*)HookBinkOpen, (void**)&g_origBinkOpen) == MH_OK) MH_EnableHook(fnOpen);
+    if (fnCls  && MH_CreateHook(fnCls,  (void*)HookBinkClose, (void**)&g_origBinkClose) == MH_OK) MH_EnableHook(fnCls);
+    Log("game: movie detection & hold-skip %s", ok ? "installed" : "FAILED");
 }
 
-bool GameMoviePlaying() { return GetTickCount() - g_movieTick < 300; }
+bool GameMoviePlaying() { return g_movieTick && (GetTickCount() - g_movieTick < 300); }
+bool GameAnyMoviePlaying() { return g_anyMovieTick && (GetTickCount() - g_anyMovieTick < 300); }
 
 // Rendering on the game thread (the engine's own "-ONETHREAD" mode). UE3 renders on a thread of its own, a frame
 // or two behind the game, so a presented image could not be matched to the game frame (eye and pose) it was drawn
@@ -913,6 +1025,24 @@ void GameStartPatchThread()
     if (MH_CreateHook((void*)addr::kSharedOcclusionTest, (void*)HookSharedOcclusionTest, (void**)&g_origSharedOcclusionTest) == MH_OK &&
         MH_EnableHook((void*)addr::kSharedOcclusionTest) == MH_OK)
         Log("game: shared occlusion test hook installed (skipped in stereo pairs)");
+    // Fix vanilla TWFC.exe FArchiveRealtimeGC crash at 0x116D8361: unchecked prefetch read of
+    // ObjectsToSerialize[i + 9] (mov eax,[ecx+edx*4+24h]; prefetcht0 [eax]; prefetcht0 [eax+80h])
+    // faults with C0000005 whenever the TArray ends at an unmapped 4 KB page boundary.
+    // (The very next prefetch at 0x116D8376 checks i+6 < Num and overwrites eax.)
+    {
+        uint8_t* p = (uint8_t*)0x116D8361;
+        static const uint8_t kGcPrefetch[14] = {
+            0x8B, 0x44, 0x91, 0x24, 0x0F, 0x18, 0x08, 0x0F, 0x18, 0x88, 0x80, 0x00, 0x00, 0x00
+        };
+        if (memcmp(p, kGcPrefetch, sizeof(kGcPrefetch)) == 0) {
+            DWORD old;
+            VirtualProtect(p, sizeof(kGcPrefetch), PAGE_EXECUTE_READWRITE, &old);
+            memset(p, 0x90, sizeof(kGcPrefetch));
+            VirtualProtect(p, sizeof(kGcPrefetch), old, &old);
+            FlushInstructionCache(GetCurrentProcess(), p, sizeof(kGcPrefetch));
+            Log("game: patched vanilla FArchiveRealtimeGC OOB prefetch at 0x116D8361");
+        }
+    }
     if (g_cfg.probeCamera) {
         if (MH_CreateHook((void*)addr::kCameraFovBlend, (void*)HookFovBlend, (void**)&g_origFovBlend) == MH_OK &&
             MH_EnableHook((void*)addr::kCameraFovBlend) == MH_OK)

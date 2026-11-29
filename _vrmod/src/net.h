@@ -1,0 +1,129 @@
+// Multiplayer, Co-op Campaign & Escalation session manager (IpDrv.TcpNetDriver + Steam Spacewar sidecar + LAN/IP)
+#pragma once
+#include <string>
+#include <vector>
+#include <stdint.h>
+
+struct NetLobbyInfo {
+    uint64_t lobbyId = 0;
+    int members = 0;
+    int maxMembers = 4;
+    std::string mode;
+    std::string map;
+    std::string host;
+};
+
+enum NetServerSource { kSrvSteam = 0, kSrvLan = 1, kSrvSaved = 2 };
+
+struct NetServerEntry {
+    NetServerSource source = kSrvSteam;
+    std::string id;         // "steam:<lobbyId>", "lan:<ip>:<port>", "saved:<ip>:<port>"
+    std::string name;       // host persona or custom saved name
+    std::string mode;       // "SV", "CP", "CCP", "TDM", "DM", "DOM", "CTF", "EXT", "KOTH", or ""
+    std::string map;        // UE3 package name e.g. "MP_ESC_BrokenHope_Base_m", or ""
+    std::string address;    // "ip:port" for LAN/Saved, empty for Steam
+    uint64_t lobbyId = 0;   // Steam Spacewar lobby ID
+    int players = 0;
+    int maxPlayers = 0;
+    int pingMs = -1;        // >= 0 measured UDP RTT ms, -1 = P2P / unprobed
+    bool online = true;     // false for unprobed saved IP (still 1-click joinable)
+    bool isLocalSelf = false;
+};
+
+struct NetUiState {
+    bool bridgeOnline = false;
+    bool busy = false;
+    uint32_t appId = 480;
+    bool tcpDriver = false;
+    int gameNetMode = 0;      // 0=Standalone, 1=DedicatedServer, 2=ListenServer, 3=Client
+    std::string steamName;
+    uint64_t steamId = 0;
+    std::string role;         // "IDLE", "HOST", "CLIENT"
+    uint64_t lobbyId = 0;
+    int members = 0;
+    int maxMembers = 4;
+    int peers = 0;
+    uint64_t txPkts = 0, rxPkts = 0;
+    int selMode = 0;          // index into WFC kModes[]
+    int selMap = 0;           // index into Escalation / Co-op Campaign / PvP map table
+    int selLobby = 0;
+    std::vector<NetLobbyInfo> lobbies;
+    int serverFilter = 0;     // 0=All, 1=Steam, 2=LAN, 3=Saved
+    std::vector<NetServerEntry> servers;
+    int countSteam = 0, countLan = 0, countSaved = 0;
+    std::wstring noteRu;
+    std::wstring noteEn;
+    uint32_t version = 0;
+};
+
+void NetStart();
+void NetShutdown();
+bool NetTcpDriverEnabled();
+bool NetSetTcpDriver(bool enable);
+void NetHandleCommand(const char* args);
+
+NetUiState NetGetUiState();
+uint32_t NetUiVersion();
+void NetUiStepMode(int dir);
+void NetUiStepMap(int dir);
+void NetUiStepLobby(int dir);
+void NetUiHost();
+void NetUiUpdateServer();
+bool NetIsHostingServer();
+std::string NetGetCurrentHostUrl();
+void NetUiRefreshLobbies();
+void NetUiRefreshServers();
+void NetUiSetServerFilter(int filter);
+bool NetUiConnectServer(const std::string& serverId);
+bool NetUiConnectServerFiltered(int filteredIdx);
+bool NetUiAddSavedServer(const std::string& addr, const std::string& name);
+void NetUiJoinLobby();
+void NetUiInvite();
+void NetUiDirectJoin();
+void NetUiLeave();
+void NetMarkVoluntaryLeave(uint32_t durationMs = 5000);
+std::wstring NetModeLabel(int modeIdx, bool en);
+std::wstring NetMapLabel(int modeIdx, int mapIdx, bool en);
+std::wstring NetFormatServerModeMap(const std::string& modeTag, const std::string& mapPkg, const std::string& fallbackAddr, bool en);
+
+constexpr uint32_t kVrPoseMagic = 0x50525654u; // 'TVRP'
+enum VrPoseFlags : uint8_t {
+    kVrPoseHeadOk     = 1 << 0,
+    kVrPoseLeftOk     = 1 << 1,
+    kVrPoseRightOk    = 1 << 2,
+    kVrPoseInVehicle  = 1 << 3,
+    kVrPoseHasWeapon  = 1 << 4,
+    kVrPoseWeaponLeft = 1 << 5,
+};
+
+#pragma pack(push, 1)
+struct VrNetPosePkt {
+    uint32_t magic;
+    uint8_t  version;
+    uint8_t  flags;
+    uint16_t seq;
+    uint64_t senderId;
+    uint32_t nameHash;
+    float    pawnLoc[3];
+    float    bodyYawRad;
+    float    standEyeM;
+    float    crouchFrac;
+    float    headQ[4];
+    float    handFromHeadM[2][3];
+    float    handQ[2][4];
+    uint8_t  fingerCurl[2][4];
+};
+#pragma pack(pop)
+static_assert(sizeof(VrNetPosePkt) == 124, "VrNetPosePkt must be 124 bytes");
+
+struct NetRemotePose {
+    VrNetPosePkt prev;
+    VrNetPosePkt curr;
+    unsigned long prevTick = 0;
+    unsigned long currTick = 0;
+};
+
+void NetPublishLocalVRPose(const VrNetPosePkt& pkt);
+bool NetHasRemotePoses();
+int  NetGetRemotePoses(NetRemotePose* out, int maxCount);
+int  NetRemoteIkSimMode();   // 0=off, 1=wave, 2=crouch, 3=tall

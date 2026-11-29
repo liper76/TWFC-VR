@@ -5,6 +5,7 @@
 #include <xinput.h>
 #include <stdint.h>
 #include <string>
+#include <vector>
 #include <mutex>
 #include <algorithm>
 
@@ -12,6 +13,7 @@
 void Log(const char* fmt, ...);
 std::wstring ModDir();
 void ConfigReloadIfChanged();   // re-reads twfcvr.ini when it was saved (tuning while playing)
+void ConfigFlushIni();          // flushes Windows private-profile INI cache to disk
 
 struct Config {
     float fpsLimit = 120.0f;        // 0 = leave game default
@@ -20,7 +22,9 @@ struct Config {
     int   disablePhysXHardware = 1; // 1 = force CPU PhysX (NX_SDKF_NO_HARDWARE), avoids CUDA/PhysX GPU ~300 MB VA overhead
     int   vrEnabled = 1;
     int   vrMode = 1;               // 0 = theater (virtual screen) always, 1 = stereo 3D in gameplay
-    float worldScale = 200.0f;       // Unreal units per real metre for head movement
+    float worldScale = 200.0f;      // Unreal units per real metre for head movement (fallback when FloorMatchScale=0)
+    int   floorMatchScale = 1;      // 1 = automatically scale VR so real physical floor matches in-game floor at character's feet
+    float playerHeight = 0.0f;      // standing eye height above real floor in metres (0 = auto from OpenXR STAGE floor, fallback 1.65 m)
     float fovScale = 1.0f;          // >1 renders a wider frustum than the headset needs
     int   levelView = 1;            // the game draws the eyes without the head's roll (names and markers stay level)
     int   renderWidth = 1800;       // game resolution override for VR (0 = game setting)
@@ -58,11 +62,11 @@ struct Config {
     float throwSpeed = 2.5f;        // hand speed (m/s) that counts as a throw
     int   gripUse = 1;              // a free hand's grip away from the body = the game's use button (X)
     int   grenadeGrab = 1;         // grenades taken from the body with the left hand, armed, thrown (replaces the gesture)
-    float grenadeThrowScale = 3.0f; // thrown grenade speed = hand speed x this
+    float grenadeThrowScale = 2.4f; // thrown grenade speed = hand speed x this
     float grenadeGravity = 1.0f;    // a thrown grenade falls (x 9.8 m/s²; the game's own fly almost straight)
     int   hudMarkersInEyes = 1;     // the HUD's markers (waypoints, names, lock-on marks) drawn into the eyes
     int   cutscenes3D = 1;          // 1 = in-engine cutscenes in 3D around you (0 = on the virtual screen)
-    int   grenadeBelt = 1;          // a grenade is seen on the belt (where they are taken from) while there are any
+    int   grenadeBelt = 0;          // 0 = belt grenade disabled (use left-wrist dock instead)
     float grenadeScale = 0.5f;      // size of the grenade on the belt and in the hand (1 = the game's thrown one)
     int   fingerPoses = 1;          // robot fingers follow yours on the controller (trigger, grip, thumb on the buttons)
     int   fingerPalmSign = 1;       // -1 = fingers bend the other way (if a robot's hand bends them backwards)
@@ -108,11 +112,34 @@ struct Config {
     float muzzleFlashScale = 0.35f; // first person: size of the weapon's muzzle flash effects
     int   english = 1;              // the mod's own text: 1 English, 0 Russian ([General] Language=auto|en|ru)
     int   bodyFollowHead = 1;       // first person: the body stays under the head when you walk around the room
-    int   moveByHead = 1;           // left stick moves where the head looks (0 = where the right controller aims)
+    int   crouchLegs = 1;           // first person: full VRIK planted-foot legs, crouch bend & 3-bone spine
+    int   tightWallApproach = 1;    // single-player robot: narrow collision capsule & telescopic crouch hitbox
+    int   handCollision = 1;        // Alyx/Boneworks physical hand/weapon wall collision & self-body collision
+    int   physPushback = 1;         // bare hand pushing solid wall gently nudges player back
+    int   physLocomotion = 1;       // Boneworks/Bonelab physical locomotion (sprint, climb, crouch-jump, landing spring)
+    int   bonelabSprint = 1;        // Bonelab double-flick / hold / arm-swing progressive sprint via GroundSpeed
+    int   physClimb = 1;            // edge-triggered physical hand climbing & auto-mantling on ledges
+    float physWeight = 1.0f;        // physical inertia / crouch-jump / landing knee-spring strength (0..1.5)
+    int   stickCrouch = 1;          // right stick Y smoothly crouches/stands (0 = stick Y switches weapons)
+    float shoulderWidth = 0.36f;    // player shoulder width (m) for self-body torso collision
+    int   moveByHead = 1;           // left stick walk direction: 0 = right controller, 1 = head, 2 = left controller
     int   vehicleCamera = 1;        // vehicle form: 0 = driver's seat, 1 = chase camera behind and above
     float chaseDistance = 651.1461f;   // chase camera: distance behind (Unreal units)
     float chaseHeight = 358.5327f;     // chase camera: height above the vehicle origin
-    int   vehicleHeadAim = 0;       // vehicle form: 0 = aim (and steer) with the right controller, 1 = where the head looks
+    int   vehicleHeadAim = 0;       // vehicle form (tanks / legacy): 0 = aim with right controller, 1 = gaze
+    int   vehicleLeftSteer = 1;     // non-tank vehicles (cars & jets): left controller steers direction during boost, right hand aims/shoots
+    float boostSteerLead = 0.45f;   // yaw-rate anticipation (s) for left-controller vehicle steering
+    int   boostCamFollow = 1;       // GTA-style delayed camera alignment toward vehicle heading while boosting
+    float boostCamFollowDelay = 0.85f;   // seconds of boost before camera starts smoothly aligning behind travel direction
+    int   jetCameraLock = 1;        // flying jets: camera smoothly follows jet heading (cockpit & chase)
+    int   immersiveVehicle = 1;     // 1 = camera smoothly tilts pitch & roll with vehicle slopes/dives/banks; 0 = level horizon
+    int   immersiveHeadRot = 0;     // 1 = on-foot 3D head/transform tilt & flips; 0 = comfort level horizon
+    float vehicleHeadLeash = 0.15f; // max flat head room drift from vehicle seat (m; <0 = off)
+    int   vehicleRoofClamp = 1;     // pull vehicle eyes/chase camera below low tunnel roofs
+    int   transformMode = 1;        // VR transformation style: 0 = Classic, 1 = 1P Limbs (arc + servo haptics), 2 = 3P Orbit pull-back
+    int   menuCurved = 1;           // 1 = curved 16:9 cylinder theater/menu screen (0 = flat quad)
+    float menuCurveDeg = 36.0f;     // horizontal arc degrees of the curved menu screen
+    int   menuRoomTheme = 0;        // 360-degree VR menu room: 0 = WFC Cybertron cubemap, 1 = procedural Cybertron dome
     float vehicleEyeHeight = 154.6557f;  // vehicle form: eye height above the pawn origin
     float vehicleEyeForward = 20.9122f; // vehicle form: eye offset forward (negative = behind)
     int   cameraMode = 1;       // 0 = third person (game camera), 1 = first person (at the pawn's eyes)
@@ -132,6 +159,14 @@ struct Config {
     float stickOuterDeadzone = 0.85f; // radial outer threshold where stick reaches 100% (helps circular gates / worn sticks)
     int   weaponHaptics = 1;        // weapon firing recoil haptics: 0 off, 1 gun hand (+ off-hand if two-handed/turret/vehicle), 2 both hands
     float weaponHapticsStrength = 1.0f;
+    float recoilScale = 1.0f;       // Stage 4.1: physical VR weapon recoil strength (0 = off .. 2.0)
+    int   throwAssist = 1;          // ballistic aim assist for thrown props/debris/pickups toward enemy near gaze
+    int   zoneHaptics = 0;          // disabled alongside belt pouch (wrist dock handles item haptics)
+    int   transformGesture = 1;     // Stage 4.5: squeeze both grips at chest & spread apart to transform (LS click always works)
+    int   motionBlur = 0;           // Stage 4.7: 0 = disable UE3 MotionBlurEffect for crisp VR stereo, 1 = game default
+    int   disableDof = 1;           // Stage 4.7: 1 = disable near-field & cutscene DOF blur in VR
+    int   cutsceneExitGlide = 1;    // Stage 4.7: 1 = smooth C2 glide from cutscene camera into player eyes
+    int   cutsceneMode = 0;         // Stage 4.7 / 5.7: 0 = auto, 1 = 1st-person cutscenes (at pawn eyes), 2 = 3rd-person game camera
     int   hitHaptics = 1;           // distinct haptic tick when damaging enemies
     float hitHapticsStrength = 0.75f;
     int   gameRumble = 1;           // forward the game's native XInput rumble (explosions, hits, boost) to VR controllers
@@ -139,11 +174,31 @@ struct Config {
     int   alwaysFocused = 1;        // game keeps input/rendering when its window is not in front
     int   blockMouseKeyboard = 1;   // headset on: the game gets no mouse/keyboard
     int   buttonHints = 1;          // hints name the VR controller buttons instead of keyboard keys (hints.cpp)
+    int   promptIcons = 1;          // Stage 5.3: procedural SDF gesture icon badge on active prompts
+    int   wristMenu = 1;            // Stage 5.1: Cybertronian forearm smartwatch (abilities + HP + cutscene status)
+    int   holoWeaponSelect = 1;     // Stage 5.2: holographic fan-arc weapon selector (0 = classic ring)
+    int   subtitleLayer = 1;        // Stage 5.4: capture post-HUD subtitles on separate layer (HUD panel untouched)
+    float subtitleScale = 1.35f;    // Stage 5.4: subtitle text scale on HUD panel (0.5..2.5)
+    float skipHold = 0.6f;          // Stage 5.5: seconds holding A/B/X/Y to skip a Bink video (0 = tap)
+    int   uiSound = 1;              // Stage 5.6: synthesized UI & interaction audio cues (sound.cpp)
+    float uiSoundVolume = 0.7f;     // Stage 5.6: UI sound volume (0..1)
+    int   damageVignette = 1;       // Stage 5.6: head-locked peripheral red vignette on damage hits / low HP
     int   debugAutomation = 0;      // twfcvr_cmd.txt drives a virtual pad
+    int   debugDumps = 0;           // write twfcvr_names.txt / twfcvr_objects.txt on startup
     int   logFps = 0;
     int   probeCamera = 0;
     int   fakeHmd = 0;              // synthetic head pose for testing without a headset
     int   logCameraSeq = 0;         // debug: mark N camera updates in the log
+    // Multiplayer & Escalation ([Network]) - +10 port block vs TFOC so both mods never collide
+    int   netUseTcpDriver = 1;      // 1 = switch NetworkDevice to IpDrv.TcpNetDriver (UDP 7777) at runtime
+    int   netSteamAppId = 480;      // Steam Spacewar AppID for twfcvr_steam_bridge.exe
+    int   netControlPort = 27780;   // local UDP control port for steam bridge
+    int   netGamePort = 7777;       // UE3 listen UDP game port
+    int   netTunnelPort = 27788;    // local UDP tunnel port for Steam P2P client join
+    int   netQueryPort = 27789;     // LAN server discovery UDP query/beacon port
+    int   netPosePort = 27782;      // UDP port for direct/LAN remote VR pose sync
+    int   netBridgePosePort = 27781;// local UDP port for Steam P2P channel 2 pose relay
+    char  netDirectAddr[96] = "127.0.0.1:7777";
 };
 extern Config g_cfg;
 
@@ -159,6 +214,9 @@ bool MeleeContact(int hand, bool swinging, DWORD now);   // melee.cpp: the swung
 bool MeleeTargetYaw(int& yaw);               // ... the world yaw to it, for a moment after the hit
 void MeleeDebugTarget(void** target, float* health);
 void MeleeDebug(int what, void* actor);      // debug: 1 = log the robots, 2 = bring that one in front of the hand
+void MeleeDebugTest(float damage);           // debug "meleetest [dmg]": apply physical melee EngineTakeDamage to nearest enemy
+bool PullHoldingProp(int hand);              // Stage 4.4: hand currently holds a physical pickup / PhysX prop / ragdoll
+void PullDebugPhys(const char* arg);         // debug "pullphys <status|scan|grab|throw|drop>"
 bool IKHandWorld(int hand, float pos[3], float fwd[3], float rel[3]);   // ik.cpp: a hand in the world (Unreal units)
 float IKRobotEyeHeight();                    // ik.cpp: the robot's eye height above its feet, world units
 float IKRobotArmSpan();                     // ik.cpp: the robot's arm span, world units (0 = not measured yet)
@@ -192,6 +250,30 @@ bool CameraGameZoom(float& fovDeg);         // the game is zoomed in (scoped fin
 void CameraSnapTurn(int units);
 bool CameraOwnsTurning();                   // main mode: right stick turns our body yaw, hidden from the game
 void CameraSetTurnInput(float x);
+void* CameraFirstPersonPawn();              // current first-person player pawn (null if menu/cutscene)
+float CameraLegTuck01();                    // 0..1 mid-air / climbing telescopic leg-tuck
+float CameraLandDipUU();                    // critically-damped landing knee-spring dip (uu)
+float CameraCylCenterDeltaUU();             // telescopic capsule center vertical shift (uu)
+float CameraHeadDropUU();                   // total crouch head drop (physical + stick, uu)
+bool  CameraIsClimbing();                   // true while at least one hand grips a wall/ledge
+bool  CameraClimbHandActive(int hand);
+bool  CameraClimbHandWorld(int hand, float posOut[3]);
+bool  CameraHandWallContact(int hand, float normalWorld[3], float& pressDepthM);
+void  CameraDebugPhysLoc(const char* arg);  // debug "physloc ..."
+void  CameraWallDebug(int on);              // debug "walldbg <0|1>"
+bool  CameraCutsceneGlideOutside();         // Stage 4.7: true while gliding in from 3P cutscene outside visor (>65 uu)
+float CameraCutsceneGlideBodyWeight();      // Stage 4.7: 0..1 body IK blend weight on cutscene visor entry
+bool  CameraTransformOutside();             // true while 3P transformation fly-out camera is outside visor (>65 uu)
+void  CameraDebugPostProcess();             // debug "ppstatus" / "pptest": dump MotionBlur & DOF state
+float CameraHealthFraction();               // Stage 5.1/5.6: player health 0..1 (1.0 if unknown)
+DWORD CameraLastDamageTick();               // Stage 5.6: GetTickCount of last player damage hit
+float CameraLastDamageFrac();               // Stage 5.6: magnitude fraction (0..1) of last damage hit
+void  CameraDebugDamageFlash(float frac);   // debug "vignettest <frac>": trigger synthetic damage flash
+bool  CameraWorldDirToVR(const float dirWorld[3], float dirLocal[3]);   // Stage 5.1: world direction -> OpenXR LOCAL dir
+bool  CameraTransformState(bool& active, float& progress, bool& toVehicle);
+float CameraEffectiveWorldScale();
+float CameraBaseVerticalShiftUU();
+bool  CameraHeadGaze(float posOut[3], float fwdOut[3]);
 
 // ---- ik.cpp: arms follow the controllers ----
 void IKInstall();
@@ -200,11 +282,17 @@ void IKSetPawn(void* pawn, const float viewPos[3]);   // first-person player paw
 void IKSetFrame(int eye, const float headOffset[3], float bodyYaw, float headYaw);
 bool IKPawnIsVehicle();                     // the player's current skeleton has no arms (vehicle form)
 std::wstring IKCharacter();                // the player character (its robot model's name), "" until seen
+std::wstring IKVehicleName();              // current vehicle skeleton name, "" when in robot form
+bool IKVehicleIsJet();                     // true when current vehicle skeleton is a flying jet/plane
+bool IKVehicleIsTank();                    // true when current vehicle skeleton is a tank (right-hand turret steer)
+void IKDebugBones();                       // debug "bones": dump resolved WFC bone map & leg frames
+bool IKWristWatchFrame(int hand, float axisWorld[3], float normalWorld[3]);   // Stage 5.1: solved forearm axis & dorsal normal
 void IKSetBelt(void* comp, float size = 0); // a component attached to the hips, placed each frame on the belt (or null); its world size (0 = weapons')
 bool IKWeaponHasScope();                    // first person, holding a weapon from ScopeWeapons
 float CameraVehicleSteer();                 // vehicle form: right stick (-1..1) that turns it towards the aim
 float CameraMoveYawDelta();                // radians to rotate the left stick so movement follows the head
 void CameraBaseOffset(float& forward, float& up);   // eye base relative to the pawn (Unreal units)
+float CameraBaseVerticalShiftUU();                 // combined capsule shrink + stick crouch + landing dip vertical shift (uu)
 Vec3f CameraEyeBase(const Vec3f& pawn, float bodyYaw);   // the eye base in the world (body yaw in radians; seated on a turret)
 bool CameraVehicleAim();                    // vehicle form: the weapon aims where the head looks
 float CameraAimHitMeters();                 // distance to where the game's aim trace hits (0 = unknown)
@@ -219,6 +307,7 @@ struct WeaponList {
     int count = 0;
     int current = -1;            // index of the weapon in hand (-1 = unknown)
     wchar_t name[8][40] = {};
+    wchar_t cls[8][48] = {};     // raw UE3 weapon class name for localization-independent icon lookup
     wchar_t held[40] = {};       // the hand weapon in hand, listed or not ("" = none, a grenade, in vehicle form)
 };
 void WeaponsInstall();
@@ -233,6 +322,8 @@ bool WeaponsWantPress(bool melee);          // VR input: the game's next-weapon 
 bool WeaponsIsMeleeComp(void* comp);        // ik.cpp: that component is the melee weapon kept in a hand
 bool WeaponsIsFlipped(void* comp);          // ik.cpp: a punch with the empty left hand moved that component to the left side
 bool WeaponsIsAttached(void* mesh, void* comp);
+int WeaponsWorldLineCheck(void* hit, void* source, const float* end, const float* start, unsigned flags, const float* extent);
+void WeaponsSetVehicleShot(bool valid, const float origin[3], const float dir[3]);   // vehicle weapon hitscan redirect to right-hand ray
 // ik.cpp: attach/detach through the original engine functions (not seen by the hooks)
 void WeaponsAttachOriginal(void* mesh, void* comp, unsigned bone, const float* loc, const int* rot, const float* scale);
 void WeaponsDetachOriginal(void* mesh, void* comp);
@@ -262,6 +353,7 @@ void GrenadeRelease();                      // ... let go
 bool GrenadeHeld();                         // one in the left hand (or on its way)
 bool GrenadeWantPress();                    // press the game's grenade button now (once)
 bool GrenadeWeaponClass(const wchar_t* cls); // the thrown kinds: TnWeaponFlakGrenades, ...KamikazeMines, ...EmpGrenades
+bool GrenadesGetInfo(int& count, wchar_t nameOut[40], bool& isMine, wchar_t clsOut[48] = nullptr);   // live grenade/mine pickup info for wrist dock
 unsigned IKMirrorBone(unsigned boneName);   // ik.cpp: the other side's bone name of the player's skeleton (0 = none)
 
 // ---- vr.cpp: stereo frame pairing ----
@@ -297,6 +389,14 @@ void VRHapticGameRumble(float leftAmp, float rightAmp);
 bool GameTimeFrozenForRightEye();           // game.cpp: the right-eye frames do not advance game time
 bool VRIsRunning();
 bool VRIsRunningOrFake();
+bool VRVehicleBoostSteering();              // non-tank vehicle boost steering active (LT held)
+bool VRVehicleLeftSteerActive();            // non-tank vehicle left-controller direction steering active
+bool VRRightTriggerHeld();                  // gun hand trigger held (vehicle independent shot aim)
+bool VRWristWatchActive();                  // left-wrist dock currently visible (suppresses hand-to-forearm self-collision)
+bool VRFloorCalibration(float& standingEyeM, float& stageBiasM);
+void VRRequestCubemapFace(int faceIdx, const char* path);   // debug "cubecap": capture 90-deg face bmp
+bool CameraCubemapOverride(int& faceIdx);   // true while cubecap forces 90-deg face orientation
+void CameraSetCubemapFace(int faceIdx);     // -1 = off, 0..5 = +X,-X,+Y,-Y,+Z,-Z
 float VRHudProjectScale();                  // the HUD's projected points spread about the centre by this (LevelView's roll)
 
 // ---- registry.cpp / d3d9modes.cpp ----
@@ -304,6 +404,7 @@ void RegistryInstallHooks();
 void RegistrySetHideXrImplicitLayers(bool on);   // scoped per-thread bypass for broken 32-bit OpenXR implicit API layers
 void D3D9ModesInstall();
 void D3D9Flush();                           // the game's D3D9 draws so far reach D3D11 now
+bool GameTexturePixels(uintptr_t tex2d, std::vector<uint32_t>& rgba, int& w, int& h);   // read UTexture2D mip 0 on game thread
 
 // ---- focus.cpp / inputblock.cpp ----
 void FocusStart();
@@ -312,35 +413,177 @@ void InputBlockInstall();
 
 // ---- hints.cpp ----
 void HintsInstall();
+int  HintsActiveGestureIcon(DWORD maxAgeMs = 4200);
+void HintsDebugTest(const char* utf8Text = nullptr);
 
-// ---- gfx.cpp: the game's Scaleform movies (HUD) ----
-void GfxQueue(const char* line);            // "gfxget [movie:]path" / "gfxset [movie:]path value" / "gfxcall [movie:]method args", run on the game thread
+// ---- sound.cpp: synthesized UI & interaction sounds ----
+enum VRSnd {
+    kSndReveal = 0, kSndTake, kSndArm, kSndDisarm, kSndBeep,
+    kSndThrow, kSndPop, kSndBack, kSndMeleeReady, kSndHover, kSndCount
+};
+void VRSound(int kind);
+long VRSoundPlayedCount();
+
+// ---- gfx.cpp: the game's Scaleform movies (HUD & menu laser mouse) ----
+void GfxQueue(const char* line);            // "gfxget [movie:]path" / "gfxset [movie:]path value" / "gfxcall [movie:]method args" / "gfxmovies" / "gfxcursor"
 void GfxTick();                             // game thread, each frame
-void GfxInstall();                          // the HUD movie drawn in layers (below)
+void GfxInstall();                          // the HUD movie drawn in layers + menu view tracking
+void GfxNextFrame();                        // called once per presented frame to sequence drawn Scaleform views
+void GfxMenuPointer(float uFull, float vFull, bool pressed, float wheelDelta, bool active);
+bool GfxMenuPointerHover();
+bool GfxOverlayMenuActive();
+void GfxLogCursorCheck();
+void GfxLogMovies();
+void GfxQueueClientTravel(const char* url);
+void GfxQueueServerTravel(const char* url);
+void VRUpdateGameIcons();                   // vr.cpp: game-thread UTexture2D icon sampler for wheel & wrist dock
 
 // ---- d3dtrace.cpp: HUD split ----
 // The HUD's draws go into layers of their own: kHudEyes (the game's Canvas and the HUD movie's markers: into each
-// eye image), kHudPanel (the floating panel), kHudReticle (the game's crosshair: the VR reticle).
-enum { kHudEyes, kHudPanel, kHudReticle, kHudLayers };
+// eye image), kHudPanel (the floating panel), kHudReticle (the game's crosshair: the VR reticle),
+// kHudSubtitles (post-HUD subtitles & subtitle Scaleform movies, composited cleanly without altering kHudPanel).
+enum { kHudEyes, kHudPanel, kHudReticle, kHudSubtitles, kHudLayers };
 bool HudSplitActive();                      // this frame's HUD is being split off
 void HudSetLayer(int layer, bool movie = false);   // where the coming draws go (kHudEyes outside the HUD movie;
                                             // movie: the HUD movie draws, wherever the game sends it)
 
 // ---- game.cpp (movies) ----
 void GameInstallMovieHook();
-bool GameMoviePlaying();                    // a Bink movie is playing (shown on the virtual screen)
+bool GameMoviePlaying();                    // a skippable Bink movie is playing (logos, story FMVs)
+bool GameAnyMoviePlaying();                 // any Bink movie is playing (including looping loading screens)
+void GameMovieSkip();                       // jump the playing skippable Bink movie to its end
 void WindowEarlyInit();
+void* GamePlayerController();               // last PlayerController seen in UpdateViewTarget
+
+// ---- engine.cpp: UE3 GNames/GObjects reflection, ProcessEvent, TakeDamage, travel, collision & PhysX RB ----
+void EngineScanStart();
+bool EngineReady();
+bool ReadMem(uintptr_t addr, void* dst, size_t n);
+uint32_t ReadU32(uintptr_t addr, bool* ok = nullptr);
+uint32_t ObjCount();
+uintptr_t ObjAt(uint32_t index);
+uint32_t ObjRun(uint32_t first, uint32_t count, uintptr_t* objs, uint16_t* classIds);
+bool IsLiveObject(uintptr_t obj);
+uintptr_t ClassById(uint16_t id);
+uintptr_t ClassByIdFast(uint16_t id);
+uintptr_t ObjClass(uintptr_t obj);
+uintptr_t ObjArchetype(uintptr_t obj);
+uintptr_t ObjOuter(uintptr_t obj);
+bool FNameStr(uint32_t fname, char* out, int n);
+bool ObjName(uintptr_t obj, char* out, int n);
+bool ObjPath(uintptr_t obj, char* out, int n);
+bool IsA(uintptr_t obj, uintptr_t cls);
+uintptr_t FindObject(const char* pathOrName, uintptr_t cls = 0);
+int PropOffset(const char* path, uint32_t* boolMask = nullptr);
+int EngineFindPropOnClass(uintptr_t cls, const char* nameSubstr, const char* typeSubstr = nullptr,
+                          char* outName = nullptr, int outCap = 0);
+void EngineDumpClassProps(uintptr_t cls, const char* filter = nullptr);
+uint16_t EngineFuncParmsSize(uintptr_t func);
+int EngineFuncParamOffset(uintptr_t func, const char* paramName, uint32_t* boolMask = nullptr);
+bool EngineProcessEvent(uintptr_t obj, uintptr_t func, void* parms);
+bool EngineHurtRadius(uintptr_t causer, uintptr_t controller, float baseDamage, float radius,
+                      uintptr_t damageTypeClass, float momentum, const float origin[3],
+                      uintptr_t ignoredActor, bool fullDamage = true);
+bool EngineTakeDamage(uintptr_t targetActor, uintptr_t instigatorCtrl, uintptr_t damageCauser,
+                      uintptr_t hitComp, const float hitPos[3], const float momentum[3],
+                      float damage, uintptr_t damageTypeClass);
+bool EngineSwitchLevel(uintptr_t pc, const char* url);
+bool EngineClientTravel(uintptr_t pc, const char* url);
+bool EngineServerTravel(uintptr_t pc, const char* url, bool bAbsolute = false, bool bSkipGameNotify = false);
+bool EngineConsoleCommand(uintptr_t pc, const char* cmd);
+bool EngineCauseEvent(uintptr_t pc, const char* evName);
+bool EngineSetCurrentWeapon(uintptr_t invManager, uintptr_t desiredWeapon);
+bool EngineSetCylinderSize(uintptr_t cylComp, float newRadius, float newHeight);
+bool EngineSetPawnCollisionSize(uintptr_t pawn, float newRadius, float newHeight);
+bool EngineActorMoveTo(uintptr_t actor, const float pos[3], bool noCheck = false);
+float EnginePlaySlotAnim(uintptr_t animNodeSlot, uint32_t animFName, float rate = 1.0f, float blendIn = 0.12f,
+                         float blendOut = 0.20f, bool looping = false);
+bool EngineStopSlotAnim(uintptr_t animNodeSlot, float blendOut = 0.15f);
+uintptr_t EngineRBGetBody(uintptr_t primComp, uint32_t boneName = 0);
+bool EngineRBIsDynamic(uintptr_t primComp, uint32_t boneName = 0);
+bool EngineRBWake(uintptr_t primComp, uint32_t boneName = 0);
+bool EngineRBSetPosition(uintptr_t primComp, const float posUU[3], uint32_t boneName = 0);
+bool EngineRBSetRotation(uintptr_t primComp, const float quatXYZW[4], uint32_t boneName = 0);
+bool EngineRBSetLinearVelocity(uintptr_t primComp, const float velUU[3], uint32_t boneName = 0);
+bool EngineRBSetAngularVelocity(uintptr_t primComp, const float angVelRad[3], uint32_t boneName = 0);
+bool EngineRBApplyLinearImpulse(uintptr_t primComp, const float impMeters[3], uint32_t boneName = 0);
+bool EngineRBAddVelDelta(uintptr_t primComp, const float dvUU[3], uint32_t boneName = 0);
+bool EngineRBSetGravityFactor(uintptr_t primComp, float factor, uint32_t boneName = 0);
+bool EngineCompLocalToWorld(uintptr_t primComp, float outL2W[16]);
+bool EngineFindClosestRBBone(uintptr_t primComp, const float posUU[3], uint32_t& outBoneFN,
+                             float outPosUU[3], float outQuat[4], char* outName = nullptr, int outNameCap = 0);
+int EngineWorldNetMode(uintptr_t actor);
+int EngineActorRole(uintptr_t actor);
+bool EngineIsMultiplayer(uintptr_t actor);
+bool EngineIsNetworkClient(uintptr_t actor);
+int EnginePawnTeamId(uintptr_t pawn);
+uint32_t EnginePawnPlayerNameHash(uintptr_t pawn);
+bool EngineDisableNetDownloads();
+bool WorldWallHit(uintptr_t source, const float a[3], const float b[3], float* t, uintptr_t* actor = nullptr);
+bool WorldWallSweep(uintptr_t source, const float a[3], const float b[3], float halfExtent,
+                    float hitPos[3], float hitNormal[3], float* hitTime, uintptr_t* actor = nullptr);
+bool WorldHandSweep(uintptr_t source, const float a[3], const float b[3], float halfExtent,
+                    float hitPos[3], float hitNormal[3], float* hitTime, uintptr_t* actor = nullptr);
+
+// ---- vr.cpp Stage 3 locomotion & crouch inputs ----
+float VRCrouchStickAxis();
+float VRBonelabSprint01();
+bool  VRCombatSlow();
+bool  VRClimbGripHeld(int hand);
+void  VRGetLeftStick(float& x, float& y);
+bool  VRIsSprinting();
+bool  VRAnyGripHeld(int hand);
+void  VRDebugRecoil(float mul);
 
 // ---- debug.cpp ----
 void DebugStart();
 bool DebugGetPad(XINPUT_GAMEPAD& out);
+void DebugTick();                       // game thread, once per frame (queued engine/script commands)
 void CrashTraceStart();                 // always: exceptions and the process's exit logged (the engine quits silently)
 void SteamCopyStart();                  // the Steam version started from BinariesVR: Steam's environment, a startup watch
 void LogMemory(const char* when);       // the 32-bit address space: in use, largest free block
 
+// Lightweight QPC per-phase frame-time profiler (zero cost when inactive; toggled via debug `perflog <sec> [csv]`)
+enum PerfPhase {
+    kPerfView = 0, kPerfWeapons, kPerfPullGren, kPerfUi, kPerfGfx,
+    kPerfBody, kPerfEye0, kPerfEye1, kPerfXrWait, kPerfXrEnd, kPerfCount
+};
+extern volatile long g_perfActive;
+void PerfBegin(float seconds, const char* csvPath = nullptr);
+void PerfAddUs(PerfPhase phase, double us);
+void PerfEndFrame();
+inline LARGE_INTEGER PerfNow() { LARGE_INTEGER t = {}; if (g_perfActive) QueryPerformanceCounter(&t); return t; }
+inline void PerfAddSince(PerfPhase p, LARGE_INTEGER t0) {
+    if (!g_perfActive || !t0.QuadPart) return;
+    LARGE_INTEGER t1, fq;
+    QueryPerformanceCounter(&t1);
+    QueryPerformanceFrequency(&fq);
+    if (fq.QuadPart) PerfAddUs(p, (t1.QuadPart - t0.QuadPart) * 1e6 / (double)fq.QuadPart);
+}
+struct PerfScope {
+    PerfPhase phase;
+    LARGE_INTEGER t0;
+    bool on;
+    explicit PerfScope(PerfPhase p) : phase(p), on(g_perfActive != 0) {
+        if (on) QueryPerformanceCounter(&t0);
+    }
+    ~PerfScope() {
+        if (!on) return;
+        LARGE_INTEGER t1, fq;
+        QueryPerformanceCounter(&t1);
+        QueryPerformanceFrequency(&fq);
+        if (fq.QuadPart) PerfAddUs(phase, (t1.QuadPart - t0.QuadPart) * 1e6 / (double)fq.QuadPart);
+    }
+};
+
 // ---- vr.cpp ----
+constexpr int kVRMenuNetTab = 6;        // ONLINE / СЕТЬ tab index in 7-tab VR settings menu
 void VRStart();   // installs present hooks from a worker thread
 void VRRenderSizeStart();   // (DllMain) the render size from the last headset's (twfcvr_headset.txt)
+void VRDebugMenu(const char* cmd);   // debug "vrmenu open|close|tab <n>"
+void VRDebugNetView(int subView);    // debug: open VR menu directly on ONLINE tab sub-view (0=servers, 1=host, 2=myserver)
+void VRDebugWrist(const char* arg);  // debug "wristtest <on|off|tap0|tap1>"
+void VRDebugCutsceneMode(int mode);  // debug "cutscenemode <0|1|2>"
 
 // Latest VR controller state mapped to an Xbox pad (written by the VR thread, read by XInput proxy).
 struct VRPadState {

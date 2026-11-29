@@ -3,6 +3,7 @@
 // Also keeps the game's D3D9 device: D3D9Flush() makes the draws issued so far reach D3D11 now (see gfx.cpp).
 #include "common.h"
 #include <d3d9.h>
+#include <vector>
 #include "MinHook.h"
 
 extern volatile long g_traceFrames;   // d3dtrace.cpp
@@ -125,6 +126,164 @@ void D3D9Flush()
     if (!g_flushQuery || !g_hudFlush) return;
     g_flushQuery->Issue(D3DISSUE_END);
     if (g_hudFlush >= 2) g_flushQuery->GetData(nullptr, 0, D3DGETDATA_FLUSH);
+}
+
+// ---- UTexture2D pixel reader (extracts real in-game weapon/grenade icons onto wheel & wrist dock) ----
+static void DxtBlock(const uint8_t* b, int fmt, uint32_t out[16])
+{
+    const uint8_t* cb = fmt == 1 ? b : b + 8;
+    const unsigned c0 = cb[0] | cb[1] << 8, c1 = cb[2] | cb[3] << 8;
+    int p[4][4];
+    auto unpack = [](unsigned c, int* o) {
+        o[0] = (c >> 11 & 31) * 255 / 31;
+        o[1] = (c >> 5 & 63) * 255 / 63;
+        o[2] = (c & 31) * 255 / 31;
+        o[3] = 255;
+    };
+    unpack(c0, p[0]);
+    unpack(c1, p[1]);
+    if (fmt != 1 || c0 > c1) {
+        for (int k = 0; k < 3; k++) { p[2][k] = (2 * p[0][k] + p[1][k]) / 3; p[3][k] = (p[0][k] + 2 * p[1][k]) / 3; }
+        p[2][3] = p[3][3] = 255;
+    } else {
+        for (int k = 0; k < 3; k++) { p[2][k] = (p[0][k] + p[1][k]) / 2; p[3][k] = 0; }
+        p[2][3] = 255; p[3][3] = 0;
+    }
+    const uint32_t idx = cb[4] | cb[5] << 8 | cb[6] << 16 | (uint32_t)cb[7] << 24;
+    int alpha[16] = {};
+    if (fmt == 3) {
+        for (int i = 0; i < 16; i++) alpha[i] = (b[i / 2] >> (i & 1) * 4 & 15) * 17;
+    } else if (fmt == 5) {
+        int a[8] = { b[0], b[1] };
+        if (a[0] > a[1]) for (int k = 1; k < 7; k++) a[k + 1] = ((7 - k) * a[0] + k * a[1]) / 7;
+        else { for (int k = 1; k < 5; k++) a[k + 1] = ((5 - k) * a[0] + k * a[1]) / 5; a[6] = 0; a[7] = 255; }
+        uint64_t bits = 0;
+        for (int k = 0; k < 6; k++) bits |= (uint64_t)b[2 + k] << 8 * k;
+        for (int i = 0; i < 16; i++) alpha[i] = a[bits >> 3 * i & 7];
+    }
+    for (int i = 0; i < 16; i++) {
+        const int* c = p[idx >> 2 * i & 3];
+        const int A = fmt == 1 ? c[3] : alpha[i];
+        out[i] = (uint32_t)c[0] | (uint32_t)c[1] << 8 | (uint32_t)c[2] << 16 | (uint32_t)A << 24;
+    }
+}
+
+static int DxtFormatCode(D3DFORMAT f)
+{
+    if (f == D3DFMT_DXT1) return 1;
+    if (f == D3DFMT_DXT2 || f == D3DFMT_DXT3) return 3;
+    if (f == D3DFMT_DXT4 || f == D3DFMT_DXT5) return 5;
+    if (f == D3DFMT_A8R8G8B8) return 32;
+    if (f == D3DFMT_X8R8G8B8) return 24;
+    return 0;
+}
+
+static IDirect3DTexture9* ProbeD3D9TextureAt(uintptr_t res, int rhiOff, int d3dOff, uintptr_t lo, uintptr_t hi)
+{
+    bool ok = false;
+    uintptr_t rhi = ReadU32(res + rhiOff, &ok);
+    if (!ok || rhi < 0x10000) return nullptr;
+    uintptr_t d3d = ReadU32((uintptr_t)((intptr_t)rhi + d3dOff), &ok);
+    if (!ok || d3d < 0x10000) return nullptr;
+    uintptr_t vt = ReadU32(d3d, &ok);
+    uintptr_t qi = (ok && vt >= lo && vt < hi) ? ReadU32(vt, &ok) : 0;
+    if (!ok || qi < lo || qi >= hi) return nullptr;
+    IDirect3DTexture9* t = nullptr;
+    __try {
+        if (FAILED(((IUnknown*)d3d)->QueryInterface(__uuidof(IDirect3DTexture9), (void**)&t))) t = nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        t = nullptr;
+    }
+    if (t) {
+        D3DSURFACE_DESC sd = {};
+        if (FAILED(t->GetLevelDesc(0, &sd)) || sd.Width < 4 || sd.Height < 4 || sd.Width > 2048 || sd.Height > 2048) {
+            t->Release();
+            return nullptr;
+        }
+    }
+    return t;
+}
+
+static IDirect3DTexture9* GameD3D9Texture(uintptr_t tex2d)
+{
+    static int s_ro = -2;
+    if (s_ro == -2 && EngineReady()) s_ro = PropOffset("Engine.Texture.Resource");
+    if (s_ro <= 0 || !g_dev || !tex2d) return nullptr;
+    static uintptr_t lo, hi;
+    if (!lo) {
+        HMODULE m = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                (LPCWSTR)*(void**)g_dev, &m) || !m)
+            return nullptr;
+        lo = (uintptr_t)m;
+        auto nt = (IMAGE_NT_HEADERS*)(lo + ((IMAGE_DOS_HEADER*)lo)->e_lfanew);
+        hi = lo + nt->OptionalHeader.SizeOfImage;
+    }
+    bool ok = false;
+    uintptr_t res = ReadU32(tex2d + s_ro, &ok);
+    if (!ok || res < 0x10000) return nullptr;
+
+    static int s_rhiOff = -1, s_d3dOff = 0;
+    if (s_rhiOff >= 0) {
+        IDirect3DTexture9* t = ProbeD3D9TextureAt(res, s_rhiOff, s_d3dOff, lo, hi);
+        if (t) return t;
+    }
+    static const int kRhiCands[] = { 0x14, 0x10, 0x18, 0x1C, 0x0C, 0x20, 0x24 };
+    static const int kD3dCands[] = { -4, 0, 4, 8, 12 };
+    for (int ro : kRhiCands) {
+        for (int doff : kD3dCands) {
+            IDirect3DTexture9* t = ProbeD3D9TextureAt(res, ro, doff, lo, hi);
+            if (t) {
+                if (s_rhiOff != ro || s_d3dOff != doff) {
+                    s_rhiOff = ro;
+                    s_d3dOff = doff;
+                    Log("d3d9: UTexture2D RHI offsets res+0x%X d3d%+d (Texture.Resource +0x%X)", ro, doff, s_ro);
+                }
+                return t;
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool GameTexturePixels(uintptr_t tex2d, std::vector<uint32_t>& rgba, int& w, int& h)
+{
+    IDirect3DTexture9* t = GameD3D9Texture(tex2d);
+    if (!t) return false;
+    D3DSURFACE_DESC d = {};
+    bool done = false;
+    if (SUCCEEDED(t->GetLevelDesc(0, &d)) && d.Width >= 4 && d.Height >= 4 && d.Width <= 1024 && d.Height <= 1024) {
+        const int fmt = DxtFormatCode(d.Format);
+        D3DLOCKED_RECT lr = {};
+        if (fmt && SUCCEEDED(t->LockRect(0, &lr, nullptr, D3DLOCK_READONLY))) {
+            w = (int)d.Width; h = (int)d.Height;
+            rgba.assign((size_t)w * h, 0);
+            const uint8_t* src = (const uint8_t*)lr.pBits;
+            if (fmt <= 5) {
+                const int bs = fmt == 1 ? 8 : 16;
+                for (int by = 0; by < h / 4; by++) {
+                    for (int bx = 0; bx < w / 4; bx++) {
+                        uint32_t px[16];
+                        DxtBlock(src + by * lr.Pitch + bx * bs, fmt, px);
+                        for (int i = 0; i < 16; i++)
+                            rgba[(size_t)(by * 4 + i / 4) * w + bx * 4 + i % 4] = px[i];
+                    }
+                }
+            } else {
+                for (int y = 0; y < h; y++) {
+                    for (int x = 0; x < w; x++) {
+                        uint32_t c = *(const uint32_t*)(src + y * lr.Pitch + x * 4);
+                        uint32_t A = fmt == 32 ? c >> 24 : 255;
+                        rgba[(size_t)y * w + x] = (c >> 16 & 255) | (c & 0xFF00) | (c & 255) << 16 | A << 24;
+                    }
+                }
+            }
+            t->UnlockRect(0);
+            done = true;
+        }
+    }
+    t->Release();
+    return done;
 }
 
 // DllMain: D3D9.dll (dgVoodoo) is a static import of the game, so it is already loaded.

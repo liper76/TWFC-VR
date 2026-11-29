@@ -2,14 +2,19 @@
 // "_root.hud_mc.topLeft_mc._visible" in the HUD movie (Hud_GFX). The game advances its movies on the game thread, so
 // the requests are queued and run there each frame (GfxTick).
 #include "common.h"
+#include "net.h"
 #include "MinHook.h"
 #include <string>
 #include <vector>
 #include <mutex>
+#include <atomic>
+#include <math.h>
+#include <wctype.h>
 #include <stdlib.h>
 #include <algorithm>
 
 extern volatile long g_traceFrames;   // d3dtrace.cpp
+static std::atomic<bool> g_overlayMenuActive{ false };
 
 namespace {
 
@@ -21,6 +26,73 @@ const int kMovieObject = 0x50;             // FGFxMovie: its UObject (name +4: H
 const int kVtSetVariable = 0x2C;           // GFxMovieView vtable: SetVariable(path, const GFxValue&, setType) ret 0xC
 const int kVtGetVariable = 0x38;           // GetVariable(GFxValue* out, path) ret 8
 const int kVtInvoke = 0x60;                // Invoke(method path, GFxValue* result, const GFxValue* args, n) ret 0x10
+// Verified TWFC GFxMovieView vtable @ 0x12516EB0 (Scaleform 3.x):
+const int kVtHandleEvent = 0xA8;           // 0x1103DAF0 HandleEvent(const GFxEvent*) ret 4
+const int kVtNotifyMouseState = 0xB0;      // 0x1103DF10 NotifyMouseState(float x, float y, unsigned buttons, unsigned mouseIdx) ret 0x10
+const int kVtHitTest = 0xB4;               // 0x1103E0C0 HitTest(float x, float y, int testType) ret 0xC (3 args!)
+const int kVtSetMouseCursorCount = 0xD0;   // 0x1104CF70 SetMouseCursorCount(unsigned count) ret 4
+const int kVtGetMouseCursorCount = 0xD4;   // 0x1104CF90 GetMouseCursorCount() ret 0
+const uintptr_t kAddrHandleEvent = 0x1103DAF0;
+const uintptr_t kAddrNotifyMouseState = 0x1103DF10;
+const uintptr_t kAddrHitTest = 0x1103E0C0;
+const uintptr_t kAddrSetMouseCursorCount = 0x1104CF70;
+const uintptr_t kAddrGetMouseCursorCount = 0x1104CF90;
+const int kOffGViewport = 0x7C;            // GFxMovieView::GViewport { BufW, BufH, Left, Top, Width, Height, ... }
+const int kOffStageXform = 0xB4;           // GFxMovieView stageXform float[4] { scaleX, scaleY, offX, offY }
+
+struct GFxMouseEvent {
+    uint32_t Type;          // 1=MouseMove, 2=MouseDown, 3=MouseUp, 4=MouseWheel
+    uint32_t Modifiers;     // key modifier flags (byte at +4)
+    float x;                // +0x08
+    float y;                // +0x0C
+    float ScrollDelta;      // +0x10
+    uint32_t Button;        // +0x14
+    uint32_t MouseIndex;    // +0x18
+};
+typedef uint32_t(__thiscall* HandleEventFn)(void* view, const GFxMouseEvent* ev);
+typedef void(__thiscall* NotifyMouseStateFn)(void* view, float x, float y, unsigned buttons, unsigned mouseIndex);
+typedef bool(__thiscall* HitTestFn)(void* view, float x, float y, int testType);
+typedef void(__thiscall* SetMouseCursorCountFn)(void* view, unsigned count);
+typedef unsigned(__thiscall* GetMouseCursorCountFn)(void* view);
+
+struct DrawnView {
+    void* view = nullptr;
+    uint32_t frameSeq = 0;
+    uint32_t drawOrder = 0;
+    DWORD at = 0;
+    bool interactive = false;
+    wchar_t name[64] = {};
+};
+std::vector<DrawnView> g_drawn;
+std::atomic<uint32_t> g_gfxFrameSeq{ 1 };
+uint32_t g_gfxDrawOrder = 0;
+std::atomic<bool> g_gfxMenuHover{ false };
+
+struct MenuPointerSample {
+    float u, v;
+    bool pressed;
+    float wheel;
+    bool active;
+    DWORD at;
+};
+std::vector<MenuPointerSample> g_menuPointer;
+
+struct MenuMouseState {
+    void* view = nullptr;
+    bool cursorEnabledHere = false;
+    bool pressed = false;
+    bool loggedVp = false;
+    bool hasOpenUv = false;
+    bool movedSinceOpen = false;
+    float openU = -1.0f, openV = -1.0f;
+    float pressU = -1.0f, pressV = -1.0f;
+    DWORD pressAt = 0;
+    float lastU = -1.0f, lastV = -1.0f;
+    float lastVpX = -1.0f, lastVpY = -1.0f;
+    float lastStageX = -1.0f, lastStageY = -1.0f;
+    bool lastHover = false;
+};
+MenuMouseState g_menuMouse;
 
 // GFxValue: type at +0 (0 undefined, 1 null, 2 bool, 3 number, 4 string, ...), the value at +8
 struct GFxValue {
@@ -187,6 +259,8 @@ void LogKids(void* view, const char* path, int timeline)
 // [args...]" (space separated); the movie defaults to the HUD
 void Run(const std::string& line)
 {
+    if (!strncmp(line.c_str(), "gfxmovies", 9)) { GfxLogMovies(); return; }
+    if (!strncmp(line.c_str(), "gfxcursor", 9)) { GfxLogCursorCheck(); return; }
     char cmd[16] = {}, target[256] = {};
     int used = 0;
     if (sscanf_s(line.c_str(), "%15s %255s %n", cmd, (unsigned)sizeof(cmd), target, (unsigned)sizeof(target), &used) < 2) return;
@@ -384,8 +458,336 @@ void CheckHitMarks(void* view, const std::vector<std::string>& attachedPaths)
     if (hit) VRHapticHit();
 }
 
+bool IsReadablePtr(const void* p, size_t sz)
+{
+    if (!p || (uintptr_t)p < 0x10000u) return false;
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (!VirtualQuery(p, &mbi, sizeof mbi)) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    const DWORD prot = mbi.Protect & 0xFF;
+    if (prot == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD)) return false;
+    return (uintptr_t)p + sz <= (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+}
+
+bool IsInteractiveMenuName(const wchar_t* name)
+{
+    if (!name || !*name) return false;
+    auto has = [&](const wchar_t* sub) {
+        std::wstring a(name), b(sub);
+        for (auto& c : a) c = (wchar_t)towlower(c);
+        for (auto& c : b) c = (wchar_t)towlower(c);
+        return a.find(b) != std::wstring::npos;
+    };
+    if (!_wcsicmp(name, L"Hud_GFX") || !_wcsicmp(name, L"(not listed)") || !_wcsicmp(name, L"?")) return false;
+    if (has(L"cursor") || has(L"loading") || has(L"fade") || has(L"subtitle") || has(L"hud_gfx")) return false;
+    return true;
+}
+
+bool IsValidMenuMovie(void* view)
+{
+    if (!view || view == FindView(L"Hud_GFX") || !IsReadablePtr(view, 0x100)) return false;
+    __try {
+        void** vt = *(void***)view;
+        if (!IsReadablePtr(vt, (kVtGetMouseCursorCount / 4 + 1) * sizeof(void*))) return false;
+        if ((uintptr_t)vt[kVtNotifyMouseState / 4] != kAddrNotifyMouseState) return false;
+        const float* xf = (const float*)((const char*)view + kOffStageXform);
+        return xf[0] > 0.0f && xf[1] > 0.0f;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void RecordDrawnView(void* view)
+{
+    if (!view) return;
+    const DWORD now = GetTickCount();
+    const uint32_t seq = g_gfxFrameSeq.load(std::memory_order_relaxed);
+    const uint32_t ord = ++g_gfxDrawOrder;
+    const wchar_t* nm = ViewName(view);
+    const bool inter = IsInteractiveMenuName(nm) && IsValidMenuMovie(view);
+    for (auto& d : g_drawn) {
+        if (d.view == view) {
+            d.frameSeq = seq;
+            d.drawOrder = ord;
+            d.at = now;
+            d.interactive = inter;
+            wcsncpy_s(d.name, nm ? nm : L"?", _TRUNCATE);
+            return;
+        }
+    }
+    if (g_drawn.size() < 32) {
+        DrawnView d = {};
+        d.view = view;
+        d.frameSeq = seq;
+        d.drawOrder = ord;
+        d.at = now;
+        d.interactive = inter;
+        wcsncpy_s(d.name, nm ? nm : L"?", _TRUNCATE);
+        g_drawn.push_back(d);
+    } else {
+        auto oldest = std::min_element(g_drawn.begin(), g_drawn.end(),
+            [](const DrawnView& a, const DrawnView& b) { return (int)(a.at - b.at) < 0; });
+        if (oldest != g_drawn.end()) {
+            oldest->view = view;
+            oldest->frameSeq = seq;
+            oldest->drawOrder = ord;
+            oldest->at = now;
+            oldest->interactive = inter;
+            wcsncpy_s(oldest->name, nm ? nm : L"?", _TRUNCATE);
+        }
+    }
+}
+
+bool IsViewRecentlyDrawn(void* view, DWORD maxAgeMs)
+{
+    const DWORD now = GetTickCount();
+    for (const auto& d : g_drawn)
+        if (d.view == view && now - d.at <= maxAgeMs) return true;
+    return false;
+}
+
+std::vector<void*> FindDrawnMenuViews()
+{
+    const DWORD now = GetTickCount();
+    struct Cand { void* view; uint32_t seq; uint32_t ord; };
+    std::vector<Cand> cands;
+    for (const auto& d : g_drawn) {
+        if (!d.view || !d.interactive || now - d.at > 350) continue;
+        if (!IsValidMenuMovie(d.view)) continue;
+        cands.push_back({ d.view, d.frameSeq, d.drawOrder });
+    }
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        if (a.seq != b.seq) return a.seq > b.seq;
+        return a.ord > b.ord;
+    });
+    std::vector<void*> out;
+    for (const auto& c : cands) out.push_back(c.view);
+    if (!out.empty()) return out;
+    // Fallback: scan GGFxEngine active movies array from top to bottom
+    uint8_t* eng = *(uint8_t**)kGFxEngine;
+    if (!eng) return out;
+    uint8_t** movies = *(uint8_t***)(eng + kEngineMovies);
+    int n = *(int*)(eng + kEngineMovies + 4);
+    for (int i = std::min(n, 64) - 1; movies && i >= 0; --i) {
+        if (!movies[i]) continue;
+        uint8_t* obj = *(uint8_t**)(movies[i] + kMovieObject);
+        const wchar_t* on = obj ? NameOf(*(unsigned*)(obj + 4)) : nullptr;
+        if (!IsInteractiveMenuName(on)) continue;
+        void* v = *(void**)(movies[i] + kMovieView);
+        if (IsValidMenuMovie(v)) out.push_back(v);
+    }
+    return out;
+}
+
+void* FindTargetMenuView()
+{
+    auto views = FindDrawnMenuViews();
+    return views.empty() ? nullptr : views[0];
+}
+
+double MovieNumber(void* view, const char* path)
+{
+    GFxValue v = {};
+    if (CallGet(view, path, &v) && (v.type & 0xF) == 3) return v.n;
+    return 0.0;
+}
+
+bool NotifyMenuMouse(void* view, float u, float v, bool pressed, float wheelDelta, bool resetCursor,
+                     float* outStageX = nullptr, float* outStageY = nullptr, bool* outHover = nullptr)
+{
+    if (outHover) *outHover = false;
+    __try {
+        void** vt = *(void***)view;
+        if ((uintptr_t)vt[kVtNotifyMouseState / 4] != kAddrNotifyMouseState) return false;
+        if ((uintptr_t)vt[kVtSetMouseCursorCount / 4] != kAddrSetMouseCursorCount ||
+            (uintptr_t)vt[kVtGetMouseCursorCount / 4] != kAddrGetMouseCursorCount)
+            return false;
+        auto notify = (NotifyMouseStateFn)vt[kVtNotifyMouseState / 4];
+        auto setCount = (SetMouseCursorCountFn)vt[kVtSetMouseCursorCount / 4];
+        auto getCount = (GetMouseCursorCountFn)vt[kVtGetMouseCursorCount / 4];
+        const int* vp = (const int*)((const char*)view + kOffGViewport);
+        const float* xf = (const float*)((const char*)view + kOffStageXform);
+        if (!(xf[0] > 0.0f && xf[1] > 0.0f)) return false;
+        if (!g_menuMouse.loggedVp) {
+            g_menuMouse.loggedVp = true;
+            Log("gfx: menu view %p (%ls) GViewport buf=%dx%d rect=(%d,%d %dx%d) stageXform=(%.3f,%.3f %.1f,%.1f) HandleEvent=%p Notify=%p HitTest=%p",
+                view, ViewName(view), vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], xf[0], xf[1], xf[2], xf[3],
+                vt[kVtHandleEvent / 4], vt[kVtNotifyMouseState / 4], vt[kVtHitTest / 4]);
+        }
+        if (!getCount(view) && !resetCursor) {
+            setCount(view, 1);
+            g_menuMouse.cursorEnabledHere = true;
+        }
+        float x = -1.0f, y = -1.0f;
+        if (u >= 0.0f && v >= 0.0f) {
+            if (vp[0] > 0 && vp[0] <= 16384 && vp[1] > 0 && vp[1] <= 16384) {
+                x = u * (float)vp[0] - (float)vp[2];
+                y = v * (float)vp[1] - (float)vp[3];
+            } else {
+                const float w = (float)MovieNumber(view, "Stage.width");
+                const float h = (float)MovieNumber(view, "Stage.height");
+                if (w <= 0.0f || h <= 0.0f) return false;
+                x = (u * w - xf[2]) / xf[0];
+                y = (v * h - xf[3]) / xf[1];
+            }
+        }
+        g_menuMouse.lastU = u;
+        g_menuMouse.lastV = v;
+        g_menuMouse.lastVpX = x;
+        g_menuMouse.lastVpY = y;
+        g_menuMouse.lastStageX = x >= 0.0f ? (x * xf[0] + xf[2]) : -1.0f;
+        g_menuMouse.lastStageY = y >= 0.0f ? (y * xf[1] + xf[3]) : -1.0f;
+        if (outStageX) *outStageX = g_menuMouse.lastStageX;
+        if (outStageY) *outStageY = g_menuMouse.lastStageY;
+        if (getCount(view)) {
+            const bool prevPressed = g_menuMouse.pressed;
+            const bool haveHandleEv = ((uintptr_t)vt[kVtHandleEvent / 4] == kAddrHandleEvent);
+            auto handleEv = haveHandleEv ? (HandleEventFn)vt[kVtHandleEvent / 4] : nullptr;
+            notify(view, x, y, pressed ? 1u : 0u, 0u);
+            if (x >= 0.0f && y >= 0.0f) {
+                if (handleEv) {
+                    // Explicit Scaleform 3.x GFxMouseEvent dispatch so CLIK/AS2 onRollOver/onPress/onRelease fire reliably
+                    GFxMouseEvent mv = { 1u /* MouseMove */, 0u, x, y, 0.0f, 0u, 0u };
+                    handleEv(view, &mv);
+                    if (pressed != prevPressed) {
+                        GFxMouseEvent bt = { pressed ? 2u /* MouseDown */ : 3u /* MouseUp */, 0u, x, y, 0.0f, 0u, 0u };
+                        handleEv(view, &bt);
+                    }
+                    if (fabsf(wheelDelta) > 0.01f) {
+                        GFxMouseEvent wh = { 4u /* MouseWheel */, 0u, x, y, wheelDelta, 0u, 0u };
+                        handleEv(view, &wh);
+                    }
+                }
+                if (outHover && (uintptr_t)vt[kVtHitTest / 4] == kAddrHitTest) {
+                    auto hitTest = (HitTestFn)vt[kVtHitTest / 4];
+                    // testType 2 = HitTest_ButtonEvents (interactive buttons only, avoids triggering on static background)
+                    *outHover = hitTest(view, x, y, 2);
+                    g_menuMouse.lastHover = *outHover;
+                }
+            } else if (handleEv && prevPressed && !pressed) {
+                GFxMouseEvent up = { 3u /* MouseUp */, 0u, g_menuMouse.lastVpX, g_menuMouse.lastVpY, 0.0f, 0u, 0u };
+                handleEv(view, &up);
+            }
+        }
+        if (resetCursor && g_menuMouse.cursorEnabledHere) setCount(view, 0);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void MenuMouseTick(const std::vector<MenuPointerSample>& samples)
+{
+    if (samples.empty() && !g_menuMouse.view) return;
+    bool anyActive = false;
+    for (const auto& s : samples) if (s.active) { anyActive = true; break; }
+    const bool menuActive = !CameraInGameplay() || anyActive;
+    std::vector<void*> views = menuActive ? FindDrawnMenuViews() : std::vector<void*>{};
+    void* topView = views.empty() ? nullptr : views[0];
+    if (!menuActive || views.empty()) {
+        if (g_menuMouse.view && IsViewRecentlyDrawn(g_menuMouse.view, 150) && IsValidMenuMovie(g_menuMouse.view)) {
+            if (g_menuMouse.pressed) NotifyMenuMouse(g_menuMouse.view, -1.0f, -1.0f, true, 0.0f, false);
+            NotifyMenuMouse(g_menuMouse.view, -1.0f, -1.0f, false, 0.0f, true);
+        }
+        g_menuMouse = {};
+        g_gfxMenuHover = false;
+        return;
+    }
+    if (!g_menuMouse.view) g_menuMouse.view = topView;
+    if (samples.empty()) return;
+
+    const DWORD now = GetTickCount();
+    for (const auto& sample : samples) {
+        if (now - sample.at > 500) continue;
+        if (!sample.active) {
+            for (void* vw : views) {
+                if (g_menuMouse.pressed) NotifyMenuMouse(vw, -1.0f, -1.0f, true, 0.0f, false);
+                NotifyMenuMouse(vw, -1.0f, -1.0f, false, 0.0f, false);
+            }
+            g_menuMouse.pressed = false;
+            g_gfxMenuHover = false;
+            continue;
+        }
+        const bool inside = sample.u >= 0.0f && sample.v >= 0.0f;
+        float u = inside ? sample.u : -1.0f;
+        float v = inside ? sample.v : -1.0f;
+        if (!g_menuMouse.hasOpenUv) {
+            g_menuMouse.hasOpenUv = true;
+            if (!inside) {
+                g_menuMouse.movedSinceOpen = true;
+            } else {
+                g_menuMouse.openU = u;
+                g_menuMouse.openV = v;
+            }
+        }
+        if (!g_menuMouse.movedSinceOpen && inside) {
+            const float du = u - g_menuMouse.openU;
+            const float dv = v - g_menuMouse.openV;
+            if (du * du + dv * dv > 0.008f * 0.008f || sample.pressed || fabsf(sample.wheel) > 0.01f)
+                g_menuMouse.movedSinceOpen = true;
+            else
+                continue;
+        }
+        const bool pressed = inside && sample.pressed;
+        if (pressed && !g_menuMouse.pressed) {
+            g_menuMouse.pressU = u;
+            g_menuMouse.pressV = v;
+            g_menuMouse.pressAt = now;
+        } else if (pressed && g_menuMouse.pressed && (now - g_menuMouse.pressAt < 90)) {
+            float du = u - g_menuMouse.pressU, dv = v - g_menuMouse.pressV;
+            if (du * du + dv * dv < 0.018f * 0.018f) {
+                u = g_menuMouse.pressU;
+                v = g_menuMouse.pressV;
+            }
+        }
+        // Dispatch across stacked menu GFxMovies (topmost first). In WFC an overlay GFxMovie (ord=2)
+        // is often drawn over the main interactive menu GFxMovie (ord=1); if a topmost movie hits a real
+        // button (HitTest_ButtonEvents), it consumes the click so popups do not click through.
+        float hitStageX = -1.0f, hitStageY = -1.0f;
+        bool anyHover = false, anyOk = false;
+        void* hitView = views[0];
+        bool consumed = false;
+        const bool modalOnTop = (views.size() >= 3);
+        for (void* vw : views) {
+            if (consumed) {
+                NotifyMenuMouse(vw, -1.0f, -1.0f, false, 0.0f, false);
+                continue;
+            }
+            if (!inside && g_menuMouse.pressed) NotifyMenuMouse(vw, u, v, true, 0.0f, false);
+            float sx = -1.0f, sy = -1.0f;
+            bool hov = false;
+            if (NotifyMenuMouse(vw, u, v, pressed, sample.wheel, false, &sx, &sy, &hov)) {
+                anyOk = true;
+                if (hov) {
+                    anyHover = true;
+                    hitView = vw;
+                    hitStageX = sx;
+                    hitStageY = sy;
+                    consumed = true;
+                } else if (hitStageX < 0.0f) {
+                    hitView = vw;
+                    hitStageX = sx;
+                    hitStageY = sy;
+                }
+            }
+            if (modalOnTop && vw == views[1]) consumed = true;
+        }
+        if (anyOk) {
+            g_menuMouse.view = hitView;
+            g_gfxMenuHover = anyHover;
+            if (pressed && !CameraInGameplay()) NetMarkVoluntaryLeave(5000);
+            if (g_menuMouse.pressed != pressed)
+                Log("gfx: menu ray %s at stage %.1f %.1f (uv %.3f %.3f hover=%d view=%p %ls of %u)",
+                    pressed ? "press" : "release", hitStageX, hitStageY, u, v, anyHover ? 1 : 0,
+                    hitView, ViewName(hitView), (unsigned)views.size());
+            g_menuMouse.pressed = pressed;
+        }
+    }
+}
+
 void __fastcall HookDisplay(void* view, void* edx)
 {
+    RecordDrawnView(view);
     if (!HudSplitActive()) {
         if (g_cfg.hitHaptics && CameraPlayerView() && GetCurrentThreadId() == GameThreadId()) {
             void* hud = FindView(L"Hud_GFX");
@@ -406,10 +808,12 @@ void __fastcall HookDisplay(void* view, void* edx)
     if (view != hud || GetCurrentThreadId() != GameThreadId() || !FindClips(view)) {
         if (g_traceFrames > 0)
             Log("trace: Display of %ls view %p (HUD %p), thread %lu", ViewName(view), view, hud, GetCurrentThreadId());
-        HudSetLayer(kHudPanel, true);
+        const wchar_t* vn = ViewName(view);
+        bool isSubMovie = g_cfg.subtitleLayer && vn && (wcsstr(vn, L"Sub") || wcsstr(vn, L"sub"));
+        HudSetLayer(isSubMovie ? kHudSubtitles : kHudPanel, true);
         g_origDisplay(view, edx);
         D3D9Flush();
-        HudSetLayer(kHudEyes);
+        HudSetLayer(g_cfg.subtitleLayer ? kHudSubtitles : kHudEyes);
         return;
     }
     bool orig[kClips], cur[kClips];
@@ -484,7 +888,9 @@ void __fastcall HookDisplay(void* view, void* edx)
         pass(kHudReticle, { cMarkers, cIncap, cZoom, cTopLeft, cBottomLeft, cTopRight, cBottomRight, cTopCenter, cMidLeft, cMidRight,
                             cBottomCenter, cMidCenter2, cMidCenter3, cHint1, cHint2, cHint3, cAmmoWarn, cLeftOfCross, cAboveCross });
     for (int i = 0; i < kClips; i++) setVisible(i, orig[i]);
-    HudSetLayer(kHudEyes);
+    // Post-HUD Canvas draws (UE3 FSubtitleManager::DisplaySubtitles) land on kHudSubtitles when enabled
+    // so subtitles scale cleanly onto the HUD without altering kHudPanel itself.
+    HudSetLayer(g_cfg.subtitleLayer ? kHudSubtitles : kHudEyes);
 }
 
 }  // namespace
@@ -497,15 +903,174 @@ void GfxQueue(const char* line)
     g_queue.push_back(line);
 }
 
-void GfxTick()
+void GfxNextFrame()
 {
-    std::vector<std::string> q;
+    g_gfxFrameSeq.fetch_add(1, std::memory_order_relaxed);
+    g_gfxDrawOrder = 0;
+}
+
+bool GfxMenuPointerHover()
+{
+    return g_gfxMenuHover.load(std::memory_order_relaxed);
+}
+
+void GfxMenuPointer(float uFull, float vFull, bool pressed, float wheelDelta, bool active)
+{
+    static float lastU = -1.0f, lastV = -1.0f;
+    static bool wasPressed = false, wasActive = false;
+    bool wheelNow = fabsf(wheelDelta) > 0.01f;
+    if (active == wasActive && pressed == wasPressed && !wheelNow &&
+        fabsf(uFull - lastU) <= 0.0003f && fabsf(vFull - lastV) <= 0.0003f)
+        return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    const MenuPointerSample sample = { uFull, vFull, pressed, wheelDelta, active, GetTickCount() };
+    if (pressed == wasPressed && active == wasActive && !wheelNow &&
+        !g_menuPointer.empty() && g_menuPointer.back().pressed == pressed &&
+        g_menuPointer.back().active == active && fabsf(g_menuPointer.back().wheel) <= 0.01f)
+        g_menuPointer.back() = sample;
+    else
+        g_menuPointer.push_back(sample);
+    if (g_menuPointer.size() > 32) g_menuPointer.erase(g_menuPointer.begin(), g_menuPointer.begin() + 16);
+    lastU = uFull; lastV = vFull; wasPressed = pressed; wasActive = active;
+}
+
+void GfxLogMovies()
+{
+    uint8_t* eng = *(uint8_t**)kGFxEngine;
+    if (!eng) { Log("gfx: GGFxEngine is null"); return; }
+    uint8_t** movies = *(uint8_t***)(eng + kEngineMovies);
+    int n = *(int*)(eng + kEngineMovies + 4);
+    Log("gfx: %d movie(s) in GGFxEngine, %u drawn tracked:", n, (unsigned)g_drawn.size());
+    for (int i = 0; movies && i < n && i < 64; i++) {
+        if (!movies[i]) continue;
+        uint8_t* obj = *(uint8_t**)(movies[i] + kMovieObject);
+        const wchar_t* on = obj ? NameOf(*(unsigned*)(obj + 4)) : L"?";
+        void* v = *(void**)(movies[i] + kMovieView);
+        bool valid = IsValidMenuMovie(v);
+        Log("gfx:   [%d] %ls obj=%p view=%p validMenu=%d", i, on ? on : L"?", obj, v, valid ? 1 : 0);
+    }
+    const DWORD now = GetTickCount();
+    for (const auto& d : g_drawn)
+        Log("gfx:   drawn %ls view=%p seq=%u ord=%u age=%lums inter=%d",
+            d.name, d.view, d.frameSeq, d.drawOrder, now - d.at, d.interactive ? 1 : 0);
+}
+
+static bool SafeHitTest(void* view, float x, float y, int testType)
+{
+    __try {
+        void** vt = *(void***)view;
+        if ((uintptr_t)vt[kVtHitTest / 4] == kAddrHitTest && x >= 0.0f) {
+            auto ht = (HitTestFn)vt[kVtHitTest / 4];
+            return ht(view, x, y, testType);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return false;
+}
+
+void GfxLogCursorCheck()
+{
+    auto views = FindDrawnMenuViews();
+    if (views.empty()) {
+        Log("gfx: cursorcheck: no active menu view");
+        return;
+    }
+    for (void* view : views) {
+        const double xm = MovieNumber(view, "_root._xmouse");
+        const double ym = MovieNumber(view, "_root._ymouse");
+        const float* xf = (const float*)((const char*)view + kOffStageXform);
+        bool hitBtn = SafeHitTest(view, g_menuMouse.lastVpX, g_menuMouse.lastVpY, 2);
+        bool hitShape = SafeHitTest(view, g_menuMouse.lastVpX, g_menuMouse.lastVpY, 3);
+        Log("gfx: cursorcheck view=%p (%ls) uv=(%.4f,%.4f) vp=(%.1f,%.1f) xform=(%.3f,%.3f,%.1f,%.1f) stage=(%.1f,%.1f) _xmouse=(%.1f,%.1f) hitBtn=%d hitShape=%d",
+            view, ViewName(view), g_menuMouse.lastU, g_menuMouse.lastV, g_menuMouse.lastVpX, g_menuMouse.lastVpY,
+            xf[0], xf[1], xf[2], xf[3], g_menuMouse.lastStageX, g_menuMouse.lastStageY, xm, ym, hitBtn ? 1 : 0, hitShape ? 1 : 0);
+    }
+}
+
+void GfxLogCursorCheck();
+void GfxLogMovies();
+
+std::string g_pendingClientTravel;
+std::string g_pendingServerTravel;
+
+void DrainTravelQueue()
+{
+    std::string ct, st;
     {
         std::lock_guard<std::mutex> g(g_lock);
-        if (g_queue.empty()) return;
+        ct.swap(g_pendingClientTravel);
+        st.swap(g_pendingServerTravel);
+    }
+    if (ct.empty() && st.empty()) return;
+    uintptr_t pc = (uintptr_t)GamePlayerController();
+    if (!pc) {
+        // Fallback: find any live PlayerController instance (e.g. in main menu before first gameplay frame)
+        uintptr_t pcCls = FindObject("Engine.PlayerController", FindObject("Class"));
+        uint32_t cnt = ObjCount();
+        for (uint32_t i = 0; pcCls && i < cnt; ++i) {
+            uintptr_t o = ObjAt(i);
+            if (!o || !IsA(o, pcCls)) continue;
+            char nm[64] = "";
+            if (ObjName(o, nm, sizeof nm) && strncmp(nm, "Default__", 9) != 0) { pc = o; break; }
+        }
+    }
+    if (!pc) {
+        Log("gfx: travel deferred (no PlayerController yet)");
+        std::lock_guard<std::mutex> g(g_lock);
+        if (!ct.empty() && g_pendingClientTravel.empty()) g_pendingClientTravel = ct;
+        if (!st.empty() && g_pendingServerTravel.empty()) g_pendingServerTravel = st;
+        return;
+    }
+    if (!st.empty()) {
+        if (!EngineServerTravel(pc, st.c_str())) EngineClientTravel(pc, st.c_str());
+    }
+    if (!ct.empty()) {
+        if (!EngineClientTravel(pc, ct.c_str())) EngineSwitchLevel(pc, ct.c_str());
+    }
+}
+
+void GfxQueueClientTravel(const char* url)
+{
+    if (!url || !*url) return;
+    std::lock_guard<std::mutex> g(g_lock);
+    g_pendingClientTravel = url;
+}
+
+void GfxQueueServerTravel(const char* url)
+{
+    if (!url || !*url) return;
+    std::lock_guard<std::mutex> g(g_lock);
+    g_pendingServerTravel = url;
+}
+
+bool GfxOverlayMenuActive()
+{
+    return g_overlayMenuActive.load(std::memory_order_relaxed);
+}
+
+void GfxTick()
+{
+    {
+        const DWORD now = GetTickCount();
+        bool hudFresh = false;
+        int freshInter = 0;
+        for (const auto& d : g_drawn) {
+            if (!d.view || now - d.at > 180u) continue;
+            if (!_wcsicmp(d.name, L"Hud_GFX")) hudFresh = true;
+            else if (d.interactive && IsValidMenuMovie(d.view)) ++freshInter;
+        }
+        g_overlayMenuActive.store(!hudFresh && freshInter >= 2, std::memory_order_relaxed);
+    }
+    std::vector<std::string> q;
+    std::vector<MenuPointerSample> ptr;
+    {
+        std::lock_guard<std::mutex> g(g_lock);
         q.swap(g_queue);
+        ptr.swap(g_menuPointer);
     }
     for (auto& l : q) Run(l);
+    MenuMouseTick(ptr);
+    DrainTravelQueue();
+    VRUpdateGameIcons();
 }
 
 void GfxInstall()

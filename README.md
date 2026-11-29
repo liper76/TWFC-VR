@@ -1,84 +1,132 @@
 # TWFC-VR
 
-**English** | [Русский](README.ru.md)
+A full 6-DoF PC VR + Multiplayer mod for **Transformers: War for Cybertron** (2010), featuring synchronized stereo eye rendering, forearms-only VRIK body & wall climbing, a left-wrist item/grenade dock, physical melee, holographic weapon selection for both robot and vehicle/jet forms, a 360° Cybertron VR menu room, and online multiplayer across all 10 WFC modes.
 
-A VR mod for **Transformers: War for Cybertron** (2010, PC, Unreal Engine 3, 32-bit, DirectX 9).
-It runs through OpenXR (tested with Virtual Desktop and Quest controllers).
+[Русская версия (Russian)](README.ru.md)
 
-- first-person view, stereo (both eyes from the same game tick), head tracking;
-- the robot's arms follow your controllers (IK), aiming with the controller, two-handed grip;
-- weapon wheel, grenades from the belt, pulling items to your hand, melee by swinging;
-- HUD on a floating panel, VR button hints, a settings menu inside the headset;
-- movies and menus on a virtual screen.
+> [!WARNING]
+> **Multiplayer has NOT been tested yet.**
+> Online Multiplayer, Co-op, and Escalation (`ONLINE` tab, Steam Spacewar P2P, LAN / Direct IP, and Remote VR IK) are included as an experimental feature and have **not** been tested in live multiplayer sessions. Please report any bugs on the [Issues](https://github.com/liper76/TWFC-VR/issues) page.
 
-Download: **[TWFC-VR-Setup.exe](https://github.com/liper76/TWFC-VR/releases/latest)** — see [Installation](#installation)
-and [Controls](#controls).
+## Status
 
-## Language
+Singleplayer Campaign, Wall Climbing, Vehicles & Jets, Weapons, Left-Wrist Dock, and VR Menus have been tested across Meta Quest 3 headset sessions and off-screen OpenXR (`MockXR`) test runs. **Multiplayer has not been tested.**
 
-English and Russian. Switch in the VR settings menu: **Language / Язык**.
+---
 
-## How it works
+## Installation (Two Installers)
 
-The mod is a proxy `xinput1_3.dll` that the game loads. It patches the engine (MinHook), separates the HUD,
-takes the frames from D3D11 (the game renders through dgVoodoo: D3D9 → D3D11) and hands them to OpenXR.
-Details: [_vrmod/HANDOFF.md](_vrmod/HANDOFF.md); work log: [_vrmod/PROGRESS.md](_vrmod/PROGRESS.md)
-(both in Russian).
+Download the latest installers from [Releases](https://github.com/liper76/TWFC-VR/releases/latest). Neither installer touches your original `Binaries\TWFC.exe` or vanilla game files — the mod installs into an isolated `BinariesVR\` folder next to `Binaries\`, so your flatscreen game continues to launch normally.
 
-The repository lives right in the game folder, but holds only the mod's files (see `.gitignore`):
+### 1. Standard / Retail Build — `TWFC-VR-Setup.exe`
+- Installs into `BinariesVR\` next to `Binaries\` (designed for the patched 2016 `TWFC.exe`).
+- Applies the **Large Address Aware (4 GB)** flag to `BinariesVR\TWFC.exe` (keeping the original unflagged binary as `TWFC.exe.noLAA`).
+- Creates `Launch VR.bat` / `Запуск VR.bat`, guides, `VR controls.png` / `VR управление.png`, and a Desktop shortcut.
 
-```
-README.md / README.ru.md     this page (English / Russian)
-VR mod - instructions.txt    player guide (controls, settings)
-VR-мод — инструкция.txt      the same in Russian
-Launch VR.bat                starts the game with the mod (same as Запуск VR.bat)
-Launch VR (classic).bat      starts the old third-person version (same as Запуск VR (классика).bat)
-BinariesVR/dgVoodoo.conf     dgVoodoo settings used by the mod
-_vrmod/src/                  mod sources (C++)
-_vrmod/build.bat             builds and installs into BinariesVR
-_vrmod/tools/                analysis tools (Python), MockXR (a fake OpenXR runtime), test scripts
-_vrmod/snapshots/            a snapshot of the classic version's sources
-```
+### 2. Steam Build — `TWFC-VR-Setup-Steam.exe`
+- Installs into `BinariesVR\` next to `Binaries\` and writes `BinariesVR\steam_appid.txt` automatically (keep Steam running and logged in when launching VR).
+- Enables automatic **2 GB virtual-address-space optimizations** for Steam DRM builds (`DisablePhysXHardware=1` CPU PhysX, 180 MB adaptive texture pool with pressure tightening, and 1600–1800 render caps).
 
-## Building
+> **Notes:**
+> - **Auto OpenXR Detection:** As a 32-bit game, TWFC needs a 32-bit OpenXR runtime (`SteamVR`, `Virtual Desktop`, `Meta Quest Link`, etc.). The mod locates your active runtime automatically — no manual `WOW6432Node` registry edits needed — and automatically retries without broken 32-bit implicit API layers for the game process only if error `-32` occurs. Do **not** launch the game as Administrator.
+> - **Steam Spacewar Multiplayer:** Both installers bundle `steam_bridge\twfcvr_steam_bridge.exe` for Steam Spacewar (`AppID 480`) P2P matchmaking out of the box.
 
-Requirements: VS 2022 Build Tools (x86); in `_vrmod_tools\` next to `_vrmod\`: MinHook 1.3.4
-(`minhook\minhook-1.3.4`) and the OpenXR SDK (`openxr\include`, `openxr\Win32\lib|bin`).
+---
 
-```
-cmd /c "_vrmod\build.bat"
-```
+## Features
 
-This builds `xinput1_3.dll` and copies it, together with `openxr_loader.dll`, into `BinariesVR\`.
+- **Stereo Rendering & VR UI**
+  - `StereoPerFrame` + `SingleThreadRender` per-eye frame lock, separate `RightViewState` motion-clean eye buffers, `MotionBlur=0`, and `DisableDof=1`.
+  - **360° Cybertron VR Menu Room** (`wfc_cybertron.jpg` cubemap dome) with a curved virtual menu screen, right-hand laser clicking (`RT`), right-stick list scrolling, and a docked `VR SETTINGS | SERVERS` bar above menus.
+  - **5-Tab VR Settings Menu** (`MAIN`, `BODY & HANDS`, `COMBAT & HUD`, `CONTROLS`, `ONLINE`) editable live inside the headset.
+  - Split HUD layers (head-tracked panel, 3D `MarkersInEyes`, weapon-aligned `ReticleStyle` crosshair, scaled `SubtitleLayer`, peripheral `DamageVignette`, synthesized `UISound` cues, and RU/EN VR button prompts with gesture icons).
+- **6-DoF Body IK, Locomotion & Climbing**
+  - Forearms-only 1P view (elbows to hands; upper arms/shoulders hidden for clear sightlines and zero walking arm bob), planted-foot VRIK legs (`ShowBody`), `ArmFit` + one-click **T-Pose auto-calibration**, and finger tracking on free hands (`FingerPoses`).
+  - IRL + right-stick smooth crouch (`StickCrouch`), tightened single-player wall approach hitbox (`TightWallApproach`), and Bonelab progressive sprint (`BonelabSprint` via double-flick, hold, or arm swing).
+  - **Physical Wall Climbing (`PhysClimb`):** Works in both Singleplayer and Multiplayer — grab walls/ledges with either free grip, pull yourself up with automatic leg-tuck clearance, or swing and release to fling yourself off walls with hand momentum.
+- **Weapons & Physical Interactions**
+  - Rigid weapon anchoring immune to gun recoil/ADS animation jitter, physical VR recoil (`RecoilScale`) paired with weapon/hit/XInput haptics, 2-handed virtual gunstock (`Gunstock`), and `PhysicalAim` (raise two-handed weapon to eye level to auto-zoom).
+  - **Holo Weapon Wheel (`B` hold `0.35s`):** Curved fan-arc weapon selector (`HoloWeaponSelect`) with native WFC weapon silhouettes in both Robot and Vehicle/Jet forms.
+  - **Left-Wrist Item & Grenade Dock (`WristMenu`):** Aligned cleanly to the left wrist with grenades & pickups; approaching with the right hand auto-holsters your gun so you can grab a grenade, arm it with trigger, and throw cleanly along a body-local arc.
+  - **Physical Melee:** Swing to hit enemies and smash crates using **either** an empty hand or a weapon-holding hand with native engine damage.
+  - **Gravity Pull & Props:** Point a free hand at health/ammo/weapon pickups and squeeze grip (`Pull`) to pull them smoothly into your hand, grab/throw PhysX props, and operate two-handed mounted turrets.
+- **Vehicles & Flyers**
+  - First-person cockpit camera (per vehicle/character profiles) with smooth 3P orbit transform camera transition, chest-spread transform gesture (`TransformGesture`), and boost steering assist.
+  - **Flying Jets:** Dedicated Jet Weapon Wheel (`B` hold switches cleanly between Jet Machine Gun and Homing Rockets with native icons) and **Right Stick Up/Down altitude control** (Ascend / Descend).
+- **Multiplayer & Escalation (`ONLINE` Tab) *(experimental — not tested)***
+  - Play all 10 WFC modes (Co-op Campaign, Competitive Co-op, Escalation, Team Deathmatch, Deathmatch, Conquest, Code of Power, Countdown to Extinction, Power Struggle) via runtime `IpDrv.TcpNetDriver` + bundled `twfcvr_steam_bridge.exe` (Steam Spacewar `AppID 480`), LAN broadcast, or Direct IP, with **Remote VR IK** compatible with flatscreen players.
 
-## Installation
+---
 
-1. Download **TWFC-VR-Setup.exe** from [Releases](https://github.com/liper76/TWFC-VR/releases/latest).
-2. Run it. It finds the game folder by itself (Steam, the usual folders); otherwise pick the folder that
-   holds `Binaries\TWFC.exe` with **Browse**. Press **Install**.
-3. Start your OpenXR runtime (Virtual Desktop, Quest Link / Air Link, SteamVR...) and connect the headset.
-4. Start the game with the **Transformers WFC VR** shortcut on the desktop, or `Launch VR.bat` in the game folder.
-5. In the headset: hold **Menu** for 1.5 s for the VR settings (language, height, sizes...).
+## Controls & Bindings
 
-What the installer does: makes `BinariesVR\` next to the game's `Binaries\` (a copy of the game's exe and DLLs,
-the exe with the Large Address Aware flag so heavy levels don't run out of memory) and adds the mod
-(`xinput1_3.dll`), `openxr_loader.dll` and dgVoodoo 2 (`D3D9.dll` + `dgVoodoo.conf`). The original `Binaries\`
-folder (and your ReShade, DLSS etc. there) is left untouched; the normal game starts as before.
-Reinstalling keeps your settings (`BinariesVR\twfcvr.ini`) unless **Reset settings** is ticked.
-**Uninstall** in the same window removes everything it added.
+![Transformers: War for Cybertron VR Controls](_vrmod/docs/controls_en.png)
 
-Requirements: the PC (Steam / retail) version of the game, Windows 10/11, a PC VR headset with an OpenXR runtime.
-Mod settings: `BinariesVR\twfcvr.ini` (created on first launch); log: `BinariesVR\twfcvr.log`.
-The full player guide: `VR mod - instructions.txt` in the game folder.
+### Primary Controller Mapping
 
-Silent install: `TWFC-VR-Setup.exe /install "<game folder>" [/shortcut] [/reset]`, or `/uninstall "<game folder>"`.
+| Control | Standard Gameplay | Vehicles / Jets / Special | Menus / UI |
+|---|---|---|---|
+| **Left Stick** | Move (head or hand dir) · Double-flick / hold: Sprint | Drive / steer | Navigate UI |
+| **Left Stick Click (`L3`)** | Transform (Robot ↔ Vehicle) | Transform back to Robot | — |
+| **Right Stick** | Turn · Up/Down: Smooth Crouch (`StickCrouch=1`) | Jets: Up/Down = Ascend/Descend · Ground vehicles: Up/Down = swap weapon | Scroll lists |
+| **Right Stick Click (`R3`)** | Second Ability (`LB`, held while pressed) | Vehicle second action (`LB`) | — |
+| **Right Trigger (`RT`)** | Fire weapon (aims along right controller) | Fire vehicle weapons · Arm held grenade | Laser Click UI |
+| **Left Trigger (`LT`)** | Fine Aim (`ADS`) / Weapon Alt-Fire | Vehicles: Boost · Arm grenade in left hand | — |
+| **`A`** | Jump / Hover | Jet Ascend | Confirm (`A`) |
+| **`B` (Tap)** | Main Ability (`RB`) | Vehicles: Special maneuver (`RB`) | Back (`B`) |
+| **`B` (Hold `0.35s`)** | Open Holo Weapon Wheel (right hand) | Vehicles & Jets: Vehicle Weapon Wheel | — |
+| **`X`** | Reload / Use / Pick up weapon | Dismount turret | UI action (`X`) |
+| **`Y`** | Throw grenade (game `B`) | Jet Descend · Hold `0.6s` in cutscenes: Skip video | Swap / Alt (`Y`) |
+| **Left Grip** | Foregrip (2-hand hold) · Wall Climb & fling · Gravity Pull · Grab/throw props · Use (`X`) | Turret left handle | `LB` (menu tabs) |
+| **Right Grip** | Grab grenade/item from Left-Wrist Dock · Wall Climb · Empty hand: Pull, grab/throw props, Use (`X`) | Turret right handle | `RB` (menu tabs) |
+| **`Menu`** | Tap: Pause · Hold `1.5s`: VR Settings | Pause / Resume | Tap: Close VR Settings · Hold `0.6s`: Back |
 
-## Controls
+### Shortcuts & Physical Gestures
 
-![Controls](_vrmod/docs/controls_en.png)
+| Combo / Gesture | Action |
+|---|---|
+| **`Menu + A`** *(or hold `Menu` `1.5s`, hold `L3 + R3` `0.8s`, or `F2`)* | Open / close in-headset **VR Settings & Online Multiplayer** menu (`Esc` also closes) |
+| **Physical Melee Swing** | Swing empty hand **or** weapon hand briskly to strike enemies and smash crates |
+| **Left-Wrist Item & Grenade Dock** | Approach left wrist with right hand (auto-holsters gun), grab grenade/item with Right Grip, squeeze trigger to arm, and throw |
+| **Physical ADS (`PhysicalAim`)** | Hold a two-handed weapon with Left Grip on foregrip and raise to eye level to auto-zoom |
+| **Chest-Spread Gesture (`TransformGesture`)** | Squeeze both grips near chest and spread hands outward to transform |
+| **Wall Climbing & Fling (`PhysClimb`)** | Grip walls/ledges (works in SP & MP), pull up (legs tuck automatically), or swing & release to launch off |
+| **Gravity Pull (`Pull`)** | Point a free hand at ammo/health/weapons and squeeze grip to pull them to your hand |
+| **Hold `A` / `B` / `X` / `Y` (`0.6s`)** | Skip intro / story Bink videos |
 
-## For developers
+---
 
-The repository does not include game files, dgVoodoo, MinHook or the OpenXR SDK.
-The setup is built with `_vrmod\installer\build_installer.bat` (after `_vrmod\build.bat`;
-it needs only the .NET Framework 4 compiler that ships with Windows) into `_vrmod\dist\TWFC-VR-Setup.exe`.
+## Settings & Logs
+
+- All runtime options can be edited live inside the headset via **`Menu + A`** (or the docked **`VR SETTINGS`** button) or manually in `BinariesVR\twfcvr.ini` (changes apply within ~1 second while running, except `RenderWidth` / `RenderHeight`).
+- If the VR build fails to launch, crashes, or falls back to desktop, inspect or attach `BinariesVR\twfcvr.log` (the previous headset session is saved as `BinariesVR\twfcvr_headset.log`).
+
+## Repository Layout
+
+| Path | Description |
+|---|---|
+| `_vrmod\src\` | Mod C++ sources (`xinput1_3.dll` + `twfcvr_steam_bridge.exe`, MSVC x86) |
+| `_vrmod\build.bat` | Compiles DLL & Steam bridge and deploys to `BinariesVR\` |
+| `_vrmod\installer\` | Builds `TWFC-VR-Setup.exe` & `TWFC-VR-Setup-Steam.exe` into `_vrmod\dist\` |
+| `_vrmod\docs\` | Controller render, `wfc_cybertron.jpg` dome, and `controls_en.png` / `controls_ru.png` |
+| `_vrmod\tools\` | MockXR test scripts, off-screen runner, diagnostic utilities |
+| `BinariesVR\dgVoodoo.conf` | Pre-tuned dgVoodoo configuration used by VR mode |
+
+## Building from Source
+
+1. Requires Visual Studio 2022 Build Tools (x86 MSVC), Windows SDK, and `.NET Framework 4` (`csc.exe`, ships with Windows), plus OpenXR SDK & MinHook headers (`TOOLS` env var in `_vrmod\build.bat`).
+2. Build binaries:
+   ```bat
+   _vrmod\build.bat
+   ```
+3. Build both installers (`_vrmod\dist\TWFC-VR-Setup.exe` & `_vrmod\dist\TWFC-VR-Setup-Steam.exe`):
+   ```bat
+   _vrmod\installer\build_installer.bat
+   ```
+
+## Credits
+
+- **dgVoodoo 2** by Dege
+- **MinHook** by Tsuda Kageyu
+- **OpenXR SDK** by The Khronos Group
+- *Transformers: War for Cybertron* is © Hasbro / Activision; this repository contains **zero game assets or copyrighted binaries**.
