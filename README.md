@@ -14,22 +14,30 @@ Singleplayer Campaign, Wall Climbing, Vehicles & Jets, Weapons, Left-Wrist Dock,
 
 ---
 
-## Installation (Two Installers)
+## Installation (Three Installers)
 
-Download the latest installers from [Releases](https://github.com/liper76/TWFC-VR/releases/latest). Neither installer touches your original `Binaries\TWFC.exe` or vanilla game files — the mod installs into an isolated `BinariesVR\` folder next to `Binaries\`, so your flatscreen game continues to launch normally.
+Download the latest installers from [Releases](https://github.com/liper76/TWFC-VR/releases/latest). None of the installers touch your original `Binaries\TWFC.exe` or vanilla game files — the VR edition installs into `BinariesVR\` and the flatscreen Multiplayer Companion installs into `BinariesMP\`, so your vanilla game continues to launch normally.
 
-### 1. Standard / Retail Build — `TWFC-VR-Setup.exe`
+### 1. VR Edition (Standard / Retail Build) — `TWFC-VR-Setup.exe`
 - Installs into `BinariesVR\` next to `Binaries\` (designed for the patched 2016 `TWFC.exe`).
 - Applies the **Large Address Aware (4 GB)** flag to `BinariesVR\TWFC.exe` (keeping the original unflagged binary as `TWFC.exe.noLAA`).
 - Creates `Launch VR.bat` / `Запуск VR.bat`, guides, `VR controls.png` / `VR управление.png`, and a Desktop shortcut.
 
-### 2. Steam Build — `TWFC-VR-Setup-Steam.exe`
+### 2. VR Edition (Steam Build) — `TWFC-VR-Setup-Steam.exe`
 - Installs into `BinariesVR\` next to `Binaries\` and writes `BinariesVR\steam_appid.txt` automatically (keep Steam running and logged in when launching VR).
 - Enables automatic **2 GB virtual-address-space optimizations** for Steam DRM builds (`DisablePhysXHardware=1` CPU PhysX, 180 MB adaptive texture pool with pressure tightening, and 1600–1800 render caps).
 
+### 3. Multiplayer Companion (for Non-VR PC Players) — `TWFC-VR-Multiplayer-Setup.exe`
+- Installs into an isolated `BinariesMP\` folder next to `Binaries\` (leaves both `Binaries\` and `BinariesVR\` untouched; works with Retail and Steam builds).
+- **No VR headset or OpenXR required.** Runs natively at your monitor resolution with normal mouse, keyboard, and Alt+Tab behavior (`Enabled=0`, `AlwaysFocused=0`, launched with `-flat`).
+- Enables flatscreen PC friends to:
+  - Join VR servers via **`F9`** (Server Browser, Direct IP, or LAN) or host any of the 10 WFC modes (Co-op Campaign, Escalation, PvP) via Steam Spacewar (`AppID 480`).
+  - See VR players' live head, arm, hand, finger, and weapon movements in third person (**Remote VR IK**).
+- Writes `Launch Multiplayer.bat` / `Запуск Мультиплеера.bat`, guides (`Multiplayer - instructions.txt` / `Мультиплеер — инструкция.txt`), and a Desktop shortcut (`Transformers WFC Multiplayer`).
+
 > **Notes:**
-> - **Auto OpenXR Detection:** As a 32-bit game, TWFC needs a 32-bit OpenXR runtime (`SteamVR`, `Virtual Desktop`, `Meta Quest Link`, etc.). The mod locates your active runtime automatically — no manual `WOW6432Node` registry edits needed — and automatically retries without broken 32-bit implicit API layers for the game process only if error `-32` occurs. Do **not** launch the game as Administrator.
-> - **Steam Spacewar Multiplayer:** Both installers bundle `steam_bridge\twfcvr_steam_bridge.exe` for Steam Spacewar (`AppID 480`) P2P matchmaking out of the box.
+> - **Auto OpenXR Detection (VR Edition):** As a 32-bit game, TWFC needs a 32-bit OpenXR runtime (`SteamVR`, `Virtual Desktop`, `Meta Quest Link`, etc.). The mod locates your active runtime automatically — no manual `WOW6432Node` registry edits needed — and automatically retries without broken 32-bit implicit API layers for the game process only if error `-32` occurs. Do **not** launch the game as Administrator.
+> - **Steam Spacewar Multiplayer:** All three installers bundle `steam_bridge\twfcvr_steam_bridge.exe` for Steam Spacewar (`AppID 480`) P2P matchmaking out of the box (experimental — not yet tested).
 
 ---
 
@@ -86,6 +94,7 @@ Download the latest installers from [Releases](https://github.com/liper76/TWFC-V
 | Combo / Gesture | Action |
 |---|---|
 | **`Menu + A`** *(or hold `Menu` `1.5s`, hold `L3 + R3` `0.8s`, or `F2`)* | Open / close in-headset **VR Settings & Online Multiplayer** menu (`Esc` also closes) |
+| **`F9`** *(PC monitor / Flatscreen Companion)* | Open / close the **Server Browser & Host** overlay (`Esc` also closes) |
 | **Physical Melee Swing** | Swing empty hand **or** weapon hand briskly to strike enemies and smash crates |
 | **Left-Wrist Item & Grenade Dock** | Approach left wrist with right hand (auto-holsters gun), grab grenade/item with Right Grip, squeeze trigger to arm, and throw |
 | **Physical ADS (`PhysicalAim`)** | Hold a two-handed weapon with Left Grip on foregrip and raise to eye level to auto-zoom |
@@ -98,8 +107,9 @@ Download the latest installers from [Releases](https://github.com/liper76/TWFC-V
 
 ## Settings & Logs
 
-- All runtime options can be edited live inside the headset via **`Menu + A`** (or the docked **`VR SETTINGS`** button) or manually in `BinariesVR\twfcvr.ini` (changes apply within ~1 second while running, except `RenderWidth` / `RenderHeight`).
-- If the VR build fails to launch, crashes, or falls back to desktop, inspect or attach `BinariesVR\twfcvr.log` (the previous headset session is saved as `BinariesVR\twfcvr_headset.log`).
+- All runtime options can be edited live inside the headset via **`Menu + A`** (or the docked **`VR SETTINGS`** button) or manually in `BinariesVR\twfcvr.ini` (or `BinariesMP\twfcvr.ini` for non-VR multiplayer; changes apply within ~1 second while running, except `RenderWidth` / `RenderHeight`).
+- Launch flags supported on `TWFC.exe`: `-flat` or `-novr` (or `TWFCVR_FLAT=1`) forces flatscreen companion mode cleanly.
+- If a build fails to launch, crashes, or falls back to desktop, inspect or attach `BinariesVR\twfcvr.log` (`BinariesVR\twfcvr_headset.log` for the previous headset session, or `BinariesMP\twfcvr.log` for flatscreen multiplayer).
 
 ## Repository Layout
 
@@ -107,7 +117,7 @@ Download the latest installers from [Releases](https://github.com/liper76/TWFC-V
 |---|---|
 | `_vrmod\src\` | Mod C++ sources (`xinput1_3.dll` + `twfcvr_steam_bridge.exe`, MSVC x86) |
 | `_vrmod\build.bat` | Compiles DLL & Steam bridge and deploys to `BinariesVR\` |
-| `_vrmod\installer\` | Builds `TWFC-VR-Setup.exe` & `TWFC-VR-Setup-Steam.exe` into `_vrmod\dist\` |
+| `_vrmod\installer\` | Builds `TWFC-VR-Setup.exe`, `TWFC-VR-Setup-Steam.exe`, and `TWFC-VR-Multiplayer-Setup.exe` into `_vrmod\dist\` |
 | `_vrmod\docs\` | Controller render, `wfc_cybertron.jpg` dome, and `controls_en.png` / `controls_ru.png` |
 | `_vrmod\tools\` | MockXR test scripts, off-screen runner, diagnostic utilities |
 | `BinariesVR\dgVoodoo.conf` | Pre-tuned dgVoodoo configuration used by VR mode |
@@ -119,7 +129,7 @@ Download the latest installers from [Releases](https://github.com/liper76/TWFC-V
    ```bat
    _vrmod\build.bat
    ```
-3. Build both installers (`_vrmod\dist\TWFC-VR-Setup.exe` & `_vrmod\dist\TWFC-VR-Setup-Steam.exe`):
+3. Build all three installers (`TWFC-VR-Setup.exe`, `TWFC-VR-Setup-Steam.exe`, `TWFC-VR-Multiplayer-Setup.exe` in `_vrmod\dist\`):
    ```bat
    _vrmod\installer\build_installer.bat
    ```

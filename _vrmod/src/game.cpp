@@ -983,7 +983,7 @@ static void DisablePhysXHardware(bool supported)
 void GameEarlyPatches()
 {
     bool supported = GameIsSupportedBuild();
-    if (supported && g_cfg.singleThreadRender) {
+    if (supported && g_cfg.vrEnabled && g_cfg.singleThreadRender) {
         uint8_t* p = (uint8_t*)addr::kStartRenderThreadTail;
         static const uint8_t expect[] = { 0xA3, 0x44, 0x0C, 0xB1, 0x12, 0xE9 };
         if (memcmp(p, expect, sizeof(expect)) != 0) {
@@ -1000,7 +1000,7 @@ void GameEarlyPatches()
     DisablePhysXHardware(supported);
 }
 
-bool GameSingleThreadRender() { return g_cfg.singleThreadRender && *(volatile int*)0x12B10C44 == 0; }
+bool GameSingleThreadRender() { return g_cfg.vrEnabled && g_cfg.singleThreadRender && *(volatile int*)0x12B10C44 == 0; }
 
 void GameStartPatchThread()
 {

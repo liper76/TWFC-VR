@@ -14,19 +14,39 @@ using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
+#if MP_ONLY
+[assembly: AssemblyTitle("TWFC VR Multiplayer Companion setup")]
+[assembly: AssemblyProduct("Transformers: War for Cybertron Multiplayer Companion")]
+#else
 [assembly: AssemblyTitle("TWFC VR mod setup")]
 [assembly: AssemblyProduct("Transformers: War for Cybertron VR mod")]
+#endif
 [assembly: AssemblyVersion("1.1.0.0")]
 [assembly: AssemblyFileVersion("1.1.0.0")]
 
 static class Setup
 {
-#if STEAM   // TWFC-VR-Setup-Steam.exe: the same installer for the Steam version (always writes steam_appid.txt)
+#if MP_ONLY
+    public const string Version = "1.1.0 Multiplayer";
+    public const bool SteamBuild = false;
+    public const string TargetDirName = "BinariesMP";
+    public const string ShortcutFileName = "Transformers WFC Multiplayer.lnk";
+    public const string ShortcutArgs = "-flat";
+    public const string ShortcutDesc = "Transformers: War for Cybertron Multiplayer (Flatscreen Crossplay)";
+#elif STEAM   // TWFC-VR-Setup-Steam.exe: the same installer for the Steam version (always writes steam_appid.txt)
     public const string Version = "1.1.0 Steam";
     public const bool SteamBuild = true;
+    public const string TargetDirName = "BinariesVR";
+    public const string ShortcutFileName = "Transformers WFC VR.lnk";
+    public const string ShortcutArgs = "";
+    public const string ShortcutDesc = "Transformers: War for Cybertron VR";
 #else
     public const string Version = "1.1.0";
     public const bool SteamBuild = false;
+    public const string TargetDirName = "BinariesVR";
+    public const string ShortcutFileName = "Transformers WFC VR.lnk";
+    public const string ShortcutArgs = "";
+    public const string ShortcutDesc = "Transformers: War for Cybertron VR";
 #endif
     public const string KnownExeMd5 = "69acde90af160650ee5f60fff2f57d50";
 
@@ -93,6 +113,17 @@ static class Setup
     }
     // Resource name -> path relative to the game folder
     static readonly string[,] Payload = {
+#if MP_ONLY
+        { "xinput1_3.dll",           @"BinariesMP\xinput1_3.dll" },
+        { "twfcvr_steam_bridge.exe", @"BinariesMP\steam_bridge\twfcvr_steam_bridge.exe" },
+        { "openxr_loader.dll",       @"BinariesMP\openxr_loader.dll" },
+        { "D3D9.dll",                @"BinariesMP\D3D9.dll" },
+        { "dgVoodoo_mp.conf",        @"BinariesMP\dgVoodoo.conf" },
+        { "launch_mp.bat",           @"Launch Multiplayer.bat" },
+        { "launch_mp.bat",           "\u0417\u0430\u043f\u0443\u0441\u043a \u041c\u0443\u043b\u044c\u0442\u0438\u043f\u043b\u0435\u0435\u0440\u0430.bat" },
+        { "readme_mp_en.txt",        @"Multiplayer - instructions.txt" },
+        { "readme_mp_ru.txt",        "\u041c\u0443\u043b\u044c\u0442\u0438\u043f\u043b\u0435\u0435\u0440 \u2014 \u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0446\u0438\u044f.txt" },
+#else
         { "xinput1_3.dll",           @"BinariesVR\xinput1_3.dll" },
         { "twfcvr_steam_bridge.exe", @"BinariesVR\steam_bridge\twfcvr_steam_bridge.exe" },
         { "openxr_loader.dll",       @"BinariesVR\openxr_loader.dll" },
@@ -105,9 +136,10 @@ static class Setup
         { "controls_en.png",         @"VR controls.png" },
         { "controls_ru.png",         "VR \u0443\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0435.png" },
         { "wfc_cybertron.jpg",       @"BinariesVR\menu_rooms\wfc_cybertron.jpg" },
+#endif
     };
     // Files the mod writes while it runs (removed on uninstall)
-    static readonly string[] RunFiles = { "twfcvr.ini", "twfcvr.log", "twfcvr_2.log", "twfcvr_headset.txt", "twfcvr_servers.txt", "TWFC.exe.noLAA" };
+    static readonly string[] RunFiles = { "twfcvr.ini", "twfcvr.log", "twfcvr_2.log", "twfcvr_headset.log", "twfcvr_headset.txt", "twfcvr_servers.txt", "TWFC.exe.noLAA" };
 
     public static bool Ru;
     public static string T(string en, string ru) { return Ru ? ru : en; }
@@ -248,30 +280,30 @@ static class Setup
 
     public static void Install(string game, bool resetSettings, bool shortcut, Action<string> log)
     {
-        string bin = Path.Combine(game, "Binaries"), vr = Path.Combine(game, "BinariesVR");
-        Directory.CreateDirectory(vr);
+        string bin = Path.Combine(game, "Binaries"), dstDir = Path.Combine(game, TargetDirName);
+        Directory.CreateDirectory(dstDir);
         string srcExe = Path.Combine(bin, "TWFC.exe");
         bool stub = false;
         try { log("Binaries\\TWFC.exe: md5 " + Md5(srcExe) + ", " + ExeInfo(srcExe, out stub)); } catch { }
         foreach (var f in GameFiles(bin)) {
             string src = Path.Combine(bin, f);
             if (!File.Exists(src)) throw new FileNotFoundException(T("Game file not found: ", "\u041d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d \u0444\u0430\u0439\u043b \u0438\u0433\u0440\u044b: ") + src);
-            File.Copy(src, Path.Combine(vr, f), true);
-            log("Binaries\\" + f + " -> BinariesVR");
+            File.Copy(src, Path.Combine(dstDir, f), true);
+            log("Binaries\\" + f + " -> " + TargetDirName);
         }
-        string exe = Path.Combine(vr, "TWFC.exe");
+        string exe = Path.Combine(dstDir, "TWFC.exe");
         string appId = SteamAppId(game);
         if (appId != null) {
-            File.WriteAllText(Path.Combine(vr, "steam_appid.txt"), appId);
-            log(T("Steam version (app " + appId + "): BinariesVR\\steam_appid.txt written - keep Steam running when you play",
-                  "\u0412\u0435\u0440\u0441\u0438\u044f Steam (app " + appId + "): \u0437\u0430\u043f\u0438\u0441\u0430\u043d BinariesVR\\steam_appid.txt - Steam \u0434\u043e\u043b\u0436\u0435\u043d \u0431\u044b\u0442\u044c \u0437\u0430\u043f\u0443\u0449\u0435\u043d \u0432\u043e \u0432\u0440\u0435\u043c\u044f \u0438\u0433\u0440\u044b"));
+            File.WriteAllText(Path.Combine(dstDir, "steam_appid.txt"), appId);
+            log(T("Steam version (app " + appId + "): " + TargetDirName + "\\steam_appid.txt written - keep Steam running when you play",
+                  "\u0412\u0435\u0440\u0441\u0438\u044f Steam (app " + appId + "): \u0437\u0430\u043f\u0438\u0441\u0430\u043d " + TargetDirName + "\\steam_appid.txt - Steam \u0434\u043e\u043b\u0436\u0435\u043d \u0431\u044b\u0442\u044c \u0437\u0430\u043f\u0443\u0449\u0435\u043d \u0432\u043e \u0432\u0440\u0435\u043c\u044f \u0438\u0433\u0440\u044b"));
         }
         if (stub) {   // Steam's DRM wrapper checks the exe: it stays exactly as Steam installed it
             log(T("TWFC.exe has Steam's DRM wrapper: left unchanged (no 4 GB memory flag)",
                   "TWFC.exe \u0432 DRM-\u043e\u0431\u0451\u0440\u0442\u043a\u0435 Steam: \u043e\u0441\u0442\u0430\u0432\u043b\u0435\u043d \u043a\u0430\u043a \u0435\u0441\u0442\u044c (\u0431\u0435\u0437 \u0444\u043b\u0430\u0433\u0430 \u043f\u0430\u043c\u044f\u0442\u0438 4 \u0413\u0411)"));
         } else {
             File.Copy(exe, exe + ".noLAA", true);
-            log(SetLargeAddressAware(exe) ? T("TWFC.exe (VR copy): 4 GB memory flag set", "TWFC.exe (\u043a\u043e\u043f\u0438\u044f \u0434\u043b\u044f VR): \u0432\u043a\u043b\u044e\u0447\u0451\u043d \u0444\u043b\u0430\u0433 \u043f\u0430\u043c\u044f\u0442\u0438 4 \u0413\u0411")
+            log(SetLargeAddressAware(exe) ? T("TWFC.exe (" + TargetDirName + "): 4 GB memory flag set", "TWFC.exe (" + TargetDirName + "): \u0432\u043a\u043b\u044e\u0447\u0451\u043d \u0444\u043b\u0430\u0433 \u043f\u0430\u043c\u044f\u0442\u0438 4 \u0413\u0411")
                                           : T("TWFC.exe: 4 GB memory flag already set", "TWFC.exe: \u0444\u043b\u0430\u0433 \u043f\u0430\u043c\u044f\u0442\u0438 4 \u0413\u0411 \u0443\u0436\u0435 \u0441\u0442\u043e\u0438\u0442"));
         }
         for (int i = 0; i < Payload.GetLength(0); i++) {
@@ -283,67 +315,82 @@ static class Setup
             log(Payload[i, 1]);
         }
         // Multiplayer Steam Spacewar P2P bridge helper folder
-        string bridgeDir = Path.Combine(vr, "steam_bridge");
+        string bridgeDir = Path.Combine(dstDir, "steam_bridge");
         Directory.CreateDirectory(bridgeDir);
         File.WriteAllText(Path.Combine(bridgeDir, "steam_appid.txt"), "480");
         string steamApiSrc = Path.Combine(bin, "Steam_api.dll");
         if (!File.Exists(steamApiSrc)) steamApiSrc = Path.Combine(bin, "steam_api.dll");
         if (File.Exists(steamApiSrc)) {
             File.Copy(steamApiSrc, Path.Combine(bridgeDir, "Steam_api.dll"), true);
-            log(@"BinariesVR\steam_bridge\Steam_api.dll");
+            log(TargetDirName + @"\steam_bridge\Steam_api.dll");
         }
-        string ini = Path.Combine(vr, "twfcvr.ini");
+        string ini = Path.Combine(dstDir, "twfcvr.ini");
         if (File.Exists(ini)) {
             if (resetSettings) {
                 File.Copy(ini, ini + ".bak", true); File.Delete(ini);
-                log(T("Settings reset (old ones: BinariesVR\\twfcvr.ini.bak)", "\u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u0441\u0431\u0440\u043e\u0448\u0435\u043d\u044b (\u0441\u0442\u0430\u0440\u044b\u0435: BinariesVR\\twfcvr.ini.bak)"));
+                log(T("Settings reset (old ones: " + TargetDirName + "\\twfcvr.ini.bak)", "\u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u0441\u0431\u0440\u043e\u0448\u0435\u043d\u044b (\u0441\u0442\u0430\u0440\u044b\u0435: " + TargetDirName + "\\twfcvr.ini.bak)"));
             } else log(T("Your settings (twfcvr.ini) kept", "\u0412\u0430\u0448\u0438 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 (twfcvr.ini) \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u044b"));
         }
-        if (shortcut) { CreateShortcut(ShortcutPath(), exe, vr); log(T("Desktop shortcut created", "\u042f\u0440\u043b\u044b\u043a \u043d\u0430 \u0440\u0430\u0431\u043e\u0447\u0435\u043c \u0441\u0442\u043e\u043b\u0435 \u0441\u043e\u0437\u0434\u0430\u043d")); }
+#if MP_ONLY
+        if (!File.Exists(ini)) {
+            var mpIni = Res("twfcvr_mp.ini");
+            if (mpIni != null) {
+                File.WriteAllBytes(ini, mpIni);
+                log(TargetDirName + @"\twfcvr.ini (Flatscreen Multiplayer defaults)");
+            }
+        }
+#endif
+        if (shortcut) { CreateShortcut(ShortcutPath(), exe, dstDir, ShortcutArgs, ShortcutDesc); log(T("Desktop shortcut created", "\u042f\u0440\u043b\u044b\u043a \u043d\u0430 \u0440\u0430\u0431\u043e\u0447\u0435\u043c \u0441\u0442\u043e\u043b\u0435 \u0441\u043e\u0437\u0434\u0430\u043d")); }
     }
 
     public static void Uninstall(string game, Action<string> log)
     {
-        string vr = Path.Combine(game, "BinariesVR");
+        string dstDir = Path.Combine(game, TargetDirName);
         var names = new List<string>();
-        foreach (var f in GameFiles(Path.Combine(game, "Binaries"))) names.Add(Path.Combine(vr, f));
-        names.Add(Path.Combine(vr, "steam_appid.txt"));
-        foreach (var f in RunFiles) names.Add(Path.Combine(vr, f));
-        names.Add(Path.Combine(vr, "twfcvr.ini.bak"));
+        foreach (var f in GameFiles(Path.Combine(game, "Binaries"))) names.Add(Path.Combine(dstDir, f));
+        names.Add(Path.Combine(dstDir, "steam_appid.txt"));
+        foreach (var f in RunFiles) names.Add(Path.Combine(dstDir, f));
+        names.Add(Path.Combine(dstDir, "twfcvr.ini.bak"));
         for (int i = 0; i < Payload.GetLength(0); i++) names.Add(Path.Combine(game, Payload[i, 1]));
-        string bridgeDir = Path.Combine(vr, "steam_bridge");
+        string bridgeDir = Path.Combine(dstDir, "steam_bridge");
         names.Add(Path.Combine(bridgeDir, "steam_appid.txt"));
         names.Add(Path.Combine(bridgeDir, "Steam_api.dll"));
         names.Add(Path.Combine(bridgeDir, "steam_bridge.log"));
         foreach (var n in names)
             if (File.Exists(n)) { File.Delete(n); log(T("deleted ", "\u0443\u0434\u0430\u043b\u0451\u043d ") + n.Substring(game.Length).TrimStart('\\')); }
-        string roomsDir = Path.Combine(vr, "menu_rooms");
+        string roomsDir = Path.Combine(dstDir, "menu_rooms");
         try { if (Directory.Exists(roomsDir) && Directory.GetFileSystemEntries(roomsDir).Length == 0) Directory.Delete(roomsDir); } catch { }
         try { if (Directory.Exists(bridgeDir) && Directory.GetFileSystemEntries(bridgeDir).Length == 0) Directory.Delete(bridgeDir); } catch { }
-        try { if (Directory.Exists(vr) && Directory.GetFileSystemEntries(vr).Length == 0) Directory.Delete(vr); } catch { }
+        try { if (Directory.Exists(dstDir) && Directory.GetFileSystemEntries(dstDir).Length == 0) Directory.Delete(dstDir); } catch { }
         if (File.Exists(ShortcutPath())) { File.Delete(ShortcutPath()); log(T("Desktop shortcut deleted", "\u042f\u0440\u043b\u044b\u043a \u0443\u0434\u0430\u043b\u0451\u043d")); }
     }
 
     static string ShortcutPath()
     {
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Transformers WFC VR.lnk");
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), ShortcutFileName);
     }
 
-    static void CreateShortcut(string lnk, string target, string workDir)
+    static void CreateShortcut(string lnk, string target, string workDir, string arguments, string description)
     {
         var t = Type.GetTypeFromProgID("WScript.Shell");
         object sh = Activator.CreateInstance(t);
         object sc = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, sh, new object[] { lnk });
         var st = sc.GetType();
         st.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { target });
+        if (!string.IsNullOrEmpty(arguments)) st.InvokeMember("Arguments", BindingFlags.SetProperty, null, sc, new object[] { arguments });
         st.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { workDir });
-        st.InvokeMember("Description", BindingFlags.SetProperty, null, sc, new object[] { "Transformers: War for Cybertron VR" });
+        st.InvokeMember("Description", BindingFlags.SetProperty, null, sc, new object[] { description });
         st.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
     }
 
     public static bool GameRunning()
     {
         try { return Process.GetProcessesByName("TWFC").Length > 0; } catch { return false; }
+    }
+
+    public static bool BridgeRunning()
+    {
+        try { return Process.GetProcessesByName("twfcvr_steam_bridge").Length > 0; } catch { return false; }
     }
 }
 
@@ -357,32 +404,52 @@ class SetupForm : Form
 
     public SetupForm()
     {
+#if MP_ONLY
+        Text = T("TWFC VR Multiplayer Companion setup ", "\u0423\u0441\u0442\u0430\u043d\u043e\u0432\u043a\u0430 \u043c\u0443\u043b\u044c\u0442\u0438\u043f\u043b\u0435\u0435\u0440\u0430 TWFC (\u0434\u043b\u044f \u041f\u041a \u0431\u0435\u0437 VR) ") + Setup.Version;
+        string headerText = "Transformers: War for Cybertron \u2014 " + T("Multiplayer Companion", "\u041c\u0443\u043b\u044c\u0442\u0438\u043f\u043b\u0435\u0435\u0440 (\u0431\u0435\u0437 VR)") + " " + Setup.Version;
+        string infoText = T(
+            "For NON-VR PC players: installs into BinariesMP without touching Binaries or BinariesVR.\n" +
+            "Lets you join/host across all 10 WFC modes (Spacewar 480 / LAN / IP) via F9 and see VR players' IK.\n" +
+            "No VR headset or OpenXR needed. [NOTE: Multiplayer is experimental and has NOT been tested yet.]",
+            "\u0414\u043b\u044f \u0438\u0433\u0440\u043e\u043a\u043e\u0432 \u0411\u0415\u0417 VR-\u0448\u043b\u0435\u043c\u0430: \u0441\u0442\u0430\u0432\u0438\u0442\u0441\u044f \u0432 BinariesMP, \u043d\u0435 \u0442\u0440\u043e\u0433\u0430\u044f Binaries \u0438 BinariesVR.\n" +
+            "\u041f\u043e\u0437\u0432\u043e\u043b\u044f\u0435\u0442 \u0437\u0430\u0445\u043e\u0434\u0438\u0442\u044c \u043d\u0430 VR-\u0441\u0435\u0440\u0432\u0435\u0440\u044b (\u043a\u043b\u0430\u0432\u0438\u0448\u0430 F9) \u0438 \u0432\u0438\u0434\u0435\u0442\u044c \u0434\u0432\u0438\u0436\u0435\u043d\u0438\u044f VR-\u0438\u0433\u0440\u043e\u043a\u043e\u0432. VR-\u0448\u043b\u0435\u043c \u043d\u0435 \u043d\u0443\u0436\u0435\u043d.\n" +
+            "[\u0412\u041d\u0418\u041c\u0410\u041d\u0418\u0415: \u043c\u0443\u043b\u044c\u0442\u0438\u043f\u043b\u0435\u0435\u0440 \u044d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u044b\u0439 \u0438 \u0435\u0449\u0451 \u041d\u0415 \u0442\u0435\u0441\u0442\u0438\u0440\u043e\u0432\u0430\u043b\u0441\u044f.]");
+        string resetText = T("Reset multiplayer settings to defaults (yours stay as twfcvr.ini.bak)",
+            "\u0421\u0431\u0440\u043e\u0441\u0438\u0442\u044c \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u043c\u0443\u043b\u044c\u0442\u0438\u043f\u043b\u0435\u0435\u0440\u0430 (\u0432\u0430\u0448\u0438 \u043e\u0441\u0442\u0430\u043d\u0443\u0442\u0441\u044f \u043a\u0430\u043a twfcvr.ini.bak)");
+        string shortcutText = T("Desktop shortcut \"Transformers WFC Multiplayer\"", "\u042f\u0440\u043b\u044b\u043a \u00abTransformers WFC Multiplayer\u00bb \u043d\u0430 \u0440\u0430\u0431\u043e\u0447\u0435\u043c \u0441\u0442\u043e\u043b\u0435");
+        string removeText = T("Uninstall", "\u0423\u0434\u0430\u043b\u0438\u0442\u044c");
+#else
         Text = T("TWFC VR mod setup ", "\u0423\u0441\u0442\u0430\u043d\u043e\u0432\u043a\u0430 VR-\u043c\u043e\u0434\u0430 TWFC ") + Setup.Version;
-        Font = new Font("Segoe UI", 9f);
-        ClientSize = new Size(620, 430);
-        FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false;
-        StartPosition = FormStartPosition.CenterScreen;
-        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
-
-        var title = new Label { Left = 12, Top = 10, Width = 596, Height = 22, Font = new Font("Segoe UI", 11f, FontStyle.Bold),
-            Text = "Transformers: War for Cybertron \u2014 VR " + T("mod", "\u043c\u043e\u0434") + " " + Setup.Version };
-        var info = new Label { Left = 12, Top = 36, Width = 596, Height = 48, Text = T(
+        string headerText = "Transformers: War for Cybertron \u2014 VR " + T("mod", "\u043c\u043e\u0434") + " " + Setup.Version;
+        string infoText = T(
             "Installs the mod into a BinariesVR folder next to the game's Binaries. The game's own files are not changed:\n" +
             "the normal game still starts as before. You need a PC VR headset with an OpenXR runtime\n" +
             "(SteamVR, Virtual Desktop, Oculus/Meta Link...).",
             "\u041c\u043e\u0434 \u0441\u0442\u0430\u0432\u0438\u0442\u0441\u044f \u0432 \u043f\u0430\u043f\u043a\u0443 BinariesVR \u0440\u044f\u0434\u043e\u043c \u0441 Binaries \u0438\u0433\u0440\u044b. \u0424\u0430\u0439\u043b\u044b \u0441\u0430\u043c\u043e\u0439 \u0438\u0433\u0440\u044b \u043d\u0435 \u043c\u0435\u043d\u044f\u044e\u0442\u0441\u044f:\n" +
             "\u043e\u0431\u044b\u0447\u043d\u0430\u044f \u0438\u0433\u0440\u0430 \u0437\u0430\u043f\u0443\u0441\u043a\u0430\u0435\u0442\u0441\u044f \u043a\u0430\u043a \u0440\u0430\u043d\u044c\u0448\u0435. \u041d\u0443\u0436\u0435\u043d \u041f\u041a VR-\u0448\u043b\u0435\u043c \u0441 OpenXR\n" +
-            "(SteamVR, Virtual Desktop, Oculus/Meta Link...).") };
-        var pl = new Label { Left = 12, Top = 92, Width = 596, Text = T("Game folder (the one with Binaries\\TWFC.exe):", "\u041f\u0430\u043f\u043a\u0430 \u0438\u0433\u0440\u044b (\u0442\u0430, \u0433\u0434\u0435 Binaries\\TWFC.exe):") };
-        path.SetBounds(12, 114, 500, 24);
-        browse.SetBounds(518, 113, 90, 26); browse.Text = T("Browse...", "\u041e\u0431\u0437\u043e\u0440...");
-        reset.SetBounds(12, 146, 596, 22); reset.Text = T("Reset VR settings to the defaults (yours are kept as twfcvr.ini.bak)",
+            "(SteamVR, Virtual Desktop, Oculus/Meta Link...).");
+        string resetText = T("Reset VR settings to the defaults (yours are kept as twfcvr.ini.bak)",
             "\u0421\u0431\u0440\u043e\u0441\u0438\u0442\u044c \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 VR \u043a \u0441\u0442\u0430\u043d\u0434\u0430\u0440\u0442\u043d\u044b\u043c (\u0432\u0430\u0448\u0438 \u043e\u0441\u0442\u0430\u043d\u0443\u0442\u0441\u044f \u043a\u0430\u043a twfcvr.ini.bak)");
-        shortcut.SetBounds(12, 170, 596, 22); shortcut.Text = T("Desktop shortcut \"Transformers WFC VR\"", "\u042f\u0440\u043b\u044b\u043a \u00abTransformers WFC VR\u00bb \u043d\u0430 \u0440\u0430\u0431\u043e\u0447\u0435\u043c \u0441\u0442\u043e\u043b\u0435");
+        string shortcutText = T("Desktop shortcut \"Transformers WFC VR\"", "\u042f\u0440\u043b\u044b\u043a \u00abTransformers WFC VR\u00bb \u043d\u0430 \u0440\u0430\u0431\u043e\u0447\u0435\u043c \u0441\u0442\u043e\u043b\u0435");
+        string removeText = T("Uninstall mod", "\u0423\u0434\u0430\u043b\u0438\u0442\u044c \u043c\u043e\u0434");
+#endif
+        Font = new Font("Segoe UI", 9f);
+        ClientSize = new Size(640, 444);
+        FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen;
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+        var title = new Label { Left = 12, Top = 10, Width = 616, Height = 24, Font = new Font("Segoe UI", 11f, FontStyle.Bold), Text = headerText };
+        var info = new Label { Left = 12, Top = 38, Width = 616, Height = 52, Text = infoText };
+        var pl = new Label { Left = 12, Top = 96, Width = 616, Text = T("Game folder (the one with Binaries\\TWFC.exe):", "\u041f\u0430\u043f\u043a\u0430 \u0438\u0433\u0440\u044b (\u0442\u0430, \u0433\u0434\u0435 Binaries\\TWFC.exe):") };
+        path.SetBounds(12, 118, 520, 24);
+        browse.SetBounds(538, 117, 90, 26); browse.Text = T("Browse...", "\u041e\u0431\u0437\u043e\u0440...");
+        reset.SetBounds(12, 150, 616, 22); reset.Text = resetText;
+        shortcut.SetBounds(12, 174, 616, 22); shortcut.Text = shortcutText;
         shortcut.Checked = true;
-        install.SetBounds(12, 200, 140, 32); install.Text = T("Install", "\u0423\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c");
-        remove.SetBounds(160, 200, 140, 32); remove.Text = T("Uninstall", "\u0423\u0434\u0430\u043b\u0438\u0442\u044c \u043c\u043e\u0434");
-        logBox.SetBounds(12, 242, 596, 176); logBox.Multiline = true; logBox.ReadOnly = true; logBox.ScrollBars = ScrollBars.Vertical;
+        install.SetBounds(12, 204, 150, 32); install.Text = T("Install", "\u0423\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c");
+        remove.SetBounds(170, 204, 150, 32); remove.Text = removeText;
+        logBox.SetBounds(12, 246, 616, 186); logBox.Multiline = true; logBox.ReadOnly = true; logBox.ScrollBars = ScrollBars.Vertical;
         Controls.AddRange(new Control[] { title, info, pl, path, browse, reset, shortcut, install, remove, logBox });
 
         browse.Click += delegate {
@@ -402,8 +469,8 @@ class SetupForm : Form
     {
         bool ok = Setup.IsGameDir(path.Text);
         install.Enabled = ok;
-        remove.Enabled = ok && File.Exists(Path.Combine(path.Text, @"BinariesVR\xinput1_3.dll"));
-        reset.Enabled = ok && File.Exists(Path.Combine(path.Text, @"BinariesVR\twfcvr.ini"));
+        remove.Enabled = ok && File.Exists(Path.Combine(path.Text, Setup.TargetDirName + @"\xinput1_3.dll"));
+        reset.Enabled = ok && File.Exists(Path.Combine(path.Text, Setup.TargetDirName + @"\twfcvr.ini"));
         if (!reset.Enabled) reset.Checked = false;
     }
 
@@ -412,8 +479,8 @@ class SetupForm : Form
     void Run(bool doInstall)
     {
         string game = Path.GetFullPath(path.Text.Trim());
-        if (Setup.GameRunning()) {
-            MessageBox.Show(this, T("Close the game first.", "\u0421\u043d\u0430\u0447\u0430\u043b\u0430 \u0437\u0430\u043a\u0440\u043e\u0439\u0442\u0435 \u0438\u0433\u0440\u0443."), Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        if (Setup.GameRunning() || Setup.BridgeRunning()) {
+            MessageBox.Show(this, T("Close the game (and Steam bridge) first.", "\u0421\u043d\u0430\u0447\u0430\u043b\u0430 \u0437\u0430\u043a\u0440\u043e\u0439\u0442\u0435 \u0438\u0433\u0440\u0443 \u0438 Steam-\u043c\u043e\u0441\u0442."), Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
         if (doInstall) {
@@ -428,13 +495,13 @@ class SetupForm : Form
             if (md5 != Setup.KnownExeMd5 && !isSteam &&
                 MessageBox.Show(this, T("Binaries\\TWFC.exe is not the version the mod was made for (PC, patch with the 2016 exe).\n" +
                     "The mod finds the game's code by its addresses: with another build (Steam...) it starts, but some of it may not work.\n" +
-                    "If so, please send BinariesVR\\twfcvr.log and the install log. Install anyway?",
+                    "If so, please send " + Setup.TargetDirName + "\\twfcvr.log and the install log. Install anyway?",
                     "Binaries\\TWFC.exe \u2014 \u043d\u0435 \u0442\u0430 \u0432\u0435\u0440\u0441\u0438\u044f, \u043f\u043e\u0434 \u043a\u043e\u0442\u043e\u0440\u0443\u044e \u0441\u0434\u0435\u043b\u0430\u043d \u043c\u043e\u0434 (PC, exe 2016 \u0433\u043e\u0434\u0430).\n" +
                     "\u041c\u043e\u0434 \u0438\u0449\u0435\u0442 \u043a\u043e\u0434 \u0438\u0433\u0440\u044b \u043f\u043e \u0430\u0434\u0440\u0435\u0441\u0430\u043c: \u0441 \u0434\u0440\u0443\u0433\u043e\u0439 \u0441\u0431\u043e\u0440\u043a\u043e\u0439 (Steam...) \u043e\u043d \u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0441\u044f, \u043d\u043e \u0447\u0430\u0441\u0442\u044c \u043c\u043e\u0436\u0435\u0442 \u043d\u0435 \u0440\u0430\u0431\u043e\u0442\u0430\u0442\u044c.\n" +
-                    "\u0422\u043e\u0433\u0434\u0430 \u043f\u0440\u0438\u0448\u043b\u0438\u0442\u0435 BinariesVR\\twfcvr.log \u0438 \u043b\u043e\u0433 \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043a\u0438. \u0412\u0441\u0451 \u0440\u0430\u0432\u043d\u043e \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c?"),
+                    "\u0422\u043e\u0433\u0434\u0430 \u043f\u0440\u0438\u0448\u043b\u0438\u0442\u0435 " + Setup.TargetDirName + "\\twfcvr.log \u0438 \u043b\u043e\u0433 \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043a\u0438. \u0412\u0441\u0451 \u0440\u0430\u0432\u043d\u043e \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c?"),
                     Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
-        } else if (MessageBox.Show(this, T("Remove the VR mod (BinariesVR, its settings, the VR launchers and instructions)?\nThe game itself stays.",
-                    "\u0423\u0434\u0430\u043b\u0438\u0442\u044c VR-\u043c\u043e\u0434 (BinariesVR, \u0435\u0433\u043e \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438, \u0437\u0430\u043f\u0443\u0441\u043a VR \u0438 \u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0446\u0438\u0438)?\n\u0421\u0430\u043c\u0430 \u0438\u0433\u0440\u0430 \u043e\u0441\u0442\u0430\u043d\u0435\u0442\u0441\u044f."),
+        } else if (MessageBox.Show(this, T("Remove files from " + Setup.TargetDirName + " and its launchers/instructions?\nThe game itself stays.",
+                    "\u0423\u0434\u0430\u043b\u0438\u0442\u044c \u0444\u0430\u0439\u043b\u044b \u0438\u0437 " + Setup.TargetDirName + ", \u0437\u0430\u043f\u0443\u0441\u043a \u0438 \u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0446\u0438\u0438?\n\u0421\u0430\u043c\u0430 \u0438\u0433\u0440\u0430 \u043e\u0441\u0442\u0430\u043d\u0435\u0442\u0441\u044f."),
                     Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
 
         logBox.Clear();
@@ -443,13 +510,20 @@ class SetupForm : Form
             if (doInstall) {
                 Setup.Install(game, reset.Checked, shortcut.Checked, Log);
                 Log("");
+#if MP_ONLY
+                Log(T("Done. Keep Steam open (for Spacewar P2P) and start \"Launch Multiplayer.bat\" (or Desktop shortcut).",
+                      "\u0413\u043e\u0442\u043e\u0432\u043e. \u0414\u043b\u044f Spacewar P2P \u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0435 Steam \u0438 \u043e\u0442\u043a\u0440\u043e\u0439\u0442\u0435 \u00ab\u0417\u0430\u043f\u0443\u0441\u043a \u041c\u0443\u043b\u044c\u0442\u0438\u043f\u043b\u0435\u0435\u0440\u0430.bat\u00bb (\u0438\u043b\u0438 \u044f\u0440\u043b\u044b\u043a)."));
+                Log(T("Press F9 in the menu or in-game to open the Server Browser & Host panel.",
+                      "\u041d\u0430\u0436\u043c\u0438\u0442\u0435 F9 \u0432 \u043c\u0435\u043d\u044e \u0438\u043b\u0438 \u0438\u0433\u0440\u0435 \u0434\u043b\u044f \u043f\u043e\u0438\u0441\u043a\u0430/\u0441\u043e\u0437\u0434\u0430\u043d\u0438\u044f VR-\u0441\u0435\u0440\u0432\u0435\u0440\u0430."));
+#else
                 Log(T("Done. Start your OpenXR runtime (SteamVR / Virtual Desktop / Link), then \"Launch VR.bat\"",
                       "\u0413\u043e\u0442\u043e\u0432\u043e. \u0417\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0435 OpenXR (SteamVR / Virtual Desktop / Link), \u0437\u0430\u0442\u0435\u043c \u00ab\u0417\u0430\u043f\u0443\u0441\u043a VR.bat\u00bb"));
                 Log(T("or the desktop shortcut. Controls: \"VR controls.png\" and the instructions in the game folder.",
                       "\u0438\u043b\u0438 \u044f\u0440\u043b\u044b\u043a. \u0423\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0435: \u00abVR \u0443\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0435.png\u00bb \u0438 \u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0446\u0438\u044f \u0432 \u043f\u0430\u043f\u043a\u0435 \u0438\u0433\u0440\u044b."));
+#endif
             } else {
                 Setup.Uninstall(game, Log);
-                Log(T("The VR mod is removed.", "VR-\u043c\u043e\u0434 \u0443\u0434\u0430\u043b\u0451\u043d."));
+                Log(T("Removed cleanly.", "\u0423\u0434\u0430\u043b\u0435\u043d\u043e."));
             }
         } catch (UnauthorizedAccessException) {
             Log(T("No permission to write to the game folder.", "\u041d\u0435\u0442 \u043f\u0440\u0430\u0432 \u043d\u0430 \u0437\u0430\u043f\u0438\u0441\u044c \u0432 \u043f\u0430\u043f\u043a\u0443 \u0438\u0433\u0440\u044b."));

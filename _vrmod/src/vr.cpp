@@ -197,6 +197,16 @@ struct Blitter {
         }
         if (tempCtx) ctx->Release();
     }
+
+    void Reset()
+    {
+        SafeRelease(dc);
+        SafeRelease(over);
+        SafeRelease(cb);
+        SafeRelease(smp);
+        SafeRelease(ps);
+        SafeRelease(vs);
+    }
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -817,6 +827,7 @@ static std::atomic<float> g_menuWheelAcc{ 0.0f };
 static std::atomic<int> g_dbgMenuReq{ 0 };        // 1=open, 2=close
 static std::atomic<int> g_dbgMenuTab{ -1 };
 static std::atomic<int> g_dbgNetView{ -1 };       // 0=servers, 1=host, 2=myserver
+static std::atomic<bool> g_flatOverlayOpen{ false };
 static int g_settingTab = 0, g_settingHoverTab = -1;
 static int g_settingSel = 0, g_settingFirst = 0, g_settingHover = -1;
 static bool g_settingHoverClose = false;
@@ -4642,6 +4653,236 @@ static void MeasureTPose(XrTime t, const XrPosef& head)
     VRHaptic(1, g_tposeResult > 0 ? 0.9f : 0.2f, g_tposeResult > 0 ? 0.25f : 0.05f);
 }
 
+struct PanelHit {
+    int hover = -1, hoverTab = -1, srvHover = -1, srvHoverCtrl = -1;
+    bool hoverClose = false, srvHoverJoin = false;
+};
+
+static PanelHit HitTestSettingsPanel(int px, int py, bool isHosting, bool srvMode, bool mySrvMode,
+                                     const NetUiState& netSt, int srvN, int tabN, int visRows, int rowTop, const int* idxs)
+{
+    PanelHit h;
+    if (py >= 10 && py <= 46 && px >= (int)kPanelW - 122 && px <= (int)kPanelW - 20) {
+        h.hoverClose = true;
+    } else if (py >= kMenuTabY && py < kMenuTabY + kMenuTabH && px >= 20 && px < (int)kPanelW - 20) {
+        int tw = ((int)kPanelW - 40) / kMenuTabCount;
+        int ti = (px - 20) / tw;
+        if (ti >= 0 && ti < kMenuTabCount) h.hoverTab = ti;
+    } else if (g_settingTab == kVRMenuNetTab && py >= kNetSubY && py <= kNetSubY + kNetSubH) {
+        if (isHosting) {
+            if (px >= 20 && px <= 146) h.srvHoverCtrl = 0;
+            else if (px >= 150 && px <= 246) h.srvHoverCtrl = 1;
+            else if (px >= 250 && px <= 356) h.srvHoverCtrl = 18;
+            else if (srvMode) {
+                if (px >= 364 && px <= 408) h.srvHoverCtrl = 2;
+                else if (px >= 412 && px <= 474) h.srvHoverCtrl = 3;
+                else if (px >= 478 && px <= 524) h.srvHoverCtrl = 4;
+                else if (px >= 528 && px <= 572) h.srvHoverCtrl = 5;
+                else if (px >= 578 && px <= 740) h.srvHoverCtrl = 6;
+            }
+        } else {
+            if (px >= 20 && px <= 186) h.srvHoverCtrl = 0;
+            else if (px >= 192 && px <= 346) h.srvHoverCtrl = 1;
+            else if (srvMode) {
+                if (px >= 362 && px <= 414) h.srvHoverCtrl = 2;
+                else if (px >= 418 && px <= 484) h.srvHoverCtrl = 3;
+                else if (px >= 488 && px <= 540) h.srvHoverCtrl = 4;
+                else if (px >= 544 && px <= 590) h.srvHoverCtrl = 5;
+                else if (px >= 600 && px <= 740) h.srvHoverCtrl = 6;
+            }
+        }
+    } else if (mySrvMode) {
+        if (py >= 228 && py <= 274) {
+            if (px >= 340 && px <= 388) h.srvHoverCtrl = 11;
+            else if (px >= 686 && px <= 734) h.srvHoverCtrl = 12;
+            else if (px >= 20 && px <= 734) h.hover = 0;
+        } else if (py >= 284 && py <= 330) {
+            if (px >= 340 && px <= 388) h.srvHoverCtrl = 13;
+            else if (px >= 686 && px <= 734) h.srvHoverCtrl = 14;
+            else if (px >= 20 && px <= 734) h.hover = 1;
+        } else if (py >= 346 && py <= 396) {
+            if (px >= 20 && px <= 366) { h.srvHoverCtrl = 15; h.hover = 2; }
+            else if (px >= 376 && px <= 554) { h.srvHoverCtrl = 16; h.hover = 3; }
+            else if (px >= 564 && px <= 740) { h.srvHoverCtrl = 17; h.hover = 4; }
+        }
+    } else if (srvMode) {
+        if (py >= kSrvTop && py < kSrvTop + kSrvVisRows * kSrvRowH && px >= 20 && px <= 734) {
+            int r = (py - kSrvTop) / kSrvRowH;
+            if (r >= 0 && r < kSrvVisRows && g_srvFirst + r < srvN) {
+                h.srvHover = g_srvFirst + r;
+                h.srvHoverJoin = (px >= 640 && px <= 728);
+            }
+        } else if (srvN == 0 && !netSt.busy && py >= 326 && py <= 364 && px >= 250 && px <= 510) {
+            h.srvHoverCtrl = 10;
+        } else if (py >= 448 && py <= 480) {
+            if (px >= 468 && px <= 510) h.srvHoverCtrl = 7;
+            else if (px >= 590 && px <= 632) h.srvHoverCtrl = 8;
+            else if (px >= 640 && px <= 740) h.srvHoverCtrl = 9;
+        }
+    } else if (py >= rowTop && py < rowTop + visRows * kMenuRowH && px >= 16 && px <= (int)kPanelW - 16) {
+        int row = (py - rowTop) / kMenuRowH;
+        if (row >= 0 && row < visRows && g_settingFirst + row < tabN &&
+            (mySrvMode || !IsHeader(kSettings[idxs[g_settingFirst + row]])))
+            h.hover = g_settingFirst + row;
+    }
+    return h;
+}
+
+static void ApplyPanelHoverState(const PanelHit& h, bool pointerValid, bool wasValid, int ptrH, bool haptics)
+{
+    if (haptics && ((h.hoverTab >= 0 && h.hoverTab != g_settingHoverTab) || (h.hoverClose && !g_settingHoverClose) ||
+        (h.hover >= 0 && h.hover != g_settingHover) || (h.srvHover >= 0 && h.srvHover != g_srvHover) ||
+        (h.srvHoverCtrl >= 0 && h.srvHoverCtrl != g_srvHoverCtrl)))
+        VRHaptic(ptrH, 0.14f, 0.015f);
+    if (h.hover != g_settingHover || h.hoverTab != g_settingHoverTab || h.hoverClose != g_settingHoverClose ||
+        h.srvHover != g_srvHover || h.srvHoverJoin != g_srvHoverJoin || h.srvHoverCtrl != g_srvHoverCtrl || pointerValid || wasValid) {
+        g_settingHover = h.hover;
+        g_settingHoverTab = h.hoverTab;
+        g_settingHoverClose = h.hoverClose;
+        g_srvHover = h.srvHover;
+        g_srvHoverJoin = h.srvHoverJoin;
+        g_srvHoverCtrl = h.srvHoverCtrl;
+        g_setup.dirty = true;
+    }
+}
+
+// Handles a primary click (VR trigger or flatscreen LMB) against the settings / ONLINE panel.
+// Sets outCloseMenu = true when the menu should close immediately (Exit, Join, Direct IP).
+static bool ApplyPanelClick(const PanelHit& h, int px, bool isHosting, bool srvMode, bool mySrvMode,
+                            const std::vector<NetServerEntry>& srvs, int tabN, const int* idxs,
+                            DWORD now, int ptrH, bool vrFeedback, bool& outCloseMenu)
+{
+    outCloseMenu = false;
+    const int srvN = (int)srvs.size();
+    if (h.hoverClose) {
+        outCloseMenu = true;
+        return true;
+    } else if (h.hoverTab >= 0 && h.hoverTab < kMenuTabCount) {
+        g_settingTab = h.hoverTab;
+        int tIdxs[kSettingCount];
+        g_settingSel = SelSkip(tIdxs, TabItems(g_settingTab, tIdxs), 0, 1);
+        g_settingFirst = 0;
+        MaybeAutoRefreshServers(now);
+        g_setup.dirty = true;
+        if (vrFeedback) { VRHaptic(ptrH, 0.30f, 0.03f); VRSound(kSndTake); }
+        return true;
+    } else if (g_settingTab == kVRMenuNetTab && h.srvHoverCtrl >= 0) {
+        if (h.srvHoverCtrl == 0) { g_netView = 0; MaybeAutoRefreshServers(now); }
+        else if (h.srvHoverCtrl == 1 || h.srvHoverCtrl == 10) { g_netView = 1; g_settingSel = 0; g_settingFirst = 0; }
+        else if (h.srvHoverCtrl == 18 && isHosting) { g_netView = 2; g_settingSel = 0; g_settingFirst = 0; }
+        else if (h.srvHoverCtrl == 11 || h.srvHoverCtrl == 12) { NetUiStepMode(h.srvHoverCtrl == 12 ? 1 : -1); g_settingSel = 0; }
+        else if (h.srvHoverCtrl == 13 || h.srvHoverCtrl == 14) { NetUiStepMap(h.srvHoverCtrl == 14 ? 1 : -1); g_settingSel = 1; }
+        else if (h.srvHoverCtrl == 15) {
+            NetUiUpdateServer(); g_settingSel = 2;
+            g_settingNote = L"\x0421\x0435\x0440\x0432\x0435\x0440 \x043E\x0431\x043D\x043E\x0432\x043B\x0451\x043D (\x0440\x0435\x0436\x0438\x043C/\x043A\x0430\x0440\x0442\x0430 \x043F\x0440\x0438\x043C\x0435\x043D\x0435\x043D\x044B)";
+            g_settingNoteEn = L"Server updated (mode & map applied)";
+            g_settingNoteAt = now;
+        } else if (h.srvHoverCtrl == 16) { NetUiInvite(); g_settingSel = 3; }
+        else if (h.srvHoverCtrl == 17) { NetUiLeave(); g_netView = 0; g_settingSel = 0; }
+        else if (h.srvHoverCtrl >= 2 && h.srvHoverCtrl <= 5) { NetUiSetServerFilter(h.srvHoverCtrl - 2); g_srvSel = 0; g_srvFirst = 0; }
+        else if (h.srvHoverCtrl == 6) { g_lastSrvRefreshAt = now; NetUiRefreshServers(); }
+        else if (h.srvHoverCtrl == 7) { g_srvFirst = std::max(0, g_srvFirst - kSrvVisRows); }
+        else if (h.srvHoverCtrl == 8) { g_srvFirst = std::min(std::max(0, srvN - kSrvVisRows), g_srvFirst + kSrvVisRows); }
+        else if (h.srvHoverCtrl == 9 && srvMode && g_srvSel >= 0 && g_srvSel < srvN) {
+            if (NetUiConnectServer(srvs[g_srvSel].id)) {
+                if (vrFeedback) VRHaptic(ptrH, 0.5f, 0.06f);
+                outCloseMenu = true;
+                return true;
+            }
+        }
+        g_setup.dirty = true;
+        if (vrFeedback) VRHaptic(ptrH, 0.30f, 0.03f);
+        return true;
+    } else if (srvMode && h.srvHover >= 0 && h.srvHover < srvN) {
+        if (h.srvHoverJoin || h.srvHover == g_srvSel) {
+            g_srvSel = h.srvHover;
+            if (NetUiConnectServer(srvs[h.srvHover].id)) {
+                if (vrFeedback) VRHaptic(ptrH, 0.5f, 0.06f);
+                outCloseMenu = true;
+                return true;
+            }
+        } else {
+            g_srvSel = h.srvHover;
+        }
+        g_setup.dirty = true;
+        if (vrFeedback) VRHaptic(ptrH, 0.25f, 0.025f);
+        return true;
+    } else if (mySrvMode && h.hover >= 0) {
+        g_settingSel = h.hover;
+        if (h.hover == 0) NetUiStepMode(1);
+        else if (h.hover == 1) NetUiStepMap(1);
+        g_setup.dirty = true;
+        return true;
+    } else if (!srvMode && !mySrvMode && h.hover >= 0 && h.hover < tabN && !IsHeader(kSettings[idxs[h.hover]])) {
+        g_settingSel = h.hover;
+        int gi = idxs[h.hover];
+        const SettingItem& it = kSettings[gi];
+        if (!it.sec || IsSwitch(it) || px >= kMenuValueX) {
+            if (!vrFeedback && (!wcscmp(it.key, L"@net_direct") || !wcscmp(it.key, L"@exit"))) {
+                if (!wcscmp(it.key, L"@net_direct")) NetUiDirectJoin();
+                outCloseMenu = true;
+                return true;
+            }
+            SettingChange(gi, px < kMenuValueX + 95 ? -1 : 1);
+        } else {
+            g_setup.dirty = true;
+        }
+        return true;
+    }
+    return false;
+}
+
+static void UpdateSettingsFlatPointer(DWORD now, bool ptrIn, float u, float v, bool lbtn)
+{
+    if (!g_settingsLoaded || g_settingsWho != IKCharacter()) LoadSettings();
+    if (g_settingNote && (int)(now - g_settingNoteAt) > 4000) { g_settingNote = g_settingNoteEn = nullptr; g_setup.dirty = true; }
+    static bool s_lbtnWas = true;
+
+    const bool isHosting = NetIsHostingServer();
+    if (g_settingTab == kVRMenuNetTab && g_netView == 2 && !isHosting) g_netView = 0;
+    const bool srvMode = (g_settingTab == kVRMenuNetTab && g_netView == 0);
+    const bool mySrvMode = (g_settingTab == kVRMenuNetTab && g_netView == 2);
+    const int rowTop = (g_settingTab == kVRMenuNetTab) ? kNetHostTop : kMenuTop;
+    const int visRows = mySrvMode ? 5 : (g_settingTab == kVRMenuNetTab) ? kNetHostRows : kMenuRows;
+
+    int idxs[kSettingCount];
+    int tabN = mySrvMode ? 5 : TabItems(g_settingTab, idxs);
+    if (g_settingSel >= tabN) g_settingSel = std::max(0, tabN - 1);
+    if (!mySrvMode) g_settingSel = SelSkip(idxs, tabN, g_settingSel, 1);
+    if (g_settingFirst > std::max(0, tabN - visRows)) g_settingFirst = std::max(0, tabN - visRows);
+
+    NetUiState netSt;
+    std::vector<NetServerEntry> srvs;
+    int srvN = 0;
+    if (srvMode) {
+        netSt = NetGetUiState();
+        srvs = FilterNetServers(netSt);
+        srvN = (int)srvs.size();
+        if (g_srvSel >= srvN) g_srvSel = std::max(0, srvN - 1);
+        if (g_srvFirst > std::max(0, srvN - kSrvVisRows)) g_srvFirst = std::max(0, srvN - kSrvVisRows);
+    }
+
+    bool was = g_pointer.valid;
+    g_pointer.valid = ptrIn;
+    g_pointer.u = std::min(std::max(u, 0.0f), 1.0f);
+    g_pointer.v = std::min(std::max(v, 0.0f), 1.0f);
+
+    int px = (int)(g_pointer.u * kPanelW), py = (int)(g_pointer.v * kPanelH);
+    PanelHit hit = ptrIn ? HitTestSettingsPanel(px, py, isHosting, srvMode, mySrvMode, netSt, srvN, tabN, visRows, rowTop, idxs) : PanelHit{};
+    ApplyPanelHoverState(hit, ptrIn, was, 1, false);
+
+    if (lbtn && !s_lbtnWas && ptrIn) {
+        bool closeMenu = false;
+        ApplyPanelClick(hit, px, isHosting, srvMode, mySrvMode, srvs, tabN, idxs, now, 1, false, closeMenu);
+        if (closeMenu) {
+            g_setup.active = false;
+            g_flatOverlayOpen = false;
+            g_pointer.valid = false;
+        }
+    }
+    s_lbtnWas = lbtn;
+}
+
 static void UpdateSettingsPage(XrTime t, const XrPosef& head, DWORD now)
 {
     if (!g_settingsLoaded || g_settingsWho != IKCharacter()) LoadSettings();
@@ -4712,88 +4953,10 @@ static void UpdateSettingsPage(XrTime t, const XrPosef& head, DWORD now)
         g_pointer = pHit;
     }
 
-    int hover = -1, hoverTab = -1, srvHover = -1, srvHoverCtrl = -1;
-    bool hoverClose = false, srvHoverJoin = false;
-    if (g_pointer.valid) {
-        int px = (int)(g_pointer.u * kPanelW), py = (int)(g_pointer.v * kPanelH);
-        if (py >= 10 && py <= 46 && px >= (int)kPanelW - 122 && px <= (int)kPanelW - 20) {
-            hoverClose = true;
-        } else if (py >= kMenuTabY && py < kMenuTabY + kMenuTabH && px >= 20 && px < (int)kPanelW - 20) {
-            int tw = ((int)kPanelW - 40) / kMenuTabCount;
-            int ti = (px - 20) / tw;
-            if (ti >= 0 && ti < kMenuTabCount) hoverTab = ti;
-        } else if (g_settingTab == kVRMenuNetTab && py >= kNetSubY && py <= kNetSubY + kNetSubH) {
-            if (isHosting) {
-                if (px >= 20 && px <= 146) srvHoverCtrl = 0;
-                else if (px >= 150 && px <= 246) srvHoverCtrl = 1;
-                else if (px >= 250 && px <= 356) srvHoverCtrl = 18;
-                else if (srvMode) {
-                    if (px >= 364 && px <= 408) srvHoverCtrl = 2;
-                    else if (px >= 412 && px <= 474) srvHoverCtrl = 3;
-                    else if (px >= 478 && px <= 524) srvHoverCtrl = 4;
-                    else if (px >= 528 && px <= 572) srvHoverCtrl = 5;
-                    else if (px >= 578 && px <= 740) srvHoverCtrl = 6;
-                }
-            } else {
-                if (px >= 20 && px <= 186) srvHoverCtrl = 0;
-                else if (px >= 192 && px <= 346) srvHoverCtrl = 1;
-                else if (srvMode) {
-                    if (px >= 362 && px <= 414) srvHoverCtrl = 2;
-                    else if (px >= 418 && px <= 484) srvHoverCtrl = 3;
-                    else if (px >= 488 && px <= 540) srvHoverCtrl = 4;
-                    else if (px >= 544 && px <= 590) srvHoverCtrl = 5;
-                    else if (px >= 600 && px <= 740) srvHoverCtrl = 6;
-                }
-            }
-        } else if (mySrvMode) {
-            if (py >= 228 && py <= 274) {
-                if (px >= 340 && px <= 388) srvHoverCtrl = 11;
-                else if (px >= 686 && px <= 734) srvHoverCtrl = 12;
-                else if (px >= 20 && px <= 734) hover = 0;
-            } else if (py >= 284 && py <= 330) {
-                if (px >= 340 && px <= 388) srvHoverCtrl = 13;
-                else if (px >= 686 && px <= 734) srvHoverCtrl = 14;
-                else if (px >= 20 && px <= 734) hover = 1;
-            } else if (py >= 346 && py <= 396) {
-                if (px >= 20 && px <= 366) { srvHoverCtrl = 15; hover = 2; }
-                else if (px >= 376 && px <= 554) { srvHoverCtrl = 16; hover = 3; }
-                else if (px >= 564 && px <= 740) { srvHoverCtrl = 17; hover = 4; }
-            }
-        } else if (srvMode) {
-            if (py >= kSrvTop && py < kSrvTop + kSrvVisRows * kSrvRowH && px >= 20 && px <= 734) {
-                int r = (py - kSrvTop) / kSrvRowH;
-                if (r >= 0 && r < kSrvVisRows && g_srvFirst + r < srvN) {
-                    srvHover = g_srvFirst + r;
-                    srvHoverJoin = (px >= 640 && px <= 728);
-                }
-            } else if (srvN == 0 && !netSt.busy && py >= 326 && py <= 364 && px >= 250 && px <= 510) {
-                srvHoverCtrl = 10;
-            } else if (py >= 448 && py <= 480) {
-                if (px >= 468 && px <= 510) srvHoverCtrl = 7;
-                else if (px >= 590 && px <= 632) srvHoverCtrl = 8;
-                else if (px >= 640 && px <= 740) srvHoverCtrl = 9;
-            }
-        } else if (py >= rowTop && py < rowTop + visRows * kMenuRowH && px >= 16 && px <= (int)kPanelW - 16) {
-            int row = (py - rowTop) / kMenuRowH;
-            if (row >= 0 && row < visRows && g_settingFirst + row < tabN &&
-                (mySrvMode || !IsHeader(kSettings[idxs[g_settingFirst + row]])))
-                hover = g_settingFirst + row;
-        }
-    }
-    if ((hoverTab >= 0 && hoverTab != g_settingHoverTab) || (hoverClose && !g_settingHoverClose) ||
-        (hover >= 0 && hover != g_settingHover) || (srvHover >= 0 && srvHover != g_srvHover) ||
-        (srvHoverCtrl >= 0 && srvHoverCtrl != g_srvHoverCtrl))
-        VRHaptic(ptrH, 0.14f, 0.015f);
-    if (hover != g_settingHover || hoverTab != g_settingHoverTab || hoverClose != g_settingHoverClose ||
-        srvHover != g_srvHover || srvHoverJoin != g_srvHoverJoin || srvHoverCtrl != g_srvHoverCtrl || g_pointer.valid || was) {
-        g_settingHover = hover;
-        g_settingHoverTab = hoverTab;
-        g_settingHoverClose = hoverClose;
-        g_srvHover = srvHover;
-        g_srvHoverJoin = srvHoverJoin;
-        g_srvHoverCtrl = srvHoverCtrl;
-        g_setup.dirty = true;
-    }
+    int px = g_pointer.valid ? (int)(g_pointer.u * kPanelW) : -1;
+    int py = g_pointer.valid ? (int)(g_pointer.v * kPanelH) : -1;
+    PanelHit hit = g_pointer.valid ? HitTestSettingsPanel(px, py, isHosting, srvMode, mySrvMode, netSt, srvN, tabN, visRows, rowTop, idxs) : PanelHit{};
+    ApplyPanelHoverState(hit, g_pointer.valid, was, ptrH, true);
 
     bool trig = GetFloat(xr.trigger[ptrH]) > 0.7f || GetFloat(xr.trigger[ptrH ^ 1]) > 0.7f;
     bool bBtnNow = GetBool(xr.btn[kB]);
@@ -4811,63 +4974,13 @@ static void UpdateSettingsPage(XrTime t, const XrPosef& head, DWORD now)
         }
         return;
     }
-    if (trig && !triggerWas) {
-        if (hoverClose) {
+    if (trig && !triggerWas && g_pointer.valid) {
+        bool closeMenu = false;
+        ApplyPanelClick(hit, px, isHosting, srvMode, mySrvMode, srvs, tabN, idxs, now, ptrH, true, closeMenu);
+        if (closeMenu) {
             SetupToggle();
             triggerWas = trig;
             return;
-        } else if (hoverTab >= 0 && hoverTab < kMenuTabCount) {
-            g_settingTab = hoverTab;
-            int tIdxs[kSettingCount];
-            g_settingSel = SelSkip(tIdxs, TabItems(g_settingTab, tIdxs), 0, 1);
-            g_settingFirst = 0;
-            MaybeAutoRefreshServers(now);
-            g_setup.dirty = true;
-            VRHaptic(ptrH, 0.30f, 0.03f);
-            VRSound(kSndTake);
-        } else if (g_settingTab == kVRMenuNetTab && srvHoverCtrl >= 0) {
-            if (srvHoverCtrl == 0) { g_netView = 0; MaybeAutoRefreshServers(now); }
-            else if (srvHoverCtrl == 1 || srvHoverCtrl == 10) { g_netView = 1; g_settingSel = 0; g_settingFirst = 0; }
-            else if (srvHoverCtrl == 18 && isHosting) { g_netView = 2; g_settingSel = 0; g_settingFirst = 0; }
-            else if (srvHoverCtrl == 11 || srvHoverCtrl == 12) { NetUiStepMode(srvHoverCtrl == 12 ? 1 : -1); g_settingSel = 0; }
-            else if (srvHoverCtrl == 13 || srvHoverCtrl == 14) { NetUiStepMap(srvHoverCtrl == 14 ? 1 : -1); g_settingSel = 1; }
-            else if (srvHoverCtrl == 15) {
-                NetUiUpdateServer(); g_settingSel = 2;
-                g_settingNote = L"\x0421\x0435\x0440\x0432\x0435\x0440 \x043E\x0431\x043D\x043E\x0432\x043B\x0451\x043D (\x0440\x0435\x0436\x0438\x043C/\x043A\x0430\x0440\x0442\x0430 \x043F\x0440\x0438\x043C\x0435\x043D\x0435\x043D\x044B)";
-                g_settingNoteEn = L"Server updated (mode & map applied)";
-                g_settingNoteAt = now;
-            } else if (srvHoverCtrl == 16) { NetUiInvite(); g_settingSel = 3; }
-            else if (srvHoverCtrl == 17) { NetUiLeave(); g_netView = 0; g_settingSel = 0; }
-            else if (srvHoverCtrl >= 2 && srvHoverCtrl <= 5) { NetUiSetServerFilter(srvHoverCtrl - 2); g_srvSel = 0; g_srvFirst = 0; }
-            else if (srvHoverCtrl == 6) { g_lastSrvRefreshAt = now; NetUiRefreshServers(); }
-            else if (srvHoverCtrl == 7) { g_srvFirst = std::max(0, g_srvFirst - kSrvVisRows); }
-            else if (srvHoverCtrl == 8) { g_srvFirst = std::min(std::max(0, srvN - kSrvVisRows), g_srvFirst + kSrvVisRows); }
-            else if (srvHoverCtrl == 9 && srvMode && g_srvSel >= 0 && g_srvSel < srvN) {
-                if (NetUiConnectServer(srvs[g_srvSel].id)) { VRHaptic(ptrH, 0.5f, 0.06f); SetupToggle(); triggerWas = trig; return; }
-            }
-            g_setup.dirty = true;
-            VRHaptic(ptrH, 0.30f, 0.03f);
-        } else if (srvMode && srvHover >= 0 && srvHover < srvN) {
-            if (srvHoverJoin || srvHover == g_srvSel) {
-                g_srvSel = srvHover;
-                if (NetUiConnectServer(srvs[srvHover].id)) { VRHaptic(ptrH, 0.5f, 0.06f); SetupToggle(); triggerWas = trig; return; }
-            } else {
-                g_srvSel = srvHover;
-            }
-            g_setup.dirty = true;
-            VRHaptic(ptrH, 0.25f, 0.025f);
-        } else if (mySrvMode && hover >= 0) {
-            g_settingSel = hover;
-            if (hover == 0) NetUiStepMode(1);
-            else if (hover == 1) NetUiStepMap(1);
-            g_setup.dirty = true;
-        } else if (!srvMode && !mySrvMode && hover >= 0 && hover < tabN && !IsHeader(kSettings[idxs[hover]])) {
-            g_settingSel = hover;
-            int gi = idxs[hover];
-            const SettingItem& it = kSettings[gi];
-            int x = (int)(g_pointer.u * kPanelW);
-            if (!it.sec || IsSwitch(it) || x >= kMenuValueX) SettingChange(gi, x < kMenuValueX + 95 ? -1 : 1);
-            else g_setup.dirty = true;
         }
     }
     triggerWas = trig;
@@ -4896,7 +5009,7 @@ static void UpdateSettingsPage(XrTime t, const XrPosef& head, DWORD now)
     }
     aWas = a;
     if (!g_setup.active) return;
-    if (GetFloat(xr.trigger[0]) > 0.8f && GetFloat(xr.trigger[1]) > 0.8f && hover < 0 && hoverTab < 0 && !hoverClose && srvHover < 0 && srvHoverCtrl < 0) {
+    if (GetFloat(xr.trigger[0]) > 0.8f && GetFloat(xr.trigger[1]) > 0.8f && hit.hover < 0 && hit.hoverTab < 0 && !hit.hoverClose && hit.srvHover < 0 && hit.srvHoverCtrl < 0) {
         MeasureTPose(t, head); g_setup.dirty = true; triggerWas = true;
     }
 
@@ -4952,10 +5065,8 @@ static void UpdateSettingsPage(XrTime t, const XrPosef& head, DWORD now)
 // Cybertronian chamfered holographic VR settings & weapon setup panel (760x540).
 static Chain g_panelChain;
 
-static bool DrawPanel()
+static bool RenderPanelPixels(std::vector<uint32_t>& px, bool rgba)
 {
-    if (!g_panelChain.sc && !CreateChain(g_panelChain, kPanelW, kPanelH)) return false;
-    static std::vector<uint32_t> px;
     static uint32_t s_lastNetVer = 0;
     uint32_t curNetVer = NetUiVersion();
     if (g_page == 1 && g_settingTab == kVRMenuNetTab && curNetVer != s_lastNetVer) { s_lastNetVer = curNetVer; g_setup.dirty = true; }
@@ -5371,8 +5482,11 @@ static bool DrawPanel()
             }
             SetTextColor(dc, RGB(110, 170, 195));
             RECT rh = { 24, y + 26, W - 24, y + 50 };
-            DrawTextW(dc, Tr(L"\x041B\x0443\x0447 \x043B\x044E\x0431\x043E\x0439 \x0440\x0443\x043A\x0438 + \x043A\x0443\x0440\x043E\x043A  \x00B7  \x0421\x0442\x0438\x043A\x0438: \x0432\x044B\x0431\x043E\x0440/\x0432\x043A\x043B\x0430\x0434\x043A\x0438  \x00B7  B / \x041C\x0435\x043D\x044E \x2014 \x0437\x0430\x043A\x0440\x044B\x0442\x044C",
-                             L"Either hand laser + trigger  \x00B7  Sticks: select/tabs  \x00B7  B / Menu \x2014 close"),
+            DrawTextW(dc, xr.running
+                      ? Tr(L"\x041B\x0443\x0447 \x043B\x044E\x0431\x043E\x0439 \x0440\x0443\x043A\x0438 + \x043A\x0443\x0440\x043E\x043A  \x00B7  \x0421\x0442\x0438\x043A\x0438: \x0432\x044B\x0431\x043E\x0440/\x0432\x043A\x043B\x0430\x0434\x043A\x0438  \x00B7  B / \x041C\x0435\x043D\x044E \x2014 \x0437\x0430\x043A\x0440\x044B\x0442\x044C",
+                           L"Either hand laser + trigger  \x00B7  Sticks: select/tabs  \x00B7  B / Menu \x2014 close")
+                      : Tr(L"\x041C\x044B\x0448\x044C + \x043A\x043B\x0438\x043A  \x00B7  F9 / Esc \x2014 \x0437\x0430\x043A\x0440\x044B\x0442\x044C",
+                           L"Mouse + click  \x00B7  F9 / Esc \x2014 close"),
                       -1, &rh, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
             if (g_pointer.valid) {
@@ -5428,7 +5542,6 @@ static bool DrawPanel()
 
         GdiFlush();
         const uint32_t* src = (const uint32_t*)bits;
-        bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
         px.assign((size_t)W * H, 0);
         const float a = 0.93f;
         for (int yy = 0; yy < H; yy++) {
@@ -5446,6 +5559,15 @@ static bool DrawPanel()
         SelectObject(dc, oldBmp); DeleteObject(bmp); DeleteDC(dc);
         g_setup.dirty = false;
     }
+    return !px.empty();
+}
+
+static bool DrawPanel()
+{
+    if (!g_panelChain.sc && !CreateChain(g_panelChain, kPanelW, kPanelH)) return false;
+    static std::vector<uint32_t> px;
+    bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (!RenderPanelPixels(px, rgba)) return false;
     uint32_t idx = 0;
     XrSwapchainImageAcquireInfo ai = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
     XrSwapchainImageWaitInfo wi = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
@@ -6211,6 +6333,7 @@ static bool g_eyeHave[2];
 
 bool VRIsRunning() { return xr.running; }
 bool VRIsRunningOrFake() { return xr.running || g_cfg.fakeHmd; }
+bool VRFlatOverlayOpen() { return g_flatOverlayOpen.load(std::memory_order_relaxed); }
 
 // Debug: synthetic head pose (no headset needed) to verify the camera path. Yaw/pitch come from the
 // debug script ("fakehead <yawDeg> <pitchDeg>").
@@ -8004,10 +8127,155 @@ static void PresentStereo(ID3D11Texture2D* bb, const EyeFrame& f)
                haveRay ? (XrCompositionLayerBaseHeader*)&ray : nullptr });
 }
 
+static void FlatOverlayPresent(IDXGISwapChain* sc)
+{
+    static ID3D11Device* fDev = nullptr;
+    static Blitter fBlit;
+    static ID3D11Texture2D* fSetTex = nullptr;
+    static ID3D11ShaderResourceView* fSetSrv = nullptr;
+    static ID3D11Texture2D* fHintTex = nullptr;
+    static ID3D11ShaderResourceView* fHintSrv = nullptr;
+    static bool s_f9Was = false, s_escWas = false, s_hintReady = false;
+    static int s_hintLang = -1;
+
+    ID3D11Texture2D* bb = nullptr;
+    if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb)) || !bb) return;
+    ID3D11Device* dev = nullptr;
+    if (FAILED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&dev)) || !dev) { bb->Release(); return; }
+    if (fDev != dev) {
+        SafeRelease(fSetSrv); SafeRelease(fSetTex);
+        SafeRelease(fHintSrv); SafeRelease(fHintTex);
+        s_hintReady = false;
+        s_hintLang = -1;
+        fBlit.Reset();
+        fBlit.Init(dev);
+        fDev = dev;
+    }
+    ID3D11DeviceContext* imm = nullptr;
+    dev->GetImmediateContext(&imm);
+    D3D11_TEXTURE2D_DESC bd = {};
+    bb->GetDesc(&bd);
+    DXGI_SWAP_CHAIN_DESC sd = {};
+    sc->GetDesc(&sd);
+
+    DWORD now = GetTickCount();
+    const bool fg = FocusIsRealForeground();
+    bool f9 = fg && (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+    bool esc = fg && (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+
+    if (f9 && !s_f9Was && !g_setup.active) {
+        LoadSettings();
+        g_page = 1;
+        g_settingTab = kVRMenuNetTab;
+        g_netView = NetIsHostingServer() ? 2 : 0;
+        g_setup.active = true;
+        g_setup.at = now;
+        g_setup.dirty = true;
+        g_flatOverlayOpen = true;
+        MaybeAutoRefreshServers(now);
+    } else if (((f9 && !s_f9Was) || (esc && !s_escWas)) && g_setup.active) {
+        g_setup.active = false;
+        g_pointer.valid = false;
+        g_flatOverlayOpen = false;
+    }
+    s_f9Was = f9;
+    s_escWas = esc;
+
+    ID3D11RenderTargetView* rtv = nullptr;
+    if (imm && fBlit.ps && SUCCEEDED(dev->CreateRenderTargetView(bb, nullptr, &rtv)) && rtv && bd.Width > 64 && bd.Height > 64) {
+        const bool isLinear = (bd.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || bd.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+
+        if (g_setup.active) {
+            float pw = std::min((float)bd.Width * 0.62f, (float)bd.Height * 0.80f * ((float)kPanelW / (float)kPanelH));
+            float ph = pw * ((float)kPanelH / (float)kPanelW);
+            float px0 = ((float)bd.Width - pw) * 0.5f;
+            float py0 = ((float)bd.Height - ph) * 0.5f;
+
+            POINT cur = {};
+            bool ptrIn = false;
+            float mu = 0.5f, mv = 0.5f;
+            if (fg && sd.OutputWindow && GetCursorPos(&cur) && ScreenToClient(sd.OutputWindow, &cur)) {
+                RECT cr = {};
+                if (GetClientRect(sd.OutputWindow, &cr) && cr.right > cr.left && cr.bottom > cr.top) {
+                    float sx = (float)cur.x * ((float)bd.Width / (float)(cr.right - cr.left));
+                    float sy = (float)cur.y * ((float)bd.Height / (float)(cr.bottom - cr.top));
+                    mu = (sx - px0) / pw;
+                    mv = (sy - py0) / ph;
+                    ptrIn = (mu >= -0.02f && mu <= 1.02f && mv >= -0.02f && mv <= 1.02f);
+                }
+            }
+            bool lbtn = fg && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+            UpdateSettingsFlatPointer(now, ptrIn, mu, mv, lbtn);
+
+            if (g_setup.active) {
+                static std::vector<uint32_t> spx;
+                if (!fSetTex) {
+                    D3D11_TEXTURE2D_DESC td = { kPanelW, kPanelH, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+                    if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &fSetTex)) && fSetTex) dev->CreateShaderResourceView(fSetTex, nullptr, &fSetSrv);
+                }
+                if (fSetTex && fSetSrv && RenderPanelPixels(spx, false)) {
+                    imm->UpdateSubresource(fSetTex, 0, nullptr, spx.data(), kPanelW * 4, 0);
+                    D3D11_VIEWPORT vp = { px0, py0, pw, ph, 0.0f, 1.0f };
+                    fBlit.Draw(dev, imm, fSetSrv, rtv, bd.Width, bd.Height, isLinear, true, nullptr, true, false, 1.0f, nullptr, &vp, false);
+                }
+            }
+        } else if (!CameraInGameplay()) {
+            if (!s_hintReady || s_hintLang != g_cfg.english) {
+                s_hintReady = true;
+                s_hintLang = g_cfg.english;
+                SafeRelease(fHintSrv); SafeRelease(fHintTex);
+                D3D11_TEXTURE2D_DESC td = { 300, 34, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+                if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &fHintTex)) && fHintTex &&
+                    SUCCEEDED(dev->CreateShaderResourceView(fHintTex, nullptr, &fHintSrv)) && fHintSrv) {
+                    BITMAPINFO bi = {};
+                    bi.bmiHeader = { sizeof(BITMAPINFOHEADER), 300, -34, 1, 32, BI_RGB };
+                    void* bits = nullptr;
+                    HDC dc = CreateCompatibleDC(nullptr);
+                    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+                    if (bmp) {
+                        HGDIOBJ ob = SelectObject(dc, bmp);
+                        memset(bits, 0, 300 * 34 * 4);
+                        RECT rBg = { 1, 1, 299, 33 };
+                        HBRUSH hb = CreateSolidBrush(RGB(12, 24, 36));
+                        FillRect(dc, &rBg, hb); DeleteObject(hb);
+                        HFONT fnt = CreateFontW(-17, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+                        HGDIOBJ of = SelectObject(dc, fnt);
+                        SetBkMode(dc, TRANSPARENT);
+                        SetTextColor(dc, RGB(90, 228, 255));
+                        DrawTextW(dc, Tr(L"[F9] \x0421\x0415\x0420\x0412\x0415\x0420\x042B / \x041C\x0423\x041B\x042C\x0422\x0418\x041F\x041B\x0415\x0415\x0420", L"[F9] SERVERS / MULTIPLAYER"), -1, &rBg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        GdiFlush();
+                        std::vector<uint32_t> hpx(300 * 34, 0);
+                        const uint32_t* src = (const uint32_t*)bits;
+                        for (size_t i = 0; i < hpx.size(); ++i) {
+                            if (src[i] & 0xFFFFFFu) hpx[i] = (src[i] & 0xFFFFFFu) | 0xD8000000u;
+                        }
+                        imm->UpdateSubresource(fHintTex, 0, nullptr, hpx.data(), 300 * 4, 0);
+                        SelectObject(dc, of); DeleteObject(fnt);
+                        SelectObject(dc, ob); DeleteObject(bmp);
+                    }
+                    DeleteDC(dc);
+                }
+            }
+            if (fHintSrv) {
+                D3D11_VIEWPORT vp = { 18.0f, (float)bd.Height - 48.0f, 300.0f, 34.0f, 0.0f, 1.0f };
+                fBlit.Draw(dev, imm, fHintSrv, rtv, bd.Width, bd.Height, isLinear, true, nullptr, true, false, 1.0f, nullptr, &vp, false);
+            }
+        }
+    }
+    if (rtv) rtv->Release();
+    if (imm) imm->Release();
+    dev->Release();
+    bb->Release();
+}
+
 // Called on the game's render/present thread for every presented frame (gameBB: the game's own picture of it,
 // dgVoodoo's D3D9 backbuffer texture, or null).
 static void VRFrame(IDXGISwapChain* sc, ID3D11Resource* gameBB)
 {
+    if (!g_cfg.vrEnabled) {
+        if (!xr.failed) { xr.failed = true; Log("vr: flatscreen PC mode (VR disabled)"); }
+        return;
+    }
     if (xr.failed) return;
     if (!xr.session) {
         static DWORD nextTry;
@@ -8151,7 +8419,7 @@ static void OnPresent(IDXGISwapChain* sc, UINT flags)
     if (flags & DXGI_PRESENT_TEST) return;
     GfxNextFrame();
     ID3D11Resource* gameBB = nullptr;
-    {
+    if (g_cfg.vrEnabled) {
         // Always install D3D context trace so dgVoodoo's full-size D3D9 backbuffer is recovered even when
         // FloatingHud=0 (otherwise smaller monitors truncate the window swapchain and corrupt stereo FOV/aspect).
         ID3D11Device* dev = nullptr;
@@ -8189,6 +8457,7 @@ static void OnPresent(IDXGISwapChain* sc, UINT flags)
     static void* s_faultAt;
     __try {
         VRFrame(sc, gameBB);
+        if (!xr.running) FlatOverlayPresent(sc);
     } __except (s_faultAt = (GetExceptionInformation())->ExceptionRecord->ExceptionAddress, EXCEPTION_EXECUTE_HANDLER) {
         HMODULE self = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)&OnPresent, &self);

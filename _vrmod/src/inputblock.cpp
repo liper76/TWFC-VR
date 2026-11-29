@@ -12,7 +12,7 @@ typedef HRESULT(STDMETHODCALLTYPE* GetDeviceDataFn)(void* dev, DWORD size, DIDEV
 GetDeviceStateFn g_origState[2];
 GetDeviceDataFn g_origData[2];
 
-bool Blocking() { return g_cfg.blockMouseKeyboard && VRIsRunning(); }
+bool Blocking() { return (g_cfg.blockMouseKeyboard && VRIsRunning()) || VRFlatOverlayOpen(); }
 
 template <int K>
 HRESULT STDMETHODCALLTYPE HookState(void* dev, DWORD size, void* data)

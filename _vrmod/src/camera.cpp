@@ -2261,6 +2261,10 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
     // the controller has a pawn: they are shown in 3D (head tracked, like the classic mode)
     // (cutscenes on the screen too unless Cutscenes3D: their staging depends on the game's camera)
     bool menu = GfxOverlayMenuActive() || (!player && (!g_cfg.cutscenes3D || (VTableOf(viewTarget) == g_cfg.menuCameraVTable && !ControllerHasPawn(pc))));
+    if (!g_cfg.vrEnabled) {
+        if (!menu) g_lastCameraTick = GetTickCount();
+        return;
+    }
     if (player && g_cfg.cameraMode == 1) {
         g_fpPawn.store(viewTarget, std::memory_order_relaxed);
         UpdatePlayerHealth((uintptr_t)viewTarget);

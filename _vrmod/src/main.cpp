@@ -10,6 +10,7 @@ Config g_cfg;
 static HMODULE g_self;
 static std::mutex g_logMutex;
 static FILE* g_log;
+static bool g_flatMode = false;
 
 std::wstring ModDir()
 {
@@ -310,8 +311,15 @@ void ConfigReloadIfChanged()
     // Startup-only values (render size) keep their original effect; everything else applies live.
     int rw = g_cfg.renderWidth, rh = g_cfg.renderHeight;
     LoadConfig();
-    g_cfg.renderWidth = rw;
-    g_cfg.renderHeight = rh;
+    if (g_flatMode) {
+        g_cfg.vrEnabled = 0;
+        g_cfg.renderWidth = 0;
+        g_cfg.renderHeight = 0;
+        g_cfg.alwaysFocused = 0;
+    } else {
+        g_cfg.renderWidth = rw;
+        g_cfg.renderHeight = rh;
+    }
     Log("config reloaded: worldScale %.0f eyeHeight %.0f camera %d aim %d snap %d, weapon size %.2f (%ls)", g_cfg.worldScale,
         g_cfg.eyeHeight, g_cfg.cameraMode, g_cfg.aimMode, g_cfg.snapTurnDeg, g_cfg.weaponScale, who.empty() ? L"shared" : who.c_str());
 }
@@ -336,7 +344,7 @@ static DWORD WINAPI InitThread(LPVOID)
     }
     FocusStart();
     if (g_cfg.debugAutomation) DebugStart();
-    if (g_cfg.vrEnabled) VRStart();
+    VRStart();
     return 0;
 }
 
@@ -359,6 +367,22 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
         SteamCopyStart();   // (before the Steam DRM wrapper runs)
         // The resolution override must be in place before the game reads its settings at startup.
         LoadConfig();
+        {
+            wchar_t flatEnv[16] = {};
+            const wchar_t* cmdLine = GetCommandLineW();
+            bool flatArg = cmdLine && (wcsstr(cmdLine, L"-flat") || wcsstr(cmdLine, L"-novr"));
+            bool flatEnvSet = (GetEnvironmentVariableW(L"TWFCVR_FLAT", flatEnv, 16) > 0 && flatEnv[0] == L'1');
+            if (flatArg || flatEnvSet) {
+                g_cfg.vrEnabled = 0;
+                Log("config: flatscreen PC mode requested (-flat / TWFCVR_FLAT=1)");
+            }
+        }
+        if (!g_cfg.vrEnabled) {
+            g_flatMode = true;
+            g_cfg.renderWidth = 0;
+            g_cfg.renderHeight = 0;
+            g_cfg.alwaysFocused = 0;
+        }
         VRRenderSizeStart();  // (before the game reads the size)
         RegistryInstallHooks();
         D3D9ModesInstall();

@@ -54,7 +54,7 @@ bool MaybeHint(const char* s, size_t len)
 
 void* __fastcall HookCreateStringNode(void* mgr, void* edx, const char* s, size_t len)
 {
-    if (s && g_cfg.vrControllers && g_cfg.buttonHints && MaybeHint(s, len)) {
+    if (s && g_cfg.vrEnabled && g_cfg.vrControllers && g_cfg.buttonHints && MaybeHint(s, len)) {
         int n = MultiByteToWideChar(CP_UTF8, 0, s, (int)len, nullptr, 0);
         if (n > 0) {
             std::wstring w(n, L'\0'), r;

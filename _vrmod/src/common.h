@@ -389,6 +389,7 @@ void VRHapticGameRumble(float leftAmp, float rightAmp);
 bool GameTimeFrozenForRightEye();           // game.cpp: the right-eye frames do not advance game time
 bool VRIsRunning();
 bool VRIsRunningOrFake();
+bool VRFlatOverlayOpen();
 bool VRVehicleBoostSteering();              // non-tank vehicle boost steering active (LT held)
 bool VRVehicleLeftSteerActive();            // non-tank vehicle left-controller direction steering active
 bool VRRightTriggerHeld();                  // gun hand trigger held (vehicle independent shot aim)
