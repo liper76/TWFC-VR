@@ -2143,21 +2143,26 @@ void NetUiSetServerFilter(int filter)
     g_ui.version++;
 }
 
-static bool ConnectServerEntryLocked(const NetServerEntry& srv)
+// Never under g_mu: NetSetTcpDriver and QueueBridgeReq take it themselves (std::mutex isn't recursive - a second
+// lock throws std::system_error, which crashed the game on every join from the server list).
+static bool ConnectServerEntry(const NetServerEntry& srv)
 {
     if (srv.source == kSrvSteam) {
-        if (srv.isLocalSelf) {
-            g_ui.noteRu = L"\x0412\x044B \x0443\x0436\x0435 \x0445\x043E\x0441\x0442 \x044D\x0442\x043E\x0433\x043E Steam-\x043B\x043E\x0431\x0431\x0438";
-            g_ui.noteEn = L"You are already hosting this Steam lobby";
+        const uint64_t lid = srv.lobbyId;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (srv.isLocalSelf) {
+                g_ui.noteRu = L"\x0412\x044B \x0443\x0436\x0435 \x0445\x043E\x0441\x0442 \x044D\x0442\x043E\x0433\x043E Steam-\x043B\x043E\x0431\x0431\x0438";
+                g_ui.noteEn = L"You are already hosting this Steam lobby";
+                g_ui.version++;
+                return false;
+            }
+            g_ui.busy = true;
+            g_ui.noteRu = L"\x0412\x0445\x043E\x0434 \x0432 Steam-\x043B\x043E\x0431\x0431\x0438: " + Utf8ToW(srv.name.c_str());
+            g_ui.noteEn = L"Joining Steam lobby: " + Utf8ToW(srv.name.c_str());
             g_ui.version++;
-            return false;
+            g_joinModeTag = srv.mode;
         }
-        g_ui.busy = true;
-        g_ui.noteRu = L"\x0412\x0445\x043E\x0434 \x0432 Steam-\x043B\x043E\x0431\x0431\x0438: " + Utf8ToW(srv.name.c_str());
-        g_ui.noteEn = L"Joining Steam lobby: " + Utf8ToW(srv.name.c_str());
-        g_ui.version++;
-        uint64_t lid = srv.lobbyId;
-        g_joinModeTag = srv.mode;
         NetSetTcpDriver(true);
         SetConnectedServerAddr("");
         char cmd[64];
@@ -2169,15 +2174,21 @@ static bool ConnectServerEntryLocked(const NetServerEntry& srv)
     std::string host, addr;
     int port = 7777;
     if (!NormalizeServerAddr(srv.address, g_cfg.netGamePort, host, port, addr)) {
-        g_ui.noteRu = L"\x041D\x0435\x043A\x043E\x0440\x0440\x0435\x043A\x0442\x043D\x044B\x0439 \x0430\x0434\x0440\x0435\x0441 \x0441\x0435\x0440\x0432\x0435\x0440\x0430";
-        g_ui.noteEn = L"Rejected unsafe or invalid server address";
-        g_ui.version++;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_ui.noteRu = L"\x041D\x0435\x043A\x043E\x0440\x0440\x0435\x043A\x0442\x043D\x044B\x0439 \x0430\x0434\x0440\x0435\x0441 \x0441\x0435\x0440\x0432\x0435\x0440\x0430";
+            g_ui.noteEn = L"Rejected unsafe or invalid server address";
+            g_ui.version++;
+        }
         Log("net: security: blocked connect to invalid addr \"%s\"", srv.address.c_str());
         return false;
     }
-    g_ui.noteRu = L"\x041F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435: " + Utf8ToW(srv.name.c_str()) + L" (" + Utf8ToW(addr.c_str()) + L")";
-    g_ui.noteEn = L"Connecting: " + Utf8ToW(srv.name.c_str()) + L" (" + Utf8ToW(addr.c_str()) + L")";
-    g_ui.version++;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_ui.noteRu = L"\x041F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435: " + Utf8ToW(srv.name.c_str()) + L" (" + Utf8ToW(addr.c_str()) + L")";
+        g_ui.noteEn = L"Connecting: " + Utf8ToW(srv.name.c_str()) + L" (" + Utf8ToW(addr.c_str()) + L")";
+        g_ui.version++;
+    }
     NetSetTcpDriver(true);
     SetConnectedServerAddr(addr.c_str());
     NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
@@ -2190,26 +2201,34 @@ bool NetUiConnectServer(const std::string& serverId)
 {
     MigrHostLeaving(kMigrNow);
     MigrForget();
-    std::lock_guard<std::mutex> lk(g_mu);
-    for (const auto& s : g_ui.servers)
-        if (s.id == serverId) return ConnectServerEntryLocked(s);
-    return false;
+    NetServerEntry pick;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (const auto& s : g_ui.servers)
+            if (s.id == serverId) { pick = s; found = true; break; }
+    }
+    return found && ConnectServerEntry(pick);
 }
 
 bool NetUiConnectServerFiltered(int filteredIdx)
 {
     MigrHostLeaving(kMigrNow);
     MigrForget();
-    std::lock_guard<std::mutex> lk(g_mu);
-    int k = 0;
-    for (const auto& s : g_ui.servers) {
-        if (g_ui.serverFilter == 1 && s.source != kSrvSteam) continue;
-        if (g_ui.serverFilter == 2 && s.source != kSrvLan) continue;
-        if (g_ui.serverFilter == 3 && s.source != kSrvSaved) continue;
-        if (k == filteredIdx) return ConnectServerEntryLocked(s);
-        ++k;
+    NetServerEntry pick;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        int k = 0;
+        for (const auto& s : g_ui.servers) {
+            if (g_ui.serverFilter == 1 && s.source != kSrvSteam) continue;
+            if (g_ui.serverFilter == 2 && s.source != kSrvLan) continue;
+            if (g_ui.serverFilter == 3 && s.source != kSrvSaved) continue;
+            if (k == filteredIdx) { pick = s; found = true; break; }
+            ++k;
+        }
     }
-    return false;
+    return found && ConnectServerEntry(pick);
 }
 
 bool NetUiAddSavedServer(const std::string& rawAddr, const std::string& rawName)
@@ -2489,11 +2508,7 @@ void RunMigrSeek()
         pick.mode.c_str(), pick.map.c_str());
     // a LAN / IP join: the old Steam lobby (Steam handed it to a member) is left
     if (pick.source != kSrvSteam && inSteamLobby) QueueBridgeReq("LEAVE");
-    bool ok = false;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        ok = ConnectServerEntryLocked(pick);
-    }
+    const bool ok = ConnectServerEntry(pick);
     if (!ok) {
         std::lock_guard<std::mutex> lk(g_migMu);
         if (g_mig.phase == kMigrJoining) g_mig.phase = kMigrSeek;
