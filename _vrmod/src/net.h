@@ -118,6 +118,9 @@ struct NetHostInfo {                          // the server this game runs (NetI
 };
 NetHostInfo NetGetHostInfo();
 void NetSetHostPlayerCount(int n);            // netui: the match's players, for the LAN beacon
+int NetModeCount();
+std::string NetConnectedServerIp();           // a client's server ("" through Steam)
+void NetUiStopServer();                       // the host: the server ended for everyone
 void NetApplyLiveHostOptions();               // netui: max players / access applied to the running server at once
 std::wstring NetFormatServerModeMap(const std::string& modeTag, const std::string& mapPkg, const std::string& fallbackAddr, bool en);
 

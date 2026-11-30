@@ -320,8 +320,20 @@ D3D11/DXGI; мод хукает DXGI Present и отдаёт кадры в OpenX
   `mp asfuncs`. Строку настроек можно переключить `mp gfx set 1 <...>.listItem1_mc.currentSelectionIndex N`
   (пад-нажатия в MockXR в эти меню не доходят).
 - Проверено в MockXR: вход в лобби, Find Game со строками и без NaN, Host Game TDM - смена карты на Complex ->
-  хостинг `MP_UND_Complex_BASE_m ... listen`. Не сделано: вид игрового лобби, управление сервером из паузы,
-  kick/ban/миграция хоста, передача лимита времени/очков.
+  хостинг `MP_UND_Complex_BASE_m ... listen`. Не сделано: вид игрового лобби, миграция хоста.
+- Пауза (фильм `PauseMenu_GFX`, список `_root.pauseShell_mc.mainMenu_mc.buildArray`): у хоста строка
+  «Управление сервером», у клиента «Сервер» перед первым разделителем (`PmInsert`). Дерево `PmBuildTree`:
+  игроки, kick, бан по имени, разбан, режим/карта/макс. игроков/доступ, перезапуск, приглашение, остановка.
+  Клик - строки с `clickFunction` = `swapTeamsClickFunction` якоря, `SwitchTeam` ловится в `NativeMenuCall`,
+  строка - по `currentFocus` (ID `vrpm<n>`, «Назад» `vrpmb<n>`, чужие ID - родной SwitchTeam игры).
+  Команды идут в `SrvQueue` (то же, что `mp vrsrv <cmd>`: list, kick/ban <id>, unban, access, max, map, mode,
+  restart, invite, stop, leave; `pm 0|1 [trace]` для тестов).
+- GFx: результат Invoke (slice/concat и т.п.) - временный объект, его GxSet = падение игры. Новые массивы:
+  `_root.watch("vrpmNew", _global.Array)`, затем каждое присваивание `_root.vrpmNew` даёт новый Array -> копия
+  ссылки в `_root.vrpm<n>`, `.length = 0` (`PmSetup`/`PmNewArr`). GetVariable фильма до его первых кадров тоже
+  роняет игру - спрашиваем только PauseMenu_GFX и через 0.5 с после появления.
+- Проверено в MockXR (хост TDM): строка вставлена, клик открывает подменю, «Назад», доступ 1 из меню (меню
+  закрылось), родной Swap, повторное открытие и после restart. Клиент и kick с живым вторым игроком не проверены.
 
 ---
 

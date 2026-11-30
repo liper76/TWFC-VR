@@ -2048,6 +2048,16 @@ NetHostInfo NetGetHostInfo()
 }
 
 void NetSetHostPlayerCount(int n) { g_hostPlayers = std::max(0, n); }
+int NetModeCount() { return kModeCount; }
+
+std::string NetConnectedServerIp()
+{
+    std::lock_guard<std::mutex> lk(g_poseMu);
+    return g_connectedServerIp;
+}
+
+// the host ends its server: everyone back to the front end (no host migration in WFC yet)
+void NetUiStopServer() { NetUiLeave(); }
 
 // netui's server control (the pause menu): max players / access changed on the running listen server. The LAN beacon
 // answers with them at once; the Steam lobby gets its new size (UPDATE), is made (HOST) or left (LEAVE). No travel.
