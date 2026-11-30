@@ -2204,7 +2204,7 @@ static int MaxRenderSide()
 // draws (both eyes' FOV, symmetric, square; FovScale), times RenderScale, at most MaxRenderSize. (Per area: the
 // recommended size need not have its FOV's shape - Virtual Desktop's Quest 3: 1123 pixels per unit up and down, 810
 // across; the larger of the two gave 3456.)
-static int RenderSideFor(const int rec[2], const float* tan)
+static int RenderSideRaw(const int rec[2], const float* tan, float scale)
 {
     float density = 0.0f, ext = 0.0f;
     for (int e = 0; e < 2; e++) {
@@ -2214,9 +2214,15 @@ static int RenderSideFor(const int rec[2], const float* tan)
         for (int i = 0; i < 4; i++) ext = std::max(ext, fabsf(t[i]));
     }
     ext = tanf(std::min(atanf(ext * g_cfg.fovScale), 1.39f));
-    int s = (int)(2.0f * ext * density * g_cfg.renderScale + 4.0f) / 8 * 8;
-    return std::min(std::max(s, 640), MaxRenderSide());
+    int s = (int)(2.0f * ext * density * scale + 4.0f) / 8 * 8;
+    return std::max(s, 640);
 }
+
+static int RenderSideFor(const int rec[2], const float* tan) { return std::min(RenderSideRaw(rec, tan, g_cfg.renderScale), MaxRenderSide()); }
+
+// The last headset seen (startup file, then the live session): the VR menu shows what a RenderScale would give.
+static HeadsetLine g_rsHeadset;
+static bool g_rsHaveHeadset = false;
 
 // Called from DllMain, before the game reads its resolution: the last headset's size (the file's first line).
 void VRRenderSizeStart()
@@ -2238,6 +2244,8 @@ void VRRenderSizeStart()
     HeadsetLine h;
     for (const std::string& l : ReadHeadsetFile())
         if (ParseHeadsetLine(l, h)) {
+            g_rsHeadset = h;
+            g_rsHaveHeadset = true;
             g_cfg.renderWidth = g_cfg.renderHeight = RenderSideFor(h.rec, h.tan);
             Log("vr: render size %dx%d for %s, the last headset (recommended %dx%d per eye, RenderScale %.2f, at most %d)",
                 g_cfg.renderWidth, g_cfg.renderHeight, h.name.c_str(), h.rec[0], h.rec[1], g_cfg.renderScale, MaxRenderSide());
@@ -2280,6 +2288,10 @@ static bool SaveHeadsetFov(XrTime time)
     sprintf_s(line, "%s\t%d %d\t%.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f", name, rec[0], rec[1], tan[0], tan[1], tan[2], tan[3],
               tan[4], tan[5], tan[6], tan[7]);
     int want = RenderSideFor(rec, tan);
+    g_rsHeadset.name = name;
+    memcpy(g_rsHeadset.rec, rec, sizeof(rec));
+    memcpy(g_rsHeadset.tan, tan, sizeof(tan));
+    g_rsHaveHeadset = true;
     Log("vr: headset %s: %dx%d per eye recommended; the game renders %dx%d, at RenderScale %.2f it would be %dx%d", name,
         rec[0], rec[1], g_cfg.renderWidth, g_cfg.renderHeight, g_cfg.renderScale, want, want);
     std::vector<std::string> lines = ReadHeadsetFile();
@@ -4232,8 +4244,38 @@ static void UpdateSetup(XINPUT_GAMEPAD& p, const float grip[2], DWORD now)
     p = {};   // the game gets nothing meanwhile (no shots, no steps)
 }
 
+// The VR menu's footer for the RenderScale row: the size the game renders now, what the selected scale gives from the
+// next start, and the limit (the Steam exe's 2 GB address space caps it at 1600, so most scales give the same size).
+static void RenderSizeHint(float scale, wchar_t* out, size_t cap)
+{
+    const int lim = MaxRenderSide();
+    wchar_t limTxt[96];
+    if (IsLowVirtualMemory())
+        swprintf_s(limTxt, Tr(L"\x043F\x0440\x0435\x0434\x0435\x043B Steam %d (2 \x0413\x0411 \x043F\x0430\x043C\x044F\x0442\x0438)",
+                              L"Steam limit %d (2 GB memory)"), lim);
+    else
+        swprintf_s(limTxt, Tr(L"\x043F\x0440\x0435\x0434\x0435\x043B %d (MaxRenderSize)", L"limit %d (MaxRenderSize)"), lim);
+    wchar_t mid[128];
+    if (scale <= 0.0f) {
+        swprintf_s(mid, L"%ls", Tr(L"0 \x2192 \x0440\x0430\x0437\x043C\x0435\x0440 \x0438\x0437 ini (RenderWidth/Height)",
+                                   L"0 \x2192 size from the ini (RenderWidth/Height)"));
+    } else if (!g_rsHaveHeadset) {
+        swprintf_s(mid, L"%ls", Tr(L"\x0440\x0430\x0437\x043C\x0435\x0440 \x0448\x043B\x0435\x043C\x0430 \x2014 \x0441\x043E \x0441\x043B\x0435\x0434\x0443\x044E\x0449\x0435\x0433\x043E \x0437\x0430\x043F\x0443\x0441\x043A\x0430",
+                                   L"headset size from the next start"));
+    } else {
+        const int raw = RenderSideRaw(g_rsHeadset.rec, g_rsHeadset.tan, scale), got = std::min(raw, lim);
+        if (raw > got)
+            swprintf_s(mid, Tr(L"%.2f \x2192 %dx%d (\x043D\x0443\x0436\x043D\x043E %d)", L"%.2f \x2192 %dx%d (wants %d)"), scale, got, got, raw);
+        else
+            swprintf_s(mid, L"%.2f \x2192 %dx%d", scale, got, got);
+    }
+    swprintf_s(out, cap, Tr(L"\x0421\x0435\x0439\x0447\x0430\x0441 %dx%d  \x00B7  %ls  \x00B7  %ls", L"Now %dx%d  \x00B7  %ls  \x00B7  %ls"),
+               g_cfg.renderWidth, g_cfg.renderHeight, mid, limTxt);
+}
+
 // The Cybertronian tabbed VR settings menu (page 1, shown first): 5 category tabs (incl. ONLINE server browser),
 // comfort presets (@preset), laser from either hand + sticks + A/B, every change written to twfcvr.ini and reloaded live.
+
 struct SettingItem { int tab; const wchar_t* sec; const wchar_t* key; const wchar_t* label; const wchar_t* en; float def, step, lo, hi; };   // sec null: an action or '#' header
 static const int kMenuTabCount = 7;
 static_assert(kVRMenuNetTab == kMenuTabCount - 1, "kVRMenuNetTab must be the last tab");
@@ -5442,6 +5484,9 @@ static bool RenderPanelPixels(std::vector<uint32_t>& px, bool rgba)
             SelectObject(dc, smallF);
             y = kMenuTop + kMenuRows * kMenuRowH + 8;
             RECT rs = { 24, y, W - 24, y + 24 };
+            const int rsRow = g_settingHover >= 0 && g_settingHover < tabN ? g_settingHover : g_settingSel;
+            const bool rsShow = rsRow >= 0 && rsRow < tabN && kSettings[idxs[rsRow]].key &&
+                                !wcscmp(kSettings[idxs[rsRow]].key, L"RenderScale");
             if (g_cam.active) {
                 SetTextColor(dc, RGB(255, 165, 50));
                 static const wchar_t* whoC[3] = { L"\x0440\x043E\x0431\x043E\x0442\x0430", L"\x043C\x0430\x0448\x0438\x043D\x044B (\x043A\x0430\x0431\x0438\x043D\x0430)", L"\x043C\x0430\x0448\x0438\x043D\x044B (\x0441\x0437\x0430\x0434\x0438)" };
@@ -5452,6 +5497,10 @@ static bool RenderPanelPixels(std::vector<uint32_t>& px, bool rgba)
             } else if (g_settingNote) {
                 SetTextColor(dc, RGB(255, 196, 90));
                 DrawTextW(dc, Tr(g_settingNote, g_settingNoteEn), -1, &rs, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            } else if (rsShow) {
+                SetTextColor(dc, RGB(155, 224, 245));
+                RenderSizeHint(g_settingValue[idxs[rsRow]], line, _countof(line));
+                DrawTextW(dc, line, -1, &rs, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             } else if (g_settingTab == kVRMenuNetTab && (!netSt.noteRu.empty() || !netSt.noteEn.empty())) {
                 SetTextColor(dc, RGB(120, 235, 255));
                 DrawTextW(dc, Tr(netSt.noteRu.c_str(), netSt.noteEn.c_str()), -1, &rs, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
