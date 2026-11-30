@@ -43,3 +43,6 @@ __pycache__/
 # large or game-derived research dumps
 /_vrmod/tools/names_entries.txt
 /_vrmod/tools/*.cpp.txt
+
+# Valve's Steamworks redistributable for the Spacewar bridge (the retail game has none)
+!/_vrmod/installer/files/Steam_api.dll

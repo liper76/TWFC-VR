@@ -10,7 +10,7 @@ if not exist "%ROOT%build" mkdir "%ROOT%build"
 pushd "%ROOT%build"
 cl /nologo /LD /O2 /MT /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS ^
   /I"%MH%\include" /I"%XR%\include" ^
-  "%ROOT%src\main.cpp" "%ROOT%src\xinput_proxy.cpp" "%ROOT%src\game.cpp" "%ROOT%src\engine.cpp" "%ROOT%src\net.cpp" "%ROOT%src\vr.cpp" "%ROOT%src\menuroom.cpp" "%ROOT%src\sound.cpp" "%ROOT%src\debug.cpp" "%ROOT%src\focus.cpp" "%ROOT%src\camera.cpp" "%ROOT%src\registry.cpp" "%ROOT%src\d3d9modes.cpp" "%ROOT%src\d3dtrace.cpp" "%ROOT%src\ik.cpp" "%ROOT%src\weapons.cpp" "%ROOT%src\inputblock.cpp" "%ROOT%src\pull.cpp" "%ROOT%src\hints.cpp" "%ROOT%src\grenades.cpp" "%ROOT%src\melee.cpp" "%ROOT%src\gfx.cpp" ^
+  "%ROOT%src\main.cpp" "%ROOT%src\xinput_proxy.cpp" "%ROOT%src\game.cpp" "%ROOT%src\engine.cpp" "%ROOT%src\net.cpp" "%ROOT%src\vr.cpp" "%ROOT%src\menuroom.cpp" "%ROOT%src\sound.cpp" "%ROOT%src\debug.cpp" "%ROOT%src\focus.cpp" "%ROOT%src\camera.cpp" "%ROOT%src\registry.cpp" "%ROOT%src\d3d9modes.cpp" "%ROOT%src\d3dtrace.cpp" "%ROOT%src\ik.cpp" "%ROOT%src\weapons.cpp" "%ROOT%src\inputblock.cpp" "%ROOT%src\pull.cpp" "%ROOT%src\hints.cpp" "%ROOT%src\grenades.cpp" "%ROOT%src\melee.cpp" "%ROOT%src\gfx.cpp" "%ROOT%src\netui.cpp" ^
   "%MH%\src\buffer.c" "%MH%\src\hook.c" "%MH%\src\trampoline.c" "%MH%\src\hde\hde32.c" ^
   /Fe:xinput1_3.dll /link /MAP /DEF:"%ROOT%src\exports.def" "%XR%\Win32\lib\openxr_loader.lib" d3d11.lib dxgi.lib user32.lib gdi32.lib ole32.lib windowscodecs.lib dxguid.lib ws2_32.lib winmm.lib
 set ERR=%ERRORLEVEL%
@@ -23,7 +23,7 @@ copy /y "%ROOT%build\xinput1_3.dll" "%ROOT%..\BinariesVR\" >nul || (echo DEPLOY 
 copy /y "%XR%\Win32\bin\openxr_loader.dll" "%ROOT%..\BinariesVR\" >nul
 if not exist "%ROOT%..\BinariesVR\steam_bridge" mkdir "%ROOT%..\BinariesVR\steam_bridge"
 copy /y "%ROOT%build\twfcvr_steam_bridge.exe" "%ROOT%..\BinariesVR\steam_bridge\" >nul || (echo BRIDGE DEPLOY FAILED & exit /b 1)
-if exist "%ROOT%..\BinariesVR\Steam_api.dll" copy /y "%ROOT%..\BinariesVR\Steam_api.dll" "%ROOT%..\BinariesVR\steam_bridge\" >nul
+copy /y "%ROOT%installer\files\Steam_api.dll" "%ROOT%..\BinariesVR\steam_bridge\" >nul || (echo STEAM_API DEPLOY FAILED & exit /b 1)
 if not exist "%ROOT%..\BinariesVR\steam_bridge\steam_appid.txt" (echo 480>"%ROOT%..\BinariesVR\steam_bridge\steam_appid.txt")
 echo BUILD OK
 

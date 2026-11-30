@@ -116,6 +116,7 @@ static class Setup
 #if MP_ONLY
         { "xinput1_3.dll",           @"BinariesMP\xinput1_3.dll" },
         { "twfcvr_steam_bridge.exe", @"BinariesMP\steam_bridge\twfcvr_steam_bridge.exe" },
+        { "Steam_api.dll",           @"BinariesMP\steam_bridge\Steam_api.dll" },
         { "openxr_loader.dll",       @"BinariesMP\openxr_loader.dll" },
         { "D3D9.dll",                @"BinariesMP\D3D9.dll" },
         { "dgVoodoo_mp.conf",        @"BinariesMP\dgVoodoo.conf" },
@@ -126,6 +127,7 @@ static class Setup
 #else
         { "xinput1_3.dll",           @"BinariesVR\xinput1_3.dll" },
         { "twfcvr_steam_bridge.exe", @"BinariesVR\steam_bridge\twfcvr_steam_bridge.exe" },
+        { "Steam_api.dll",           @"BinariesVR\steam_bridge\Steam_api.dll" },
         { "openxr_loader.dll",       @"BinariesVR\openxr_loader.dll" },
         { "D3D9.dll",                @"BinariesVR\D3D9.dll" },
         { "dgVoodoo.conf",           @"BinariesVR\dgVoodoo.conf" },
@@ -320,7 +322,8 @@ static class Setup
         File.WriteAllText(Path.Combine(bridgeDir, "steam_appid.txt"), "480");
         string steamApiSrc = Path.Combine(bin, "Steam_api.dll");
         if (!File.Exists(steamApiSrc)) steamApiSrc = Path.Combine(bin, "steam_api.dll");
-        if (File.Exists(steamApiSrc)) {
+        // the setup carries Valve's Steam_api.dll (retail copies have none); the game's own is only a fallback
+        if (!File.Exists(Path.Combine(bridgeDir, "Steam_api.dll")) && File.Exists(steamApiSrc)) {
             File.Copy(steamApiSrc, Path.Combine(bridgeDir, "Steam_api.dll"), true);
             log(TargetDirName + @"\steam_bridge\Steam_api.dll");
         }
