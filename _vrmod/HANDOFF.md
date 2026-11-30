@@ -315,12 +315,23 @@ D3D11/DXGI; мод хукает DXGI Present и отдаёт кадры в OpenX
   Автообновление каждые 15 с (`FindGameWatch`) перерисовывает меню (closeMenu + findGame onClick) с сохранением фокуса.
 - Host Game: режим из `EditGameMode` (`g_hostMode`); строка «Выбор карты» (`<TnGameSettings:MapSelectionMethod>`)
   отдаёт наши карты режима (`NetUiMapCount`, `NetMapLabel`); `WriteValue` этой строки -> `NetUiSelect`, поле игры
-  не трогается. Create -> `PlayPrivateGame(tag)` -> `NetUiModeByTag` + `NetUiHost` (listen-сервер).
+  не трогается. Create -> `PlayPrivateGame(tag)` -> `NetUiModeByTag`; режим против игроков сначала открывает
+  игровое лобби (ниже), остальные сразу `NetUiHost` (listen-сервер).
+- **Игровое лобби** (как в TFOC-VR, `GlOpen`/`GlTick`): `UI_Lobby_m?Game=TransContent.TnGameLobbyGameTeam`
+  (DM: `...FreeForAll`)`?GameModeTag=<tag>?listen`. Пока GRI `TnGameReplicationInfoGameLobby` живо, `ReadValue`
+  `<CurrentGame:GameTeamStatus|MapCompatibilityTag|MapSelectionMethod>` отвечают GTS_TeamGame/тег режима/"1";
+  ряд карт `<TnMenuItems:Maps>` фильтруется: столбец `CompatibleGameTypes` подменяется FName `MapId`, не наши
+  карты режима отдают "" (id -> пакет из `TnDataProvider_MapInfo`, кэш `NativeMaps`). `SetSelectedMapID` ->
+  `NetUiSelect`. Start Game: родной отсчёт `DecrementCountdown`, при `CurrentCountdown <= 1` вызов пропускается
+  (на 0 игра падает) и идёт `NetUiHost`; если за 20 с хостинг не ушёл - Start Game снова доступен.
+  Проверено в MockXR: TDM -> лобби, в ряду только наши карты (501-504, 507-510), выбор 503 -> Complex,
+  96 отклонён, 508 -> Streets, Start Game -> отсчёт -> `MP_IAC_Streets_BASE_m ... listen`, netMode=2.
+  Не проверено: выход B из лобби, пад на селекторе, DM.
 - Отладка: `mp gfx list|kids|get|set|call <movie#> <path> [args]` (movie 1 = PartyLobby), `mp astrace`,
   `mp asfuncs`. Строку настроек можно переключить `mp gfx set 1 <...>.listItem1_mc.currentSelectionIndex N`
   (пад-нажатия в MockXR в эти меню не доходят).
 - Проверено в MockXR: вход в лобби, Find Game со строками и без NaN, Host Game TDM - смена карты на Complex ->
-  хостинг `MP_UND_Complex_BASE_m ... listen`. Не сделано: вид игрового лобби.
+  хостинг `MP_UND_Complex_BASE_m ... listen`; игровое лобби - см. выше.
 - Пауза (фильм `PauseMenu_GFX`, список `_root.pauseShell_mc.mainMenu_mc.buildArray`): у хоста строка
   «Управление сервером», у клиента «Сервер» перед первым разделителем (`PmInsert`). Дерево `PmBuildTree`:
   игроки, kick, бан по имени, разбан, режим/карта/макс. игроков/доступ, перезапуск, приглашение, остановка.

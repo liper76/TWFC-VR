@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
+#include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -811,6 +812,7 @@ enum NuFn {
     kFnRowCount, kFnRowEnabled, kFnReadColl, kFnReadValue, kFnEditGameMode, kFnWriteValue,
     kFnStoreFields, kFnColHeader, kFnColTag,   // optional (the host settings' rows of ours)
     kFnSwitchTeam,                             // optional (the pause menu's rows of ours)
+    kFnSetMapId, kFnDecCountdown,              // optional (the game lobby's map row and countdown)
     kFnCount
 };
 constexpr int kFnRequired = kFnStoreFields;
@@ -831,6 +833,8 @@ const FnDef kFns[kFnCount] = {
     { "GetCollectionColumnHeader", "HmDataStoreActionScriptBinding" },
     { "GetCollectionColumnTag", "HmDataStoreActionScriptBinding" },
     { "SwitchTeam", "TnOnlineActionScriptBinding" },
+    { "SetSelectedMapID", "TnOnlineActionScriptBinding" },
+    { "DecrementCountdown", "TnGameReplicationInfo" },
 };
 uintptr_t g_fn[kFnCount] = {};
 bool g_fnResolved = false;
@@ -2492,6 +2496,262 @@ void SrvTick(uintptr_t cur)
     PmTick(pc, nm);
 }
 
+// ---- the game lobby: Host Game's Create for a versus mode opens the game's own game lobby (UI_Lobby_m with
+// TnGameLobbyGameTeam / FreeForAll, over listen: standalone it asks to sign in online) with the mode, a map row and
+// Start Game. Its GRI's GameTeamStatus stays Unknown there (the movie shows only "connecting"): ReadValue answers it,
+// the maps' compatibility tag (the mode's) and the map selection method (the host's pick). The map row lists the
+// game's maps whose CompatibleGameTypes has the tag, those not in our mode's table read as none; a pick
+// (SetSelectedMapID) is our map. Start Game is the game's countdown (BeginLobbyExitCountdown: the GRI's
+// DecrementCountdown a second, its "starting in N"); at 0 the lobby game starts its online match and crashes, so the
+// last step is held and NetUiHost travels to our listen server. B is the game's own (QuitToMainMenu). ----
+constexpr DWORD kGlHostWaitMs = 20000;   // NetUiHost's travel has left the lobby map by then
+int g_glMode = -1;          // our mode (net.cpp kModes) the game lobby is for; -1 not ours
+DWORD g_glSince = 0;
+DWORD g_glNext = 0;
+uintptr_t g_glSeen = 0;     // its GRI seen (the map row put on our map)
+DWORD g_glMissSince = 0;    // != 0: no game lobby GRI since
+std::string g_glListed;     // the map ids the map row was given / not (logged once each)
+int g_glKicks = 0;          // updateGameTeamStatus calls of ours (the movie's lobby panel not attached yet)
+DWORD g_glHostAt = 0;       // != 0: NetUiHost called at the countdown's end
+uint32_t g_fnMapIdName = 0; // the FName 'MapId' (a map row's id column), 0 not found yet
+bool g_fnMapIdTried = false;
+
+uintptr_t GlGri()
+{
+    if (g_glMode < 0) return 0;
+    const SrvOffs& o = Offs();
+    const uintptr_t gri = At(At(ThePc(), o.wi), o.gri);
+    char cn[64];
+    return gri && ObjName(ObjClass(gri), cn, sizeof cn) && !_strnicmp(cn, "TnGameReplicationInfoGameLobby", 30)
+        ? gri : 0;
+}
+
+int* GlField(const char* field, uint32_t* mask = nullptr)
+{
+    const uintptr_t g = GlGri();
+    char path[128];
+    sprintf_s(path, "TransGame.TnGameReplicationInfo.%s", field);
+    const int off = g ? PropOffset(path, mask) : -1;
+    return off >= 0 ? (int*)(g + off) : nullptr;
+}
+
+void GlReset()
+{
+    if (g_glMode >= 0) Log("netui: game lobby view off");
+    g_glMode = -1;
+    g_glSeen = 0;
+    g_glMissSince = 0;
+    g_glKicks = 0;
+    g_glHostAt = 0;
+    g_glListed.clear();
+}
+
+// the game's maps (TnDataProvider_MapInfo, <TnMenuItems:Maps>' rows): id -> package, read once (the objects stay)
+const std::map<int, std::string>& NativeMaps()
+{
+    static std::map<int, std::string> maps;
+    if (!maps.empty()) return maps;
+    const uintptr_t cls = ClassNamed("TnDataProvider_MapInfo");
+    const int offFile = PropOffset("TransGame.TnDataProvider_MapInfo.MapFilename");
+    const int offId = PropOffset("TransGame.TnDataProvider_MapInfo.MapId");
+    for (uint32_t i = 0, n = cls && offFile >= 0 && offId >= 0 ? ObjCount() : 0; i < n; i++) {
+        const uintptr_t x = ObjAt(i);
+        char nm[96];
+        if (x && ObjClass(x) == cls && ObjName(x, nm, sizeof nm) && strncmp(nm, "Default__", 9))
+            maps[(int)ReadU32(x + offId)] = ReadFStr((const uint8_t*)(x + offFile));
+    }
+    Log("netui: game's maps: %u", (unsigned)maps.size());
+    return maps;
+}
+std::string NativeMapPkg(int id)
+{
+    const auto& m = NativeMaps();
+    const auto it = m.find(id);
+    return it != m.end() ? it->second : std::string();
+}
+int NativeMapId(const std::string& pkg)
+{
+    for (const auto& kv : NativeMaps())
+        if (!_stricmp(kv.second.c_str(), pkg.c_str())) return kv.first;
+    return -1;
+}
+
+// our map index for a game's map id in the lobby's mode, -1 if we don't host it
+int GlOurMap(int id)
+{
+    const std::string pkg = id > 0 ? NativeMapPkg(id) : std::string();
+    for (int i = 0, n = pkg.empty() ? 0 : NetUiMapCount(g_glMode); i < n; i++)
+        if (!_stricmp(NetMapPackage(g_glMode, i).c_str(), pkg.c_str())) return i;
+    return -1;
+}
+
+void GlOpen(int mode)
+{
+    const std::string tag = NetModeTag(mode);
+    char url[192];
+    sprintf_s(url, "UI_Lobby_m?Game=TransContent.%s?GameModeTag=%s?listen",
+              tag == "DM" ? "TnGameLobbyGameFreeForAll" : "TnGameLobbyGameTeam", tag.c_str());
+    GlReset();
+    g_glMode = mode;
+    g_glSince = GetTickCount();
+    NetSetTcpDriver(true);
+    NetProtectLobbyEntry(20000);
+    Log("netui: Host Game -> game lobby \"%s\"", url);
+    GfxQueueClientTravel(url);
+}
+
+void* GameLobbyView()
+{
+    for (const MovieRef& r : Movies())
+        if (r.view && ContainsCI(MovieSwfName(r.obj), "GameLobby")) return r.view;
+    return nullptr;
+}
+
+// game thread (an actor timer): the lobby panel attached, the map row on our map, the host wait
+void GlTick()
+{
+    const DWORD now = GetTickCount();
+    if ((int)(now - g_glNext) < 0) return;
+    g_glNext = now + 500;
+    const uintptr_t gri = GlGri();
+    if (!gri) {   // loading, or left (our match, the main menu)
+        if (!g_glMissSince) g_glMissSince = now | 1;
+        if ((g_glSeen && (int)(now - g_glMissSince) > 5000) || (int)(now - g_glSince) > 60000) GlReset();
+        return;
+    }
+    g_glMissSince = 0;
+    if (g_glSeen != gri) {
+        g_glSeen = gri;
+        const NetUiState st = NetGetUiState();
+        const std::string pkg = NetMapPackage(g_glMode, st.selMode == g_glMode ? st.selMap : 0);
+        const int id = NativeMapId(pkg);
+        int* sel = GlField("SelectedMapID");
+        if (sel && id > 0) *sel = id;
+        Log("netui: game lobby: mode %d, map %s (game's id %d)", g_glMode, pkg.c_str(), id);
+    }
+    if (g_glHostAt) {
+        if ((int)(now - g_glHostAt) < (int)kGlHostWaitMs) return;
+        Log("netui: still in the game lobby %lu s after NetUiHost: Start Game is back", kGlHostWaitMs / 1000);
+        g_glHostAt = 0;
+        uint32_t m = 0;
+        if (int* c = GlField("IsCountingDown", &m)) *c &= ~(int)(m ? m : 1u);
+        if (int* c = GlField("CurrentCountdown")) *c = 0;
+        return;
+    }
+    void* view = GameLobbyView();
+    GxVal v;
+    if (!view || (GxGet(view, "_root.lobby_mc._visible", &v) && (v.type & 0xF) == 2) || g_glKicks >= 10) return;
+    g_glKicks++;
+    Log("netui: game lobby panel not attached: updateGameTeamStatus (%d)", g_glKicks);
+    GxCall(view, "_root.updateGameTeamStatus");
+}
+
+// ReadValue in our game lobby: the team status, the maps' tag, the map pick
+bool OnGlReadValue(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const Parm* ret = FnRet(kFnReadValue);
+    if (g_glMode < 0 || !ret) return false;
+    const std::string m = StrArg(kFnReadValue, parms);
+    if (!ContainsCI(m, "<CurrentGame:")) return false;
+    std::wstring ans;
+    const std::string tag = NetModeTag(g_glMode);
+    if (ContainsCI(m, ":GameTeamStatus>")) ans = tag == "DM" ? L"GTS_FreeForAllGame" : L"GTS_TeamGame";
+    else if (ContainsCI(m, ":MapCompatibilityTag>")) ans = W(tag);
+    else if (ContainsCI(m, ":MapSelectionMethod>")) ans = L"1";
+    else return false;
+    if (!GlGri()) return false;
+    CallOrigPe(obj, func, parms);
+    SetRetStr(parms, ret, ans);
+    return true;
+}
+
+// an ASValue / FString return as a number (its S, N or I)
+int AsInt(const void* parms, const Parm* p)
+{
+    const uint8_t* at = (const uint8_t*)parms + p->off;
+    if (!_stricmp(p->cls, "StrProperty")) return _wtoi(ReadFStrW(at).c_str());
+    static int offN = -2, offI = -2;
+    if (offN == -2) {
+        offN = offI = -1;
+        char nm[32];
+        const uintptr_t st = StructOfProp(p->field);
+        for (uintptr_t f = st ? ReadU32(st + 0x30) : 0; f; f = ReadU32(f + 0x2C)) {
+            if (!ObjName(f, nm, (int)sizeof nm)) continue;
+            const int off = (int)(ReadU32(f + 0x30) >> 20);
+            if (!_stricmp(nm, "N")) offN = off;
+            else if (!_stricmp(nm, "I")) offI = off;
+        }
+        Log("netui: ASValue N@%d I@%d", offN, offI);
+    }
+    if (AsOffsets(*p)) {
+        const std::wstring t = ReadFStrW(at + g_asStrOff);
+        if (!t.empty()) return _wtoi(t.c_str());
+    }
+    if (offN >= 0) { const float n = *(const float*)(at + offN); if (n != 0.0f) return (int)n; }
+    return offI >= 0 ? *(const int*)(at + offI) : 0;
+}
+
+// the map row's CompatibleGameTypes: none for a map not in our mode's table
+bool OnGlReadColl(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const Parm* ret = FnRet(kFnReadColl);
+    const Parm* tp = FnParm(kFnReadColl, nullptr, "NameProperty");
+    if (g_glMode < 0 || !ret || !tp || !ContainsCI(StrArg(kFnReadColl, parms), "TnMenuItems:Maps")) return false;
+    uint32_t* col = (uint32_t*)((uint8_t*)parms + tp->off);
+    char tag[64] = "";
+    FNameStr(*col, tag, sizeof tag);
+    if (_stricmp(tag, "CompatibleGameTypes") || !GlGri()) return false;
+    if (!g_fnMapIdTried) {   // the FName 'MapId': a name table scan, once
+        g_fnMapIdTried = true;
+        char nm[64];
+        for (uint32_t i = 1; i < 400000 && !g_fnMapIdName; i++)
+            if (FNameStr(i << 14, nm, sizeof nm) && !_stricmp(nm, "MapId")) g_fnMapIdName = i << 14;
+        Log("netui: game lobby: FName MapId %s", g_fnMapIdName ? "found" : "not found (all maps listed)");
+    }
+    if (!g_fnMapIdName) return false;
+    const uint32_t saved = *col;
+    *col = g_fnMapIdName;
+    CallOrigPe(obj, func, parms);
+    *col = saved;
+    const int id = AsInt(parms, ret);
+    CallOrigPe(obj, func, parms);
+    const bool ours = GlOurMap(id) >= 0;
+    if (!ours) SetRetStr(parms, ret, L"");
+    char key[16];
+    sprintf_s(key, "%c%d;", ours ? '+' : '-', id);
+    if (g_glListed.find(key) == std::string::npos) {
+        g_glListed += key;
+        Log("netui: game lobby map row: %s", g_glListed.c_str());
+    }
+    return true;
+}
+
+// the map row picked a map (Online.SetSelectedMapID): ours to host; the game's own runs too (the GRI, the picture)
+void OnGlSetMap(void* parms)
+{
+    const int id = IntArg(kFnSetMapId, parms);
+    if (!GlGri()) return;
+    const int idx = GlOurMap(id);
+    if (idx < 0) { Log("netui: game lobby map id %d: not one we host in mode %d", id, g_glMode); return; }
+    NetUiSelect(g_glMode, idx);
+    Log("netui: game lobby map -> %s (id %d, our map %d)", NetMapPackage(g_glMode, idx).c_str(), id, idx);
+}
+
+// the countdown's step (the lobby game's timer): the last one held, our server hosted instead
+bool OnGlCountdown(uintptr_t obj)
+{
+    const uintptr_t gri = GlGri();
+    if (!gri || obj != gri) return false;
+    int* cur = GlField("CurrentCountdown");
+    if (!cur || *cur > 1) return false;
+    if (!g_glHostAt) {
+        g_glHostAt = GetTickCount() | 1;
+        Log("netui: game lobby countdown done -> NetUiHost");
+        NetUiHost();
+    }
+    return true;
+}
+
 // a binding call from the movies: true when answered here (the game's function is not run)
 bool NativeMenuCall(int fn, uintptr_t func, uintptr_t obj, void* parms)
 {
@@ -2505,6 +2765,7 @@ bool NativeMenuCall(int fn, uintptr_t func, uintptr_t obj, void* parms)
         NetProtectLobbyEntry(20000);
         g_rows.clear();
         g_hostMode = -1;
+        GlReset();
         Log("netui: OpenPartyLobby(%s): offline party lobby over TcpNetDriver", gts.c_str());
         return false;   // the game's own: the lobby URL and the travel
     }
@@ -2522,7 +2783,8 @@ bool NativeMenuCall(int fn, uintptr_t func, uintptr_t obj, void* parms)
         Log("netui: PlayPrivateGame(\"%s\") -> mode %d", name.c_str(), mode);
         if (mode < 0) return false;
         NetUiSelect(mode, -1);
-        NetUiHost();
+        if (NetModeIsPvp(mode) && g_fn[kFnDecCountdown]) GlOpen(mode);   // the game lobby first
+        else NetUiHost();
         return true;
     }
     case kFnEditPlaylist: {
@@ -2545,9 +2807,11 @@ bool NativeMenuCall(int fn, uintptr_t func, uintptr_t obj, void* parms)
         return OnOptRowCount(obj, func, parms) || OnMapRowCount(obj, func, parms) || OnRowCount(obj, func, parms);
     case kFnRowEnabled: return OnOptRowEnabled(obj, func, parms) || OnRowEnabled(obj, func, parms);
     case kFnReadColl:
-        return OnOptReadColl(obj, func, parms) || OnMapReadColl(obj, func, parms) || OnReadColl(obj, func, parms);
+        return OnGlReadColl(obj, func, parms) || OnOptReadColl(obj, func, parms) || OnMapReadColl(obj, func, parms) ||
+               OnReadColl(obj, func, parms);
     case kFnReadValue:
-        return OnOptReadValue(obj, func, parms) || OnMapReadValue(obj, func, parms) || OnReadValue(obj, func, parms);
+        return OnGlReadValue(obj, func, parms) || OnOptReadValue(obj, func, parms) || OnMapReadValue(obj, func, parms) ||
+               OnReadValue(obj, func, parms);
     case kFnStoreFields: return OnStoreFields(obj, func, parms);
     case kFnColHeader: return OnColHeader(obj, func, parms);
     case kFnColTag: return OnColTag(obj, func, parms);
@@ -2557,6 +2821,10 @@ bool NativeMenuCall(int fn, uintptr_t func, uintptr_t obj, void* parms)
         g_pmClickObj = obj;
         g_pmClickFn = func;
         return true;
+    case kFnSetMapId:
+        OnGlSetMap(parms);
+        return false;
+    case kFnDecCountdown: return OnGlCountdown(obj);
     }
     return false;
 }
@@ -2572,6 +2840,7 @@ bool __cdecl PePre(uintptr_t func, uintptr_t obj, void* parms)
         if (!g_fnResolved) ResolveFns();
         if (!g_rows.empty() && IsTickFn(func)) FindGameWatch();
         if (IsTickFn(func)) SrvTick(obj);
+        if (g_glMode >= 0 && IsTickFn(func)) GlTick();
         if (g_joinWatchUntil) JoinWatch();
         if (func == g_kickedFn && func && obj == g_kickedPc && !g_leaveAt) {   // kicked by the server
             Log("netui: srv: ClientWasKicked: back to the front end");
@@ -2580,7 +2849,8 @@ bool __cdecl PePre(uintptr_t func, uintptr_t obj, void* parms)
         }
         for (int i = 0; i < kFnCount; i++)
             if (func == g_fn[i] && func) {
-                if ((parms || i == kFnSwitchTeam) && NativeMenuCall(i, func, obj, parms)) return true;
+                if ((parms || i == kFnSwitchTeam || i == kFnDecCountdown) && NativeMenuCall(i, func, obj, parms))
+                    return true;
                 break;
             }
     }
