@@ -1,0 +1,1594 @@
+// TWFC-VR netplay in the game's own Scaleform front end (port of the TFOC-VR netui).
+//
+// Entry point: a detour of UObject::ProcessEvent (exe + 0xDE6900). In TWFC.exe that function has an LTCG custom
+// convention: EAX = UFunction*, stack = (UObject* obj, void* parms), callee pops 8 bytes (ret 8). The detour is a
+// naked stub that keeps every register, calls PePre(func, obj, parms) and either runs the original through the
+// MinHook trampoline (EAX intact) or returns on its own when PePre handled the call.
+//
+// "mp astrace [ms] [filter] [all|fn]" logs the calls whose function path has <filter> ("*" = all), each distinct
+// call (function + arguments + results) once; "fn" logs each distinct function once; "all" every call.
+// "mp asfuncs <filter>" lists the UFunctions whose path has <filter> with their parameters.
+// UProperty layout (same as TFOC): UStruct::Children +0x30, UField::Next +0x2C, UProperty +0x30 (Offset << 20),
+// +0x38 PropertyFlags, UBoolProperty +0x40 BitMask; UFunction +0x54 FunctionFlags, +0x5E ParmsSize, +0x68 Func.
+#include "common.h"
+#include "net.h"
+#include "netui.h"
+#include "MinHook.h"
+#include <tlhelp32.h>
+#include <stdio.h>
+#include <string.h>
+#include <ctype.h>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include <algorithm>
+
+namespace {
+
+const uint32_t kExpectedTimestamp = 1274231782u;   // TWFC.exe PE TimeDateStamp
+const uintptr_t kRvaProcessEvent = 0x0DE6900;
+
+uintptr_t g_peTramp = 0;      // MinHook trampoline = the original ProcessEvent
+bool g_peHooked = false;
+
+std::mutex g_traceMu;
+volatile bool g_asTraceActive = false;
+volatile int g_asTraceMode = 0;            // 0 each distinct call once, 1 every call, 2 each function once
+volatile DWORD g_asTraceUntil = 0;
+char g_asTraceFilter[64] = "ActionScript";
+std::unordered_map<uintptr_t, uint8_t> g_asFuncFilter;   // g_traceMu
+std::unordered_map<std::string, int> g_asSeen;           // g_traceMu
+volatile long g_asLogged = 0;
+const long kAsLogCap = 2500;
+
+constexpr uint32_t kCpfParm = 0x80u, kCpfOutParm = 0x100u, kCpfReturnParm = 0x400u;
+
+bool ContainsCI(const char* hay, const char* needle)
+{
+    if (!hay || !needle) return false;
+    if (!*needle) return true;
+    for (const char* h = hay; *h; ++h) {
+        const char* a = h;
+        const char* b = needle;
+        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { ++a; ++b; }
+        if (!*b) return true;
+    }
+    return false;
+}
+
+bool ContainsCI(const std::string& s, const char* what) { return ContainsCI(s.c_str(), what); }
+
+// ---- calling the original ----
+void __declspec(noinline) CallOrigPe(uintptr_t obj, uintptr_t func, void* parms)
+{
+    uintptr_t fn = g_peTramp;
+    __asm {
+        push parms
+        push obj
+        mov  eax, func
+        call fn
+    }
+}
+
+// ---- reflection helpers ----
+bool ClassNameIs(uintptr_t o, const char* name)
+{
+    char cn[48];
+    return o && ObjName(ObjClass(o), cn, sizeof cn) && !_stricmp(cn, name);
+}
+
+uintptr_t ClassNamed(const char* n) { return FindObject(n, FindObject("Class")); }
+
+// a class's first live instance (not its Default__ object)
+uintptr_t FirstInstance(uintptr_t cls)
+{
+    for (uint32_t i = 0, n = cls ? ObjCount() : 0; i < n; i++) {
+        const uintptr_t x = ObjAt(i);
+        if (!x || ObjClass(x) != cls) continue;
+        char nm[96];
+        if (ObjName(x, nm, sizeof nm) && strncmp(nm, "Default__", 9)) return x;
+    }
+    return 0;
+}
+
+// UStruct.SuperField's offset, from a known pair; Children right after it (+8)
+int SuperOff()
+{
+    static int superOff = -2;
+    if (superOff == -2) {
+        int found = -1;
+        uintptr_t child = ClassNamed("SeqVar_Player"), parent = ClassNamed("SeqVar_Object");
+        for (int off = 0x20; child && parent && off <= 0x80; off += 4)
+            if (ReadU32(child + off) == parent) { found = off; break; }
+        if (found < 0) return -1;   // not loaded yet: try again later
+        superOff = found;
+    }
+    return superOff;
+}
+
+// a UFunction by name on a class or its parents
+uintptr_t FuncOnClass(uintptr_t cls, const char* name)
+{
+    int so = SuperOff();
+    if (so < 0) return 0;
+    char nm[96];
+    for (int g = 0; cls && g < 32; g++, cls = ReadU32(cls + so)) {
+        uintptr_t f = ReadU32(cls + so + 8);
+        for (int k = 0; f && k < 4096; k++, f = ReadU32(f + 0x2C))
+            if (ObjName(f, nm, sizeof nm) && !_stricmp(nm, name) && ClassNameIs(f, "Function")) return f;
+    }
+    return 0;
+}
+
+struct Parm {
+    uintptr_t field = 0;
+    int off = -1;
+    uint32_t flags = 0, mask = 0;
+    char cls[40] = "";
+    char name[64] = "";
+};
+
+// a function's parameters in order (the CPF_Parm ones)
+std::vector<Parm> Parms(uintptr_t func)
+{
+    std::vector<Parm> v;
+    uintptr_t f = ReadU32(func + 0x30);
+    for (int g = 0; f && g < 64; g++, f = ReadU32(f + 0x2C)) {
+        uint32_t flags = ReadU32(f + 0x38);
+        if (!(flags & kCpfParm)) continue;
+        Parm p;
+        p.field = f;
+        p.flags = flags;
+        p.off = (int)(ReadU32(f + 0x30) >> 20);
+        p.mask = ReadU32(f + 0x40);
+        ObjName(ObjClass(f), p.cls, sizeof p.cls);
+        ObjName(f, p.name, sizeof p.name);
+        v.push_back(p);
+    }
+    return v;
+}
+
+int ParmsSize(uintptr_t func)
+{
+    uint16_t s = 0;
+    ReadMem(func + 0x5E, &s, 2);
+    return s;
+}
+
+void SetBool(uint8_t* base, const Parm& p, bool v)
+{
+    uint32_t* w = (uint32_t*)(base + p.off);
+    uint32_t m = p.mask ? p.mask : 1u;
+    *w = v ? (*w | m) : (*w & ~m);
+}
+
+std::wstring ReadFStrW(const uint8_t* a)
+{
+    struct { const wchar_t* p; int32_t num, max; } fs;
+    memcpy(&fs, a, sizeof fs);
+    if (!fs.p || fs.num <= 0 || fs.num > 2048) return {};
+    std::wstring w;
+    w.resize((size_t)fs.num);
+    if (!ReadMem((uintptr_t)fs.p, &w[0], (size_t)fs.num * 2)) return {};
+    while (!w.empty() && !w.back()) w.pop_back();
+    return w;
+}
+
+std::string U8(const std::wstring& w)
+{
+    char out[1024] = "";
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, out, sizeof out, nullptr, nullptr);
+    return out;
+}
+
+std::string ReadFStr(const uint8_t* a) { return U8(ReadFStrW(a)); }
+
+std::wstring W(const std::string& s)
+{
+    wchar_t w[512] = L"";
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w, 511);
+    return w;
+}
+
+// "a b \"c d\"" -> a, b, c d
+std::vector<std::string> Tokens(const char* s)
+{
+    std::vector<std::string> v;
+    while (*s) {
+        while (*s == ' ' || *s == '\t') s++;
+        if (!*s) break;
+        std::string t;
+        if (*s == '"') {
+            s++;
+            while (*s && *s != '"') t += *s++;
+            if (*s == '"') s++;
+        } else {
+            while (*s && *s != ' ' && *s != '\t') t += *s++;
+        }
+        v.push_back(t);
+    }
+    return v;
+}
+
+// ---- the game's Scaleform (GFx 2.x: GFxValue {type @0, value @8}, no managed objects) ----
+// GGFxEngine (0x12B000B4) +0x40 TArray<FGFxMovie*>; FGFxMovie +0x34 GFxMovieView*, +0x50 its UObject (GFxMovie).
+// GFxMovieView vtable: SetVariable +0x2C (path, const GFxValue&, setType), GetVariable +0x38 (GFxValue* out, path),
+// Invoke +0x60 (method path, GFxValue* result, const GFxValue* args, n; the args' stride is 0x20).
+const uintptr_t kGFxEngine = 0x12B000B4;
+const int kEngineMovies = 0x40, kMovieView = 0x34, kMovieObject = 0x50;
+const int kVtSetVariable = 0x2C, kVtGetVariable = 0x38, kVtInvoke = 0x60;
+struct GxVal {
+    unsigned type;
+    unsigned pad;
+    union { double n; bool b; const char* s; const wchar_t* w; void* p; };
+    uint8_t rest[0x30];
+};
+struct GxArg {
+    unsigned type;
+    unsigned pad;
+    union { double n; bool b; const char* s; };
+    uint8_t rest[0x10];
+};
+typedef bool(__fastcall* GxSetFn)(void* view, void* edx, const char* path, const GxVal* v, int setType);
+typedef bool(__fastcall* GxGetFn)(void* view, void* edx, GxVal* out, const char* path);
+typedef bool(__fastcall* GxInvokeFn)(void* view, void* edx, const char* method, GxVal* result, const GxArg* args,
+                                     unsigned n);
+
+struct MovieRef { void* view; uintptr_t obj; };
+int MoviesRaw(MovieRef* out, int cap)
+{
+    int k = 0;
+    __try {
+        uint8_t* eng = *(uint8_t**)kGFxEngine;
+        if (!eng) return 0;
+        uint8_t** movies = *(uint8_t***)(eng + kEngineMovies);
+        int n = *(int*)(eng + kEngineMovies + 4);
+        for (int i = 0; movies && i < n && i < 64 && k < cap; i++) {
+            if (!movies[i]) continue;
+            out[k].view = *(void**)(movies[i] + kMovieView);
+            out[k].obj = *(uintptr_t*)(movies[i] + kMovieObject);
+            k++;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return k;
+}
+
+std::vector<MovieRef> Movies()
+{
+    MovieRef raw[64];
+    int n = MoviesRaw(raw, 64);
+    return std::vector<MovieRef>(raw, raw + n);
+}
+
+bool GxGet(void* view, const char* path, GxVal* out)
+{
+    memset(out, 0, sizeof *out);
+    __try {
+        return ((GxGetFn)(*(uintptr_t**)view)[kVtGetVariable / 4])(view, nullptr, out, path);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool GxSet(void* view, const char* path, const GxVal* v)
+{
+    __try {
+        return ((GxSetFn)(*(uintptr_t**)view)[kVtSetVariable / 4])(view, nullptr, path, v, 1);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool GxInvoke(void* view, const char* method, GxVal* res, const GxArg* args, unsigned n)
+{
+    memset(res, 0, sizeof *res);
+    __try {
+        return ((GxInvokeFn)(*(uintptr_t**)view)[kVtInvoke / 4])(view, nullptr, method, res, args, n);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// true/false -> bool, a number -> number, else text
+void GxParse(const char* text, unsigned* type, double* n, bool* b, const char** s)
+{
+    char* end = nullptr;
+    double d = strtod(text, &end);
+    if (!_stricmp(text, "true") || !_stricmp(text, "false")) { *type = 2; *b = !_stricmp(text, "true"); }
+    else if (*text && end && !*end) { *type = 3; *n = d; }
+    else { *type = 4; *s = text; }
+}
+
+void GxDescribeRaw(const GxVal& v, char* out, size_t cap)
+{
+    __try {
+        switch (v.type & 0xF) {
+        case 0: _snprintf_s(out, cap, _TRUNCATE, "undefined"); break;
+        case 1: _snprintf_s(out, cap, _TRUNCATE, "null"); break;
+        case 2: _snprintf_s(out, cap, _TRUNCATE, "bool %s", v.b ? "true" : "false"); break;
+        case 3: _snprintf_s(out, cap, _TRUNCATE, "number %g", v.n); break;
+        case 4: _snprintf_s(out, cap, _TRUNCATE, "string \"%.240s\"", v.s ? v.s : ""); break;
+        case 5: _snprintf_s(out, cap, _TRUNCATE, "wstring \"%.240ls\"", v.w ? v.w : L""); break;
+        default: _snprintf_s(out, cap, _TRUNCATE, "type %u (%p)", v.type, v.p); break;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        _snprintf_s(out, cap, _TRUNCATE, "type %u (unreadable)", v.type);
+    }
+}
+
+std::string GxDescribe(const GxVal& v)
+{
+    char out[300] = "";
+    GxDescribeRaw(v, out, sizeof out);
+    return out;
+}
+
+// a string value's text (copied; "" if none)
+bool GxCopyStr(const GxVal& v, char* out, size_t cap)
+{
+    out[0] = 0;
+    if ((v.type & 0xF) != 4 || !v.s) return false;
+    __try {
+        strncpy_s(out, cap, v.s, _TRUNCATE);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out[0] = 0;
+        return false;
+    }
+    return true;
+}
+
+std::string GxGetStr(void* view, const std::string& path)
+{
+    GxVal v;
+    if (!GxGet(view, path.c_str(), &v)) return "(failed)";
+    return GxDescribe(v);
+}
+
+// the clip at this depth of a clip (its path, "_root." for "_level0.") or ""
+std::string GxClipAtDepth(void* view, const std::string& parent, int depth)
+{
+    GxArg a = {};
+    a.type = 3;
+    a.n = depth;
+    GxVal r;
+    char buf[512];
+    if (!GxInvoke(view, (parent + ".getInstanceAtDepth").c_str(), &r, &a, 1) || !GxCopyStr(r, buf, sizeof buf)) return "";
+    std::string p = buf;
+    if (!strncmp(p.c_str(), "_level0.", 8)) p = "_root." + p.substr(8);
+    return p;
+}
+
+// "gfx kids": the clips in a clip - its timeline's depths 1..n and the ones attached at run time
+void GxKids(void* view, const std::string& path, int timeline)
+{
+    GxVal r;
+    int next = -1;
+    if (GxInvoke(view, (path + ".getNextHighestDepth").c_str(), &r, nullptr, 0) && (r.type & 0xF) == 3) next = (int)r.n;
+    Log("netui: gfx clips in %s (next highest depth %d):", path.c_str(), next);
+    auto one = [&](int depth, int shown) {
+        std::string p = GxClipAtDepth(view, path, depth);
+        if (p.empty()) return;
+        Log("netui: gfx   depth %d: %s  visible %s, x %s, y %s, text %s", shown, p.c_str(),
+            GxGetStr(view, p + "._visible").c_str(), GxGetStr(view, p + "._x").c_str(),
+            GxGetStr(view, p + "._y").c_str(), GxGetStr(view, p + ".text").c_str());
+    };
+    for (int d = 1; d <= timeline; d++) one(d - 16384, d);
+    for (int d = 0; d < next && d < 400; d++) one(d, d);
+}
+
+// a movie's UObject: the objects it points at whose class name has "Swf" (its movie file)
+std::string MovieSwfName(uintptr_t obj)
+{
+    std::string out;
+    for (int off = 0x28; obj && off < 0x140; off += 4) {
+        uintptr_t p = ReadU32(obj + off);
+        if (!p || !IsLiveObject(p)) continue;
+        char cn[48] = "", nm[96] = "";
+        if (!ObjName(ObjClass(p), cn, sizeof cn) || (!ContainsCI(cn, "Swf") && !ContainsCI(cn, "MovieInfo")) ||
+            !ObjName(p, nm, sizeof nm)) continue;
+        char b[160];
+        _snprintf_s(b, _TRUNCATE, "%s%s +0x%X=%s", out.empty() ? "" : ", ", cn, off, nm);
+        out += b;
+    }
+    return out;
+}
+
+void* ViewArg(const std::string& t)
+{
+    std::vector<MovieRef> m = Movies();
+    if (t.size() <= 2) {
+        int i = atoi(t.c_str());
+        return i >= 0 && i < (int)m.size() ? m[i].view : nullptr;
+    }
+    void* v = (void*)(uintptr_t)strtoul(t.c_str(), nullptr, 16);
+    for (const MovieRef& r : m) if (r.view == v) return v;
+    return nullptr;
+}
+
+// "gfx list|kids|get|set|call ..." (game thread)
+void GxCommand(const std::vector<std::string>& tk)
+{
+    if (tk.size() < 2 || tk[1] == "list") {
+        std::vector<MovieRef> m = Movies();
+        Log("netui: gfx %u movie(s)", (unsigned)m.size());
+        for (size_t i = 0; i < m.size(); i++) {
+            char on[96] = "?";
+            ObjName(m[i].obj, on, sizeof on);
+            Log("netui: gfx [%u] view=%p obj=%08X %s  %s", (unsigned)i, m[i].view, (unsigned)m[i].obj, on,
+                MovieSwfName(m[i].obj).c_str());
+        }
+        return;
+    }
+    if (tk.size() < 4) { Log("netui: gfx usage: gfx kids|get|set|call <movie# or view> <path> [...]"); return; }
+    void* view = ViewArg(tk[2]);
+    if (!view) { Log("netui: gfx: no movie %s", tk[2].c_str()); return; }
+    const std::string& path = tk[3];
+    if (tk[1] == "kids") {
+        GxKids(view, path, tk.size() > 4 ? std::max(1, atoi(tk[4].c_str())) : 64);
+    } else if (tk[1] == "get") {
+        Log("netui: gfx %s = %s", path.c_str(), GxGetStr(view, path).c_str());
+    } else if (tk[1] == "set" && tk.size() > 4) {
+        GxVal v = {};
+        GxParse(tk[4].c_str(), &v.type, &v.n, &v.b, &v.s);
+        bool ok = GxSet(view, path.c_str(), &v);
+        Log("netui: gfx %s := %s%s", path.c_str(), GxDescribe(v).c_str(), ok ? "" : " (failed)");
+    } else if (tk[1] == "call") {
+        GxArg args[8] = {};
+        unsigned n = 0;
+        for (size_t i = 4; i < tk.size() && n < 8; i++, n++)
+            GxParse(tk[i].c_str(), &args[n].type, &args[n].n, &args[n].b, &args[n].s);
+        GxVal r;
+        bool ok = GxInvoke(view, path.c_str(), &r, args, n);
+        Log("netui: gfx %s(%u args) -> %s%s", path.c_str(), n, GxDescribe(r).c_str(), ok ? "" : " (failed)");
+    }
+}
+
+// "swfdump <name|*> [dir]": the loaded movies' bytes (GFxRawData.RawData) to <dir>\<name>.gfx
+void SwfDump(const std::string& filter, const std::string& dir)
+{
+    uintptr_t cls = ClassNamed("GFxMovieInfo");     // WFC (2010 GFxUI); later UE3 builds call it SwfMovie
+    if (!cls) cls = ClassNamed("SwfMovie");
+    if (!cls) { Log("netui: no GFxMovieInfo / SwfMovie class"); return; }
+    int off = EngineFindPropOnClass(cls, "RawData", "Array");
+    if (off <= 0) off = 0x28;
+    CreateDirectoryA(dir.c_str(), nullptr);
+    int n = 0;
+    for (uint32_t i = 0, cnt = ObjCount(); i < cnt; i++) {
+        const uintptr_t x = ObjAt(i);
+        if (!x || !IsA(x, cls)) continue;
+        char nm[96] = "";
+        if (!ObjName(x, nm, sizeof nm) || !strncmp(nm, "Default__", 9)) continue;
+        if (filter != "*" && !ContainsCI(nm, filter.c_str())) continue;
+        const uintptr_t data = ReadU32(x + off);
+        const uint32_t num = ReadU32(x + off + 4);
+        if (!data || !num || num > 64u * 1024 * 1024) { Log("netui: swf %s: no data", nm); continue; }
+        std::vector<uint8_t> b(num);
+        if (!ReadMem(data, b.data(), num)) { Log("netui: swf %s: unreadable", nm); continue; }
+        const std::string path = dir + "\\" + nm + ".gfx";
+        FILE* f = nullptr;
+        if (fopen_s(&f, path.c_str(), "wb") || !f) { Log("netui: swf %s: can't write %s", nm, path.c_str()); continue; }
+        fwrite(b.data(), 1, b.size(), f);
+        fclose(f);
+        Log("netui: swf %s %u bytes (%.3s) -> %s", nm, num, (const char*)b.data(), path.c_str());
+        n++;
+    }
+    Log("netui: %d movies dumped (RawData at +0x%X)", n, off);
+}
+
+// ---- "call <object|class|0xADDR> <function> [args]": a UnrealScript function called on the game thread ----
+void FormatFuncParms(uintptr_t func, uintptr_t parms, bool outs, char* out, int cap);
+uintptr_t ParseObj(const std::string& t)
+{
+    if (t.size() >= 3 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) return (uintptr_t)strtoul(t.c_str() + 2, nullptr, 16);
+    uintptr_t o = FindObject(t.c_str());
+    return o && ClassNameIs(o, "Class") ? FirstInstance(o) : o;   // a class name: its first live instance
+}
+
+void RunCallNow(const std::vector<std::string>& tk)
+{
+    if (tk.size() < 3) { Log("netui: usage: call <object|class|0xADDR> <function> [args]"); return; }
+    uintptr_t obj = ParseObj(tk[1]);
+    if (!obj || !IsLiveObject(obj)) { Log("netui: call: object %s not found", tk[1].c_str()); return; }
+    uintptr_t func = strchr(tk[2].c_str(), '.') ? FindObject(tk[2].c_str(), ClassNamed("Function"))
+                                                : FuncOnClass(ObjClass(obj), tk[2].c_str());
+    if (!func) { Log("netui: call: function %s not found on %s", tk[2].c_str(), tk[1].c_str()); return; }
+    std::vector<uint8_t> parms((size_t)std::max(ParmsSize(func), 4) + 16, 0);
+    std::vector<std::wstring> strs;
+    strs.reserve(16);
+    std::vector<int> strOffs;
+    size_t ai = 3;
+    for (const Parm& p : Parms(func)) {
+        if (p.flags & kCpfReturnParm) continue;
+        if (ai >= tk.size()) break;
+        const std::string& a = tk[ai++];
+        if (p.off < 0 || p.off + 12 > (int)parms.size()) continue;
+        uint8_t* d = parms.data() + p.off;
+        if (!_stricmp(p.cls, "StrProperty")) {
+            strs.push_back(W(a));
+            const std::wstring& s = strs.back();
+            uint32_t v[3] = { (uint32_t)(uintptr_t)s.c_str(), (uint32_t)s.size() + 1, (uint32_t)s.size() + 1 };
+            memcpy(d, v, 12);
+            strOffs.push_back(p.off);
+        } else if (!_stricmp(p.cls, "IntProperty")) {
+            int v = (int)strtol(a.c_str(), nullptr, 0); memcpy(d, &v, 4);
+        } else if (!_stricmp(p.cls, "FloatProperty")) {
+            float v = (float)atof(a.c_str()); memcpy(d, &v, 4);
+        } else if (!_stricmp(p.cls, "BoolProperty")) {
+            SetBool(parms.data(), p, a == "1" || !_stricmp(a.c_str(), "true"));
+        } else if (!_stricmp(p.cls, "ByteProperty")) {
+            *d = (uint8_t)strtoul(a.c_str(), nullptr, 0);
+        } else if (!_stricmp(p.cls, "ObjectProperty") || !_stricmp(p.cls, "ClassProperty")) {
+            uint32_t o = (a == "None" || a == "0") ? 0 : (uint32_t)ParseObj(a);
+            memcpy(d, &o, 4);
+        } else {
+            Log("netui: call: parameter %s (%s) left empty", p.name, p.cls);
+        }
+    }
+    char ins[700] = "", outs[900] = "", on[96] = "?";
+    FormatFuncParms(func, (uintptr_t)parms.data(), false, ins, sizeof ins);
+    CallOrigPe(obj, func, parms.data());
+    FormatFuncParms(func, (uintptr_t)parms.data(), true, outs, sizeof outs);
+    ObjName(obj, on, sizeof on);
+    Log("netui: call %s.%s(%s) -> %s", on, tk[2].c_str(), ins, *outs ? outs : "(no outputs)");
+    for (int o : strOffs) memset(parms.data() + o, 0, 12);   // ours, not the engine's allocator
+}
+
+// ---- commands run on the game thread (from a PlayerTick: outside the movies' ActionScript) ----
+std::mutex g_qMu;
+std::vector<std::string> g_cmdQueue;   // g_qMu
+volatile bool g_cmdPending = false;
+volatile DWORD g_cmdSince = 0;          // when the oldest queued command came
+std::unordered_map<uintptr_t, uint8_t> g_tickFn;   // game thread: 1 = an actor timer / tick (no ActionScript under it)
+DWORD g_gameTid = 0;                    // the game thread (the process's first thread)
+
+DWORD MainThreadId()
+{
+    DWORD pid = GetCurrentProcessId(), best = 0;
+    ULONGLONG bestTime = ~0ull;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    THREADENTRY32 te = { sizeof te };
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != pid) continue;
+        HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+        if (!h) continue;
+        FILETIME c, e, k, u;
+        if (GetThreadTimes(h, &c, &e, &k, &u)) {
+            ULONGLONG t = ((ULONGLONG)c.dwHighDateTime << 32) | c.dwLowDateTime;
+            if (t < bestTime) { bestTime = t; best = te.th32ThreadID; }
+        }
+        CloseHandle(h);
+    }
+    CloseHandle(snap);
+    return best;
+}
+
+bool IsTickFn(uintptr_t func)
+{
+    auto it = g_tickFn.find(func);
+    if (it != g_tickFn.end()) return it->second != 0;
+    char nm[64] = "";
+    uint8_t is = ObjName(func, nm, sizeof nm) &&
+                 (!_stricmp(nm, "PlayerTick") || !_stricmp(nm, "UpdateHeadset") || !_stricmp(nm, "Timer")) ? 1 : 0;
+    if (g_tickFn.size() > 8192) g_tickFn.clear();
+    g_tickFn[func] = is;
+    return is != 0;
+}
+
+void RunQueued(const std::string& line)
+{
+    std::vector<std::string> tk = Tokens(line.c_str());
+    if (tk.empty()) return;
+    if (tk[0] == "gfx") GxCommand(tk);
+    else if (tk[0] == "call") RunCallNow(tk);
+    else if (tk[0] == "swfdump") SwfDump(tk.size() > 1 ? tk[1] : "*", tk.size() > 2 ? tk[2] : "C:\\tmp_vr\\wfcswf");
+}
+
+void DrainQueue()
+{
+    std::vector<std::string> q;
+    {
+        std::lock_guard<std::mutex> lk(g_qMu);
+        q.swap(g_cmdQueue);
+        g_cmdPending = false;
+    }
+    for (const std::string& line : q) RunQueued(line);
+}
+
+void QueueCmd(const char* line)
+{
+    std::lock_guard<std::mutex> lk(g_qMu);
+    if (!g_cmdPending) g_cmdSince = GetTickCount();
+    g_cmdQueue.push_back(line);
+    g_cmdPending = true;
+}
+
+// ---- parameter decoding ----
+void FStrUtf8(uintptr_t addr, char* out, int cap)
+{
+    out[0] = 0;
+    struct FStrRaw { uint32_t ptr; int32_t num; int32_t max; } fs = {};
+    if (!ReadMem(addr, &fs, sizeof(fs)) || !fs.ptr || fs.num <= 0 || fs.num > 4096) return;
+    wchar_t wbuf[256] = {};
+    int take = std::min((int)fs.num, 255);
+    if (!ReadMem(fs.ptr, wbuf, (size_t)take * 2)) return;
+    wbuf[take] = 0;
+    for (int i = 0; i < take && wbuf[i]; i++) if (wbuf[i] == L'\r' || wbuf[i] == L'\n') wbuf[i] = L' ';
+    WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, out, cap, nullptr, nullptr);
+    out[cap - 1] = 0;
+}
+
+// UStructProperty's UScriptStruct*: the first pointer after the UProperty part that is a ScriptStruct (found once)
+int g_structPropOff = 0;
+uintptr_t StructOfProp(uintptr_t field)
+{
+    char cn[32];
+    if (g_structPropOff > 0) {
+        uintptr_t s = ReadU32(field + g_structPropOff);
+        return (s && ObjName(ObjClass(s), cn, sizeof cn) && !_stricmp(cn, "ScriptStruct")) ? s : 0;
+    }
+    for (int off = 0x3C; off <= 0x50; off += 4) {
+        uintptr_t s = ReadU32(field + off);
+        if (s && ObjName(ObjClass(s), cn, sizeof cn) && !_stricmp(cn, "ScriptStruct")) {
+            g_structPropOff = off;
+            Log("astrace: StructProperty's struct at +0x%X", off);
+            return s;
+        }
+    }
+    return 0;
+}
+
+// "Name=value, ..." of a property chain at base: mode 0 in parameters, 1 out/return parameters, 2 every field (a
+// struct's members; empty / zero ones left out)
+void FormatFields(uintptr_t first, uintptr_t base, int mode, char* out, int cap, int depth)
+{
+    int o = 0;
+    out[0] = 0;
+    uintptr_t field = first;
+    for (int guard = 0; field && guard < 48 && o < cap - 8; guard++, field = ReadU32(field + 0x2C)) {
+        uint32_t flags = ReadU32(field + 0x38);
+        if (mode != 2) {
+            if (!(flags & kCpfParm)) continue;
+            const bool isOut = (flags & (kCpfOutParm | kCpfReturnParm)) != 0;
+            if ((mode == 1) != isOut) continue;
+        }
+        char nm[64] = "?", cls[48] = "?", val[300] = "";
+        ObjName(field, nm, sizeof nm);
+        ObjName(ObjClass(field), cls, sizeof cls);
+        if (!strstr(cls, "Property")) continue;
+        uintptr_t a = base + (ReadU32(field + 0x30) >> 20);
+        if (mode == 2) {
+            uint32_t v0 = ReadU32(a), v1 = ReadU32(a + 4);
+            if (!_stricmp(cls, "StrProperty") || !_stricmp(cls, "ArrayProperty")) { if (!v1) continue; }
+            else if (!_stricmp(cls, "ByteProperty")) { if (!(v0 & 0xFF)) continue; }
+            else if (!_stricmp(cls, "BoolProperty")) { uint32_t m = ReadU32(field + 0x40); if (!(v0 & (m ? m : 1))) continue; }
+            else if (_stricmp(cls, "StructProperty") && !v0) continue;
+        }
+        if (!_stricmp(cls, "StrProperty")) {
+            char s[280];
+            FStrUtf8(a, s, sizeof s);
+            _snprintf_s(val, _TRUNCATE, "\"%s\"", s);
+        } else if (!_stricmp(cls, "IntProperty")) {
+            _snprintf_s(val, _TRUNCATE, "%d", (int)ReadU32(a));
+        } else if (!_stricmp(cls, "FloatProperty")) {
+            float f = 0; ReadMem(a, &f, 4);
+            _snprintf_s(val, _TRUNCATE, "%g", f);
+        } else if (!_stricmp(cls, "BoolProperty")) {
+            uint32_t m = ReadU32(field + 0x40);
+            _snprintf_s(val, _TRUNCATE, "%s", (ReadU32(a) & (m ? m : 1)) ? "true" : "false");
+        } else if (!_stricmp(cls, "ByteProperty")) {
+            uint8_t b = 0; ReadMem(a, &b, 1);
+            _snprintf_s(val, _TRUNCATE, "%u", b);
+        } else if (!_stricmp(cls, "NameProperty")) {
+            char s[96] = "?"; FNameStr(ReadU32(a), s, sizeof s);
+            _snprintf_s(val, _TRUNCATE, "'%s'", s);
+        } else if (!_stricmp(cls, "ObjectProperty") || !_stricmp(cls, "ClassProperty") || !_stricmp(cls, "ComponentProperty")) {
+            uintptr_t p = ReadU32(a);
+            char s[128] = "None";
+            if (p && !ObjName(p, s, sizeof s)) _snprintf_s(s, _TRUNCATE, "%08X", (unsigned)p);
+            _snprintf_s(val, _TRUNCATE, "%s", s);
+        } else if (!_stricmp(cls, "ArrayProperty")) {
+            _snprintf_s(val, _TRUNCATE, "[%d]", (int)ReadU32(a + 4));
+        } else if (!_stricmp(cls, "StructProperty") && depth < 2) {
+            uintptr_t st = StructOfProp(field);
+            char sub[290] = "";
+            if (st) FormatFields(ReadU32(st + 0x30), a, 2, sub, sizeof sub, depth + 1);
+            if (st) _snprintf_s(val, _TRUNCATE, "{%s}", sub);
+            else _snprintf_s(val, _TRUNCATE, "<%s>", cls);
+        } else {
+            _snprintf_s(val, _TRUNCATE, "<%s>", cls);
+        }
+        int w = _snprintf_s(out + o, cap - o, _TRUNCATE, "%s%s=%s", o ? ", " : "", nm, val);
+        if (w < 0) break;
+        o += w;
+    }
+}
+
+void FormatFuncParms(uintptr_t func, uintptr_t parms, bool outs, char* out, int cap)
+{
+    FormatFields(ReadU32(func + 0x30), parms, outs ? 1 : 0, out, cap, 0);
+}
+
+// true: func is a traced call and has been run (logged around the call)
+bool AsTraceCall(uintptr_t obj, uintptr_t func, void* parms)
+{
+    uint8_t match = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_traceMu);
+        auto it = g_asFuncFilter.find(func);
+        if (it != g_asFuncFilter.end()) {
+            match = it->second;
+        } else {
+            char path[192] = "";
+            if (ObjPath(func, path, sizeof path) &&
+                (!strcmp(g_asTraceFilter, "*") || ContainsCI(path, g_asTraceFilter)))
+                match = 1;
+            if (g_asFuncFilter.size() > 16384) g_asFuncFilter.clear();
+            g_asFuncFilter[func] = match;
+        }
+        if (match && g_asTraceMode == 2) {   // each function once: decided before the call
+            char key[16];
+            _snprintf_s(key, _TRUNCATE, "%08X", (unsigned)func);
+            if (g_asSeen[key]++) return false;
+        }
+    }
+    if (!match || g_asLogged >= kAsLogCap) return false;
+    char ins[700] = "";
+    if (parms) FormatFuncParms(func, (uintptr_t)parms, false, ins, sizeof ins);
+    CallOrigPe(obj, func, parms);
+    char outs[700] = "", path[192] = "?", objName[96] = "?";
+    if (parms) FormatFuncParms(func, (uintptr_t)parms, true, outs, sizeof outs);
+    ObjPath(func, path, sizeof path);
+    ObjName(obj, objName, sizeof objName);
+    int n = 1;
+    if (g_asTraceMode == 0) {
+        std::string key = std::string(path) + "(" + ins + ")" + outs;
+        std::lock_guard<std::mutex> lk(g_traceMu);
+        n = ++g_asSeen[key];
+    }
+    if (n == 1 && InterlockedIncrement(&g_asLogged) <= kAsLogCap)
+        Log("astrace: %s.%s(%s)%s%s", objName, path, ins, *outs ? " -> " : "", outs);
+    return true;
+}
+
+// ---- the game's own multiplayer menus, offline ----
+// OpenPartyLobby (native, exe+0x1EACD0) refuses without a Demonware login (a "log in to play online" box) and, while
+// the campaign is unplayed, shows a "play the campaign first" prompt instead. Both branches are jumped over in
+// memory (the bytes checked first); then it builds the party lobby URL and travels as the game does (a listen
+// TnPartyLobbyGame on UI_PartyLobby_m, which survives its OnLoginFailed and the beacon's chat failure).
+struct BytePatch { uint32_t rva; int n; uint8_t want[6]; uint8_t put[6]; const char* what; };
+const BytePatch kLobbyPatches[] = {
+    { 0x1EACE6, 2, { 0x75, 0x5C }, { 0xEB, 0x5C }, "login check" },
+    { 0x1EADE9, 6, { 0x0F, 0x85, 0x1E, 0x01, 0x00, 0x00 }, { 0xE9, 0x1F, 0x01, 0x00, 0x00, 0x90 }, "campaign hint" },
+};
+bool g_lobbyPatched = false;
+
+void PatchLobbyChecks()
+{
+    if (g_lobbyPatched) return;
+    uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+    for (const BytePatch& p : kLobbyPatches) {
+        uint8_t* at = (uint8_t*)(base + p.rva);
+        if (!memcmp(at, p.put, p.n)) continue;
+        if (memcmp(at, p.want, p.n)) { Log("netui: %s bytes differ at +0x%X, not patched", p.what, p.rva); continue; }
+        DWORD old = 0;
+        if (!VirtualProtect(at, p.n, PAGE_EXECUTE_READWRITE, &old)) continue;
+        memcpy(at, p.put, p.n);
+        VirtualProtect(at, p.n, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), at, p.n);
+        Log("netui: OpenPartyLobby %s skipped (+0x%X)", p.what, p.rva);
+    }
+    g_lobbyPatched = true;
+}
+
+enum NuFn {
+    kFnCheckCanPlayOnline, kFnOpenPartyLobby, kFnPlayPlaylist, kFnPlayPrivateGame, kFnEditPlaylist,
+    kFnRowCount, kFnRowEnabled, kFnReadColl, kFnReadValue, kFnEditGameMode, kFnWriteValue, kFnCount
+};
+struct FnDef { const char* name; const char* cls; };
+const FnDef kFns[kFnCount] = {
+    { "CheckCanPlayOnlineModes", "TnOnlineActionScriptBinding" },
+    { "OpenPartyLobby", "TnOnlineActionScriptBinding" },
+    { "PlayPlaylist", "TnOnlineActionScriptBinding" },
+    { "PlayPrivateGame", "TnOnlineActionScriptBinding" },
+    { "EditPlaylist", "TnOnlineActionScriptBinding" },
+    { "GetCollectionRowCount", "HmDataStoreActionScriptBinding" },
+    { "IsCollectionValueEnabled", "HmDataStoreActionScriptBinding" },
+    { "ReadCollectionValue", "HmDataStoreActionScriptBinding" },
+    { "ReadValue", "HmDataStoreActionScriptBinding" },
+    { "EditGameMode", "TnOnlineActionScriptBinding" },
+    { "WriteValue", "HmDataStoreActionScriptBinding" },
+};
+uintptr_t g_fn[kFnCount] = {};
+bool g_fnResolved = false;
+DWORD g_fnTry = 0;
+
+void ResolveFns()
+{
+    DWORD now = GetTickCount();
+    if (g_fnResolved || now - g_fnTry < 2000) return;
+    g_fnTry = now;
+    int got = 0;
+    for (int i = 0; i < kFnCount; i++) {
+        if (!g_fn[i]) {
+            uintptr_t cls = ClassNamed(kFns[i].cls);
+            if (cls) g_fn[i] = FuncOnClass(cls, kFns[i].name);
+        }
+        if (g_fn[i]) got++;
+    }
+    g_fnResolved = got == kFnCount;
+    if (g_fnResolved) Log("netui: front-end bindings resolved");
+}
+
+bool SetRetBool(uintptr_t func, void* parms, bool v)
+{
+    for (const Parm& p : Parms(func))
+        if (p.flags & kCpfReturnParm) { SetBool((uint8_t*)parms, p, v); return true; }
+    return false;
+}
+
+// ---- engine strings: an FString / ASValue return the caller frees with the engine's allocator ----
+// appRealloc (TWFC.exe RVA 0xE3FEA0, cdecl (orig, bytes), align 8): mov edx,[esp+8]; mov ecx,[GMalloc]; mov eax,[ecx];
+// mov eax,[eax+0C] (Realloc); push 8; push edx ...
+typedef void* (__cdecl* AppReallocFn)(void* orig, uint32_t bytes);
+AppReallocFn AppRealloc()
+{
+    static AppReallocFn fn = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        const uintptr_t p = (uintptr_t)GetModuleHandleW(nullptr) + 0xE3FEA0;
+        static const uint8_t sig[18] = { 0x8B, 0x54, 0x24, 0x08, 0x8B, 0x0D, 0x04, 0x02, 0xB0, 0x12,
+                                         0x8B, 0x01, 0x8B, 0x40, 0x0C, 0x6A, 0x08, 0x52 };
+        uint8_t b[18] = {};
+        if (ReadMem(p, b, sizeof b) && !memcmp(b, sig, sizeof sig)) fn = (AppReallocFn)p;
+        else Log("netui: appRealloc not at +E3FEA0 - the native list texts stay the game's");
+    }
+    return fn;
+}
+
+bool WriteFStr(uint8_t* at, const std::wstring& s)
+{
+    AppReallocFn re = AppRealloc();
+    if (!re) return false;
+    struct { wchar_t* p; int32_t num, max; } fs;
+    memcpy(&fs, at, sizeof fs);
+    const int n = (int)s.size() + 1;
+    wchar_t* p = (wchar_t*)re(fs.p, (uint32_t)n * 2);
+    if (!p) return false;
+    memcpy(p, s.c_str(), (size_t)n * 2);
+    fs.p = p;
+    fs.num = fs.max = n;
+    memcpy(at, &fs, sizeof fs);
+    return true;
+}
+
+// GFxMovie.ASValue's members Type (byte, AS_String = 3) and S (string), found from the struct once
+int g_asTypeOff = -1, g_asStrOff = -1;
+bool AsOffsets(const Parm& p)
+{
+    if (g_asStrOff >= 0 && g_asTypeOff >= 0) return true;
+    uintptr_t st = StructOfProp(p.field);
+    if (!st) return false;
+    char nm[32];
+    uintptr_t f = ReadU32(st + 0x30);
+    for (int g = 0; f && g < 16; g++, f = ReadU32(f + 0x2C)) {
+        if (!ObjName(f, nm, (int)sizeof nm)) continue;
+        const int off = (int)(ReadU32(f + 0x30) >> 20);
+        if (!_stricmp(nm, "Type")) g_asTypeOff = off;
+        else if (!_stricmp(nm, "S")) g_asStrOff = off;
+    }
+    Log("netui: ASValue Type@%d S@%d", g_asTypeOff, g_asStrOff);
+    return g_asStrOff >= 0 && g_asTypeOff >= 0;
+}
+
+// a return / out value: StrProperty = an FString, else an ASValue struct
+void SetRetStr(void* parms, const Parm* p, const std::wstring& s)
+{
+    uint8_t* at = (uint8_t*)parms + p->off;
+    if (!_stricmp(p->cls, "StrProperty")) { WriteFStr(at, s); return; }
+    if (AsOffsets(*p) && WriteFStr(at + g_asStrOff, s)) at[g_asTypeOff] = 3;
+}
+
+// ---- per-function parameter tables (game thread) ----
+std::vector<Parm> g_parms[kFnCount];
+
+const Parm* FnParm(int fn, const char* name, const char* cls = nullptr, uint32_t needFlag = 0)
+{
+    if (g_parms[fn].empty() && g_fn[fn]) g_parms[fn] = Parms(g_fn[fn]);
+    for (const Parm& p : g_parms[fn]) {
+        if (needFlag && !(p.flags & needFlag)) continue;
+        if (!needFlag && (p.flags & kCpfReturnParm)) continue;
+        if (name && _stricmp(p.name, name)) continue;
+        if (cls && _stricmp(p.cls, cls)) continue;
+        return &p;
+    }
+    return nullptr;
+}
+const Parm* FnRet(int fn) { return FnParm(fn, nullptr, nullptr, kCpfReturnParm); }
+std::string StrArg(int fn, void* parms, const char* name = nullptr)
+{
+    const Parm* p = FnParm(fn, name, "StrProperty");
+    return p ? ReadFStr((const uint8_t*)parms + p->off) : std::string();
+}
+int IntArg(int fn, void* parms)
+{
+    const Parm* p = FnParm(fn, nullptr, "IntProperty");
+    return p ? *(int*)((uint8_t*)parms + p->off) : -1;
+}
+
+// ---- Russian texts (\u escapes: the sources aren't compiled as UTF-8) ----
+const wchar_t* const kTxtRefresh = L"\u041E\u0431\u043D\u043E\u0432\u0438\u0442\u044C \u0441\u043F\u0438\u0441\u043E\u043A \u0441\u0435\u0440\u0432\u0435\u0440\u043E\u0432";
+const wchar_t* const kTxtSearching = L"\u041F\u043E\u0438\u0441\u043A \u0441\u0435\u0440\u0432\u0435\u0440\u043E\u0432...";
+const wchar_t* const kTxtDirect = L"\u0412\u0445\u043E\u0434 \u043F\u043E IP: ";
+const wchar_t* const kTxtFilter = L"\u0424\u0438\u043B\u044C\u0442\u0440 \u0441\u0435\u0440\u0432\u0435\u0440\u043E\u0432: ";
+const wchar_t* const kTxtAll = L"\u0432\u0441\u0435";
+const wchar_t* const kTxtSaved = L"\u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D\u043D\u044B\u0435";
+const wchar_t* const kTxtDescRefresh = L"\u0418\u0441\u043A\u0430\u0442\u044C \u0441\u0435\u0440\u0432\u0435\u0440\u044B \u0432 Steam, \u0432 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0439 \u0441\u0435\u0442\u0438 \u0438 \u0432 \u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D\u043D\u043E\u043C \u0441\u043F\u0438\u0441\u043A\u0435.";
+const wchar_t* const kTxtDescDirect = L"\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u044C\u0441\u044F \u043A \u0430\u0434\u0440\u0435\u0441\u0443 \u0438\u0437 twfcvr.ini ([Network] NetDirectAddr).";
+const wchar_t* const kTxtDescFilter = L"\u041A\u0430\u043A\u0438\u0435 \u0441\u0435\u0440\u0432\u0435\u0440\u044B \u043F\u043E\u043A\u0430\u0437\u044B\u0432\u0430\u0442\u044C: \u0432\u0441\u0435, Steam, LAN \u0438\u043B\u0438 \u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D\u043D\u044B\u0435.";
+const wchar_t* const kTxtStSteam = L"Steam: ";
+const wchar_t* const kTxtStNoSteam = L"\u0411\u0435\u0437 Steam (LAN \u0438 IP)";
+const wchar_t* const kTxtStFound = L"  |  \u0441\u0435\u0440\u0432\u0435\u0440\u043E\u0432: %d";
+const wchar_t* const kTxtStSearch = L"  |  \u043F\u043E\u0438\u0441\u043A...";
+const wchar_t* const kTxtDescStatus = L"Steam %d, LAN %d, IP %d. Steam AppID %u.";
+const wchar_t* const kTxtSelf = L" (\u0432\u0430\u0448)";
+const wchar_t* const kTxtUnchecked = L" (?)";
+const wchar_t* const kTxtDescUnchecked = L"\u041D\u0435 \u043F\u0440\u043E\u0432\u0435\u0440\u0435\u043D (\u043D\u0435 \u043E\u0442\u0432\u0435\u0442\u0438\u043B). ";
+const wchar_t* const kTxtDescHost = L"\u0425\u043E\u0441\u0442: ";
+const wchar_t* const kTxtDescAddr = L"\u0410\u0434\u0440\u0435\u0441: ";
+const wchar_t* const kTxtViaSteam = L"\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 \u0447\u0435\u0440\u0435\u0437 Steam.";
+const wchar_t* const kTxtMs = L" \u043C\u0441";
+const wchar_t* const kTxtEmpty = L"\u0421\u0435\u0440\u0432\u0435\u0440\u043E\u0432 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E";
+const wchar_t* const kTxtDescEmpty = L"\u041D\u0430\u0436\u043C\u0438\u0442\u0435, \u0447\u0442\u043E\u0431\u044B \u0438\u0441\u043A\u0430\u0442\u044C \u0441\u043D\u043E\u0432\u0430. \u0421\u0432\u043E\u0439 \u0441\u0435\u0440\u0432\u0435\u0440 - Host Game, \u0447\u0443\u0436\u043E\u0439 - \u043F\u043E IP \u043D\u0438\u0436\u0435.";
+const wchar_t* const kTxtTcp = L"\u0421\u0435\u0442\u0435\u0432\u043E\u0439 \u0434\u0440\u0430\u0439\u0432\u0435\u0440 TCP: ";
+const wchar_t* const kTxtOn = L"\u0432\u043A\u043B";
+const wchar_t* const kTxtOff = L"\u0432\u044B\u043A\u043B";
+const wchar_t* const kTxtDescTcp = L"\u0414\u0440\u0430\u0439\u0432\u0435\u0440 IpDrv.TcpNetDriver \u0434\u043B\u044F Steam \u0438 LAN. \u0414\u0435\u0439\u0441\u0442\u0432\u0443\u0435\u0442 \u0434\u043E \u0432\u044B\u0445\u043E\u0434\u0430 \u0438\u0437 \u0438\u0433\u0440\u044B.";
+constexpr size_t kRowMax = 36;
+
+// s cut to n characters, "..." at its end when it was longer
+std::wstring Clip(const std::wstring& s, size_t n)
+{
+    if (s.size() <= n) return s;
+    return n <= 3 ? s.substr(0, n) : s.substr(0, n - 3) + L"...";
+}
+
+// s without a trailing " (...)" (a map's English name: "Radar (Array)" -> "Radar")
+std::wstring NoParens(const std::wstring& s)
+{
+    if (s.empty() || s.back() != L')') return s;
+    const size_t open = s.rfind(L" (");
+    return open == std::wstring::npos || open == 0 ? s : s.substr(0, open);
+}
+
+// "mode <middle dot> map" with a "-": the menus' row font may have no middle dot
+std::wstring Dash(std::wstring s)
+{
+    for (wchar_t& c : s)
+        if (c == (wchar_t)0x00B7) c = L'-';
+    return s;
+}
+
+// ---- Find Game: our servers as the playlist rows ----
+enum RowKind { kRowServer, kRowRefresh, kRowDirect, kRowFilter, kRowStatus, kRowEmpty, kRowTcp };
+struct Row {
+    RowKind kind; std::string id; std::wstring text; std::string modeTag; int players = 0; std::wstring desc;
+    std::wstring same;  // SameRows compares this one when it's set (a server's row without its ping)
+};
+std::vector<Row> g_rows;          // as last counted (GetCollectionRowCount): the reads and PlayPlaylist index it
+constexpr int kRowIdBase = 9000;  // PlaylistId of row i
+int g_descRow = -1;               // the row the menu selected (EditPlaylist): the description read next is its
+bool g_searching = false;         // our refresh runs (net.cpp's busy is also set by hosting / joining)
+DWORD g_fgAutoNext = 0;           // FindGameWatch: the list searched again by itself while Find Game is open
+
+Row MkRow(RowKind k, const std::wstring& text, const std::wstring& desc)
+{
+    Row r;
+    r.kind = k;
+    r.text = text;
+    r.desc = desc;
+    return r;
+}
+
+std::vector<Row> MakeRows()
+{
+    NetUiState st = NetGetUiState();
+    if (!st.busy) g_searching = false;
+    std::vector<Row> rows, found;
+    int nSrc[3] = {};
+    for (const NetServerEntry& s : st.servers) {
+        if (st.serverFilter == 1 && s.source != kSrvSteam) continue;
+        if (st.serverFilter == 2 && s.source != kSrvLan) continue;
+        if (st.serverFilter == 3 && s.source != kSrvSaved) continue;
+        if ((int)found.size() >= 40) break;
+        if (s.source >= kSrvSteam && s.source <= kSrvSaved) nSrc[s.source]++;
+        Row r;
+        r.kind = kRowServer;
+        r.id = s.id;
+        r.modeTag = s.mode;
+        r.players = s.players;
+        const std::wstring who = W(s.name.empty() ? s.address : s.name);
+        const std::wstring mm = NetFormatServerModeMap(s.mode, s.map, s.address, false);
+        std::wstring core = s.source == kSrvSteam ? L"[Steam] " : s.source == kSrvLan ? L"[LAN] " : L"[IP] ";
+        core += s.mode.empty() && s.map.empty() ? who : Dash(NoParens(mm));
+        wchar_t num[48] = L"";
+        std::wstring tail;
+        if (s.maxPlayers > 0) { swprintf_s(num, L"  %d/%d", s.players, s.maxPlayers); tail = num; }
+        const wchar_t* sfx = s.isLocalSelf ? kTxtSelf : !s.online ? kTxtUnchecked : L"";
+        std::wstring ping;
+        if (s.pingMs >= 0) { swprintf_s(num, L"  %d", s.pingMs); ping = num; ping += kTxtMs; }
+        const std::wstring full = tail + ping + sfx;
+        const size_t room = kRowMax > full.size() + 8 ? kRowMax - full.size() : 8;
+        r.text = Clip(core, room) + full;
+        r.same = Clip(core, room) + tail + sfx;   // (a new ping alone doesn't redraw the list)
+        std::wstring d = kTxtDescHost + Clip(who, 24) + L". ";
+        if (!s.online && !s.isLocalSelf) d += kTxtDescUnchecked;
+        if (!s.mode.empty() || !s.map.empty()) d += mm + L". ";
+        d += s.address.empty() ? std::wstring(kTxtViaSteam) : kTxtDescAddr + W(s.address);
+        r.desc = d;
+        found.push_back(r);
+    }
+    {   // the status row first: who Steam knows us as, what was found
+        std::wstring t = st.bridgeOnline ? kTxtStSteam + Clip(W(st.steamName), 12) : std::wstring(kTxtStNoSteam);
+        wchar_t b[192];
+        if (g_searching) t += kTxtStSearch;
+        else { swprintf_s(b, kTxtStFound, (int)found.size()); t += b; }
+        swprintf_s(b, kTxtDescStatus, nSrc[kSrvSteam], nSrc[kSrvLan], nSrc[kSrvSaved], st.appId);
+        rows.push_back(MkRow(kRowStatus, t, b));
+        for (const Row& f : found) rows.back().players += f.players;   // (its "players" line: all found)
+    }
+    rows.insert(rows.end(), found.begin(), found.end());
+    if (found.empty()) rows.push_back(MkRow(kRowEmpty, g_searching ? kTxtSearching : kTxtEmpty, kTxtDescEmpty));
+    rows.push_back(MkRow(kRowRefresh, g_searching ? kTxtSearching : kTxtRefresh, kTxtDescRefresh));
+    const std::wstring direct = W(g_cfg.netDirectAddr[0] ? g_cfg.netDirectAddr : "127.0.0.1:7777");
+    rows.push_back(MkRow(kRowDirect, kTxtDirect + direct, kTxtDescDirect));
+    const wchar_t* fl = st.serverFilter == 1 ? L"Steam" : st.serverFilter == 2 ? L"LAN" : st.serverFilter == 3 ? kTxtSaved : kTxtAll;
+    rows.push_back(MkRow(kRowFilter, std::wstring(kTxtFilter) + fl, kTxtDescFilter));
+    rows.push_back(MkRow(kRowTcp, std::wstring(kTxtTcp) + (st.tcpDriver ? kTxtOn : kTxtOff), kTxtDescTcp));
+    return rows;
+}
+
+bool SameRows(const std::vector<Row>& a, const std::vector<Row>& b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++)
+        if (a[i].kind != b[i].kind || a[i].id != b[i].id || a[i].modeTag != b[i].modeTag ||
+            (a[i].same.empty() || b[i].same.empty() ? a[i].text != b[i].text : a[i].same != b[i].same)) return false;
+    return true;
+}
+
+void RefreshServers()
+{
+    g_searching = true;
+    g_fgAutoNext = GetTickCount() + 15000;
+    NetUiRefreshServers();
+}
+
+// ---- the party lobby movie (PartyLobby_GFX): the one that has the lobby's menu anchor ----
+const char* const kPlaylistsMenu = "_root.lobby_mc.menuAnchor_mc.menuMultiplayerPlaylists_mc";
+const char* const kPartyMenu = "_root.lobby_mc.menuAnchor_mc.menu_mc";
+
+void* LobbyView()
+{
+    for (const MovieRef& r : Movies()) {
+        GxVal v;
+        if (r.view && GxGet(r.view, "_root.lobby_mc.menuAnchor_mc._visible", &v) && (v.type & 0xF) == 2) return r.view;
+    }
+    return nullptr;
+}
+
+bool GxCall(void* view, const char* path)
+{
+    GxVal r;
+    return GxInvoke(view, path, &r, nullptr, 0);
+}
+
+bool GxSetText(void* view, const char* path, const char* text)
+{
+    GxVal v = {};
+    v.type = 4;
+    v.s = text;
+    return GxSet(view, path, &v);
+}
+
+bool GxReadBool(void* view, const char* path, bool* out)
+{
+    GxVal v;
+    if (!GxGet(view, path, &v) || (v.type & 0xF) != 2) return false;
+    *out = v.b;
+    return true;
+}
+
+// ---- Find Game redrawn when its rows change (a refresh's results, the filter row) ----
+// The playlists menu (attached as menuAnchor_mc.menuMultiplayerPlaylists_mc) reads its rows once, in its frame
+// script. Its closeMenu() and the party menu's findGame_mc.onClick() open it anew, and its currentFocus setter puts
+// the focus back on the row it was on. Done from an actor timer's ProcessEvent (not under the movie's own
+// ActionScript: PlayPlaylist comes from the row's onClick, the menu can't be removed under it).
+uint32_t g_fgVer = 0;
+DWORD g_fgNext = 0;
+int g_fgFocus = -1;          // the row to put the focus back on, once the menu opened anew has read its rows
+bool g_fgCounted = false;    // (it has: OnRowCount)
+DWORD g_fgFocusUntil = 0;
+
+bool PlaylistsOpen(void* view)
+{
+    char path[160];
+    bool open = false;
+    sprintf_s(path, "%s._visible", kPlaylistsMenu);
+    return view && GxReadBool(view, path, &open) && open;
+}
+
+void FindGameWatch()
+{
+    const DWORD now = GetTickCount();
+    if (g_fgFocus >= 0 && (g_fgCounted || (int)(now - g_fgFocusUntil) > 0)) {
+        char path[160], item[32];
+        sprintf_s(item, "listItem%d_mc", g_fgFocus);
+        sprintf_s(path, "%s.currentFocus", kPlaylistsMenu);
+        void* view = g_fgCounted ? LobbyView() : nullptr;
+        Log("netui: Find Game focus back on row %d%s", g_fgFocus, view && GxSetText(view, path, item) ? "" : " - failed");
+        g_fgFocus = -1;
+    }
+    // while Find Game is open the list searches again every 15 s, quietly (only new results redraw it)
+    if ((int)(now - g_fgAutoNext) >= 0) {
+        g_fgAutoNext = now + 1000;
+        if (PlaylistsOpen(LobbyView()) && !NetGetUiState().busy) {
+            g_fgAutoNext = now + 15000;
+            Log("netui: Find Game open: servers searched again");
+            NetUiRefreshServers();
+        }
+    }
+    if ((int)(now - g_fgNext) < 0) return;
+    g_fgNext = now + 200;
+    const uint32_t ver = NetUiVersion();
+    if (ver == g_fgVer) return;
+    const std::vector<Row> rows = MakeRows();
+    if (SameRows(rows, g_rows)) { g_fgVer = ver; return; }
+    void* view = LobbyView();
+    if (!PlaylistsOpen(view)) { g_fgVer = ver; return; }   // read when it opens
+    char path[160], focus[64] = "";
+    sprintf_s(path, "%s._currentFocus._name", kPlaylistsMenu);
+    int cur = 0;
+    GxVal fv;
+    if (GxGet(view, path, &fv) && GxCopyStr(fv, focus, sizeof focus)) sscanf_s(focus, "listItem%d_mc", &cur);
+    int to = std::max(0, std::min(cur, (int)rows.size() - 1));
+    if (cur >= 0 && cur < (int)g_rows.size())
+        for (int i = 0; i < (int)rows.size(); i++)
+            if (rows[i].kind == g_rows[cur].kind && rows[i].id == g_rows[cur].id) { to = i; break; }
+    g_fgVer = ver;
+    g_fgNext = now + 600;
+    const int had = (int)g_rows.size();
+    g_fgCounted = false;
+    g_fgFocus = to > 0 ? to : -1;
+    g_fgFocusUntil = now + 2000;
+    sprintf_s(path, "%s.closeMenu", kPlaylistsMenu);
+    const bool closed = GxCall(view, path);
+    char click[160];
+    sprintf_s(click, "%s.findGame_mc.onClick", kPartyMenu);
+    const bool opened = GxCall(view, click);   // (its frame script reads the rows in the movie's next Advance)
+    Log("netui: Find Game rows changed (%d -> %d rows): menu opened anew (%d%d), focus row %d", had, (int)rows.size(),
+        closed, opened, to);
+}
+
+void RunRow(int i)
+{
+    if (i < 0 || i >= (int)g_rows.size()) { Log("netui: Find Game row %d out of range", i); return; }
+    const Row r = g_rows[i];
+    Log("netui: Find Game row %d (kind %d)", i, (int)r.kind);
+    switch (r.kind) {
+    case kRowServer: NetUiConnectServer(r.id); break;
+    case kRowRefresh: RefreshServers(); break;
+    case kRowDirect: NetUiDirectJoin(); break;
+    case kRowFilter: NetUiSetServerFilter((NetGetUiState().serverFilter + 1) % 4); break;
+    case kRowStatus: case kRowEmpty: RefreshServers(); break;
+    case kRowTcp: {
+        const bool on = !NetGetUiState().tcpDriver;
+        Log("netui: TcpNetDriver %s%s", on ? "on" : "off", NetSetTcpDriver(on) ? "" : " - failed");
+        break;
+    }
+    }
+}
+
+// ---- the data store reads of the playlists list ----
+bool IsPlaylists(const std::string& m) { return ContainsCI(m, "<TnMenuItems:") && ContainsCI(m, "Playlists>"); }
+
+// a row index parameter moved to a row the game has (0) for the original call, put back after
+struct RowSwap {
+    int* p = nullptr;
+    int saved = 0;
+    RowSwap(void* parms, const Parm* rp) {
+        if (rp) { p = (int*)((uint8_t*)parms + rp->off); saved = *p; *p = 0; }
+    }
+    ~RowSwap() { if (p) *p = saved; }
+};
+
+bool OnRowCount(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const Parm* ret = FnRet(kFnRowCount);
+    if (!ret || !IsPlaylists(StrArg(kFnRowCount, parms))) return false;
+    CallOrigPe(obj, func, parms);
+    const bool first = g_rows.empty();
+    g_rows = MakeRows();
+    *(int*)((uint8_t*)parms + ret->off) = (int)g_rows.size();
+    g_fgCounted = true;
+    g_fgVer = NetUiVersion();
+    if (first) {
+        Log("netui: Find Game: our %d rows", (int)g_rows.size());
+        RefreshServers();
+    }
+    return true;
+}
+
+bool OnRowEnabled(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const Parm* ret = FnRet(kFnRowEnabled);
+    const Parm* rp = FnParm(kFnRowEnabled, nullptr, "IntProperty");
+    if (!ret || !rp || !IsPlaylists(StrArg(kFnRowEnabled, parms))) return false;
+    {
+        RowSwap sw(parms, rp);
+        CallOrigPe(obj, func, parms);
+    }
+    SetBool((uint8_t*)parms, *ret, true);
+    return true;
+}
+
+bool OnReadColl(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const Parm* ret = FnRet(kFnReadColl);
+    const Parm* rp = FnParm(kFnReadColl, nullptr, "IntProperty");
+    const Parm* tp = FnParm(kFnReadColl, nullptr, "NameProperty");
+    if (!ret || !rp || !tp || !IsPlaylists(StrArg(kFnReadColl, parms))) return false;
+    const int row = *(int*)((uint8_t*)parms + rp->off);
+    char tag[64] = "";
+    FNameStr(*(uint32_t*)((uint8_t*)parms + tp->off), tag, sizeof tag);
+    {
+        RowSwap sw(parms, rp);
+        CallOrigPe(obj, func, parms);
+    }
+    if (row < 0 || row >= (int)g_rows.size()) return true;
+    const Row& r = g_rows[row];
+    auto set = [&](const std::wstring& t) { SetRetStr(parms, ret, t); };
+    static std::string s_unknown;
+    if (!_stricmp(tag, "DisplayName") || !_stricmp(tag, "FriendlyName")) set(r.text);
+    else if (!_stricmp(tag, "PlaylistId")) set(std::to_wstring(kRowIdBase + row));
+    else if (!_stricmp(tag, "OnlinePlayers")) set(std::to_wstring(r.players));   // (the menu shows parseInt of it)
+    else if (!_stricmp(tag, "GameModeTag")) set(W(r.modeTag));
+    else if (s_unknown.find(std::string(tag) + ";") == std::string::npos) {
+        s_unknown += std::string(tag) + ";";
+        Log("netui: Find Game reads column '%s' (left the game's row 0 value)", tag);
+    }
+    return true;
+}
+
+bool OnReadValue(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const Parm* ret = FnRet(kFnReadValue);
+    if (!ret || g_descRow < 0 || _stricmp(StrArg(kFnReadValue, parms).c_str(), "<CurrentGame:GameModeFriendlyRules>"))
+        return false;
+    // the playlists menu's selectionUpdated: EditPlaylist(the row's id), then this as the row's description
+    const int row = g_descRow;
+    g_descRow = -1;
+    CallOrigPe(obj, func, parms);
+    if (row < (int)g_rows.size()) SetRetStr(parms, ret, g_rows[row].desc);
+    return true;
+}
+
+// ---- Host Game settings (mc_menuMultiplayerGameModeSettings): its map row lists our maps for the mode ----
+// The menu builds a row per GetDataStoreFields('TnGameSettings') field: GetCollectionRowCount / ReadCollectionValue
+// (FriendlyName) give the choices, ReadValue the one shown first; Create writes each row's FriendlyName back
+// (WriteValue), then PlayPrivateGame(SettingsConfigName). The field with "Map" in its name is ours.
+int g_hostMode = -1;   // the mode the Host Game list selected last (EditGameMode)
+
+bool IsMapField(const std::string& m)
+{
+    return g_hostMode >= 0 && ContainsCI(m, "<TnGameSettings:") && ContainsCI(m, "Map");
+}
+
+std::wstring HostMapLabel(int i) { return Dash(NetMapLabel(g_hostMode, i, false)); }
+
+int HostMapShown()
+{
+    const NetUiState st = NetGetUiState();
+    return st.selMode == g_hostMode ? st.selMap : 0;
+}
+
+// a value argument: an FString, or an ASValue's S
+std::wstring ArgStrW(const void* parms, const Parm* p)
+{
+    const uint8_t* at = (const uint8_t*)parms + p->off;
+    if (!_stricmp(p->cls, "StrProperty")) return ReadFStrW(at);
+    return AsOffsets(*p) ? ReadFStrW(at + g_asStrOff) : std::wstring();
+}
+
+// a string from the menus' ActionScript may come back as our UTF-8 bytes read through the ANSI code page
+std::wstring UnAnsi(const std::wstring& w)
+{
+    char b[1024] = "";
+    BOOL lossy = FALSE;
+    if (!WideCharToMultiByte(CP_ACP, 0, w.c_str(), -1, b, sizeof b, nullptr, &lossy) || lossy) return w;
+    wchar_t o[512] = L"";
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, b, -1, o, 511)) return w;
+    return o;
+}
+
+bool OnMapRowCount(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const Parm* ret = FnRet(kFnRowCount);
+    const std::string m = StrArg(kFnRowCount, parms);
+    if (!ret || !IsMapField(m)) return false;
+    CallOrigPe(obj, func, parms);
+    const int had = *(int*)((uint8_t*)parms + ret->off), n = NetUiMapCount(g_hostMode);
+    *(int*)((uint8_t*)parms + ret->off) = n;
+    Log("netui: host settings %s: our %d maps (the game had %d)", m.c_str(), n, had);
+    return true;
+}
+
+bool OnMapReadColl(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const Parm* ret = FnRet(kFnReadColl);
+    const Parm* rp = FnParm(kFnReadColl, nullptr, "IntProperty");
+    if (!ret || !rp || !IsMapField(StrArg(kFnReadColl, parms))) return false;
+    const int row = *(int*)((uint8_t*)parms + rp->off);
+    {
+        RowSwap sw(parms, rp);
+        CallOrigPe(obj, func, parms);
+    }
+    if (row >= 0 && row < NetUiMapCount(g_hostMode)) SetRetStr(parms, ret, HostMapLabel(row));
+    return true;
+}
+
+bool OnMapReadValue(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const Parm* ret = FnRet(kFnReadValue);
+    if (!ret || !IsMapField(StrArg(kFnReadValue, parms))) return false;
+    CallOrigPe(obj, func, parms);
+    SetRetStr(parms, ret, HostMapLabel(HostMapShown()));
+    return true;
+}
+
+// the value parameter: the one after the field's markup string
+const Parm* WriteValueArg()
+{
+    const Parm* field = FnParm(kFnWriteValue, nullptr, "StrProperty");
+    if (g_parms[kFnWriteValue].empty()) return nullptr;
+    for (const Parm& p : g_parms[kFnWriteValue])
+        if (&p != field && !(p.flags & kCpfReturnParm)) return &p;
+    return nullptr;
+}
+
+bool OnWriteValue(void* parms)
+{
+    const std::string m = StrArg(kFnWriteValue, parms);
+    if (!IsMapField(m)) return false;
+    const Parm* ap = WriteValueArg();
+    if (!ap) return false;
+    const std::wstring raw = ArgStrW(parms, ap), val = UnAnsi(raw);
+    for (int i = 0, n = NetUiMapCount(g_hostMode); i < n; i++) {
+        const std::wstring l = HostMapLabel(i);
+        const size_t par = l.rfind(L'(');   // "... (Seed)": the ASCII part survives any code page
+        const size_t tl = par == std::wstring::npos ? 0 : l.size() - par;
+        const bool tail = tl && raw.size() >= tl && !raw.compare(raw.size() - tl, tl, l, par, std::wstring::npos);
+        if (l == val || l == raw || tail) {
+            NetUiSelect(g_hostMode, i);
+            Log("netui: host map %d %s", i, U8(l).c_str());
+            return true;   // the game's own field stays as it was
+        }
+    }
+    Log("netui: host map \"%s\" not one of ours", U8(val).c_str());
+    return true;
+}
+
+// a binding call from the movies: true when answered here (the game's function is not run)
+bool NativeMenuCall(int fn, uintptr_t func, uintptr_t obj, void* parms)
+{
+    switch (fn) {
+    case kFnCheckCanPlayOnline:
+        return SetRetBool(func, parms, true);
+    case kFnOpenPartyLobby: {
+        const std::string gts = StrArg(kFnOpenPartyLobby, parms);
+        PatchLobbyChecks();
+        NetSetTcpDriver(true);
+        NetProtectLobbyEntry(20000);
+        g_rows.clear();
+        g_hostMode = -1;
+        Log("netui: OpenPartyLobby(%s): offline party lobby over TcpNetDriver", gts.c_str());
+        return false;   // the game's own: the lobby URL and the travel
+    }
+    case kFnPlayPlaylist: {
+        const int id = IntArg(kFnPlayPlaylist, parms);
+        Log("netui: PlayPlaylist(%d)", id);
+        if (id < kRowIdBase) return false;
+        RunRow(id - kRowIdBase);
+        return true;
+    }
+    case kFnPlayPrivateGame: {
+        // Host Game: the mode list's SettingsConfigName (TDM DM DOM CTF EXT KOTH) -> our listen server
+        const std::string name = StrArg(kFnPlayPrivateGame, parms);
+        const int mode = NetUiModeByTag(name.c_str());
+        Log("netui: PlayPrivateGame(\"%s\") -> mode %d", name.c_str(), mode);
+        if (mode < 0) return false;
+        NetUiSelect(mode, -1);
+        NetUiHost();
+        return true;
+    }
+    case kFnEditPlaylist: {
+        const int id = IntArg(kFnEditPlaylist, parms);
+        g_descRow = id >= kRowIdBase ? id - kRowIdBase : -1;
+        return g_descRow >= 0;   // one of ours: not a playlist the game knows
+    }
+    case kFnEditGameMode: {
+        const std::string tag = StrArg(kFnEditGameMode, parms);
+        g_hostMode = NetUiModeByTag(tag.c_str());
+        Log("netui: EditGameMode(\"%s\") -> mode %d", tag.c_str(), g_hostMode);
+        return false;   // the game's own: the mode's settings and description
+    }
+    case kFnWriteValue: return OnWriteValue(parms);
+    case kFnRowCount: return OnMapRowCount(obj, func, parms) || OnRowCount(obj, func, parms);
+    case kFnRowEnabled: return OnRowEnabled(obj, func, parms);
+    case kFnReadColl: return OnMapReadColl(obj, func, parms) || OnReadColl(obj, func, parms);
+    case kFnReadValue: return OnMapReadValue(obj, func, parms) || OnReadValue(obj, func, parms);
+    }
+    return false;
+}
+
+// true: the call was handled here (the original is not run by the stub)
+bool __cdecl PePre(uintptr_t func, uintptr_t obj, void* parms)
+{
+    const bool gameThread = GetCurrentThreadId() == g_gameTid;
+    if (g_cmdPending && gameThread &&
+        (IsTickFn(func) || GetTickCount() - g_cmdSince > 3000))   // paused (no timers): after 3 s from any call
+        DrainQueue();
+    if (gameThread) {
+        if (!g_fnResolved) ResolveFns();
+        if (!g_rows.empty() && IsTickFn(func)) FindGameWatch();
+        for (int i = 0; i < kFnCount; i++)
+            if (func == g_fn[i] && func) {
+                if (parms && NativeMenuCall(i, func, obj, parms)) return true;
+                break;
+            }
+    }
+    if (g_asTraceActive) {
+        if (GetTickCount() > g_asTraceUntil) g_asTraceActive = false;
+        else if (AsTraceCall(obj, func, parms)) return true;
+    }
+    return false;
+}
+
+// entry: [esp] ret, [esp+4] obj, [esp+8] parms, EAX func
+__declspec(naked) void HookProcessEvent()
+{
+    __asm {
+        pushad                      // eax at [esp+28]; obj now at [esp+36], parms at [esp+40]
+        mov  ecx, [esp + 40]
+        mov  edx, [esp + 36]
+        push ecx                    // parms
+        push edx                    // obj
+        push eax                    // func
+        call PePre
+        add  esp, 12
+        test al, al
+        jnz  handled
+        popad
+        jmp  dword ptr [g_peTramp]
+    handled:
+        popad
+        ret  8
+    }
+}
+
+uint32_t ExeTimestamp(uintptr_t base)
+{
+    auto dos = (const IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    auto nt = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    return nt->Signature == IMAGE_NT_SIGNATURE ? nt->FileHeader.TimeDateStamp : 0;
+}
+
+bool InstallPeHook()
+{
+    if (g_peHooked) return true;
+    MH_Initialize();
+    uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+    if (ExeTimestamp(base) != kExpectedTimestamp) {
+        Log("netui: TWFC.exe build mismatch, ProcessEvent hook skipped");
+        return false;
+    }
+    uint8_t* pe = (uint8_t*)(base + kRvaProcessEvent);
+    static const uint8_t kSig[11] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x44, 0x53, 0x56, 0x57, 0x8B, 0xF8 };
+    uint8_t got[11] = {};
+    if (!ReadMem((uintptr_t)pe, got, sizeof got) || memcmp(got, kSig, sizeof kSig)) {
+        Log("netui: ProcessEvent signature mismatch at %08X, hook skipped", (unsigned)(uintptr_t)pe);
+        return false;
+    }
+    void* tramp = nullptr;
+    MH_STATUS s = MH_CreateHook(pe, (void*)&HookProcessEvent, &tramp);
+    if (s == MH_OK) {
+        g_peTramp = (uintptr_t)tramp;
+        s = MH_EnableHook(pe);
+    }
+    g_peHooked = s == MH_OK;
+    Log("netui: ProcessEvent hook=%s (%08X)", g_peHooked ? "ok" : "fail", (unsigned)(uintptr_t)pe);
+    return g_peHooked;
+}
+
+} // namespace
+
+void NativeUiStart()
+{
+    g_gameTid = MainThreadId();
+    Log("netui: game thread %lu", g_gameTid);
+    InstallPeHook();
+}
+
+bool NativeUiCommand(const char* args)
+{
+    if (!_strnicmp(args, "gfx ", 4) || !_stricmp(args, "gfx") || !_strnicmp(args, "call ", 5) ||
+        !_strnicmp(args, "swfdump", 7)) {
+        if (!InstallPeHook()) return true;
+        QueueCmd(args);
+        return true;
+    }
+    if (!_stricmp(args, "astrace 0")) {
+        g_asTraceActive = false;
+        Log("astrace: off (%ld logged)", g_asLogged);
+        return true;
+    }
+    if (!_stricmp(args, "astrace") || !_strnicmp(args, "astrace ", 8)) {
+        DWORD dur = 120000;
+        char filt[64] = "", flag[16] = "";
+        int ms = 0;
+        if (!_strnicmp(args, "astrace ", 8))
+            sscanf_s(args + 8, "%d %63s %15s", &ms, filt, (unsigned)sizeof filt, flag, (unsigned)sizeof flag);
+        if (ms > 100) dur = (DWORD)ms;
+        if (!InstallPeHook()) return true;
+        {
+            std::lock_guard<std::mutex> lk(g_traceMu);
+            strcpy_s(g_asTraceFilter, *filt ? filt : "ActionScript");
+            g_asFuncFilter.clear();
+            g_asSeen.clear();
+        }
+        g_asTraceMode = !_stricmp(flag, "all") ? 1 : !_stricmp(flag, "fn") ? 2 : 0;
+        g_asLogged = 0;
+        g_asTraceUntil = GetTickCount() + dur;
+        g_asTraceActive = true;
+        Log("astrace: armed for %lu ms, filter \"%s\", mode %d", dur, g_asTraceFilter, (int)g_asTraceMode);
+        return true;
+    }
+    if (!_strnicmp(args, "asfuncs ", 8)) {
+        const char* filt = args + 8;
+        uintptr_t exe = (uintptr_t)GetModuleHandleW(nullptr);
+        int shown = 0;
+        for (uint32_t i = 0, n = ObjCount(); i < n && shown < 400; i++) {
+            uintptr_t o = ObjAt(i);
+            if (!o) continue;
+            char cls[32] = "", path[192] = "";
+            if (!ObjName(ObjClass(o), cls, sizeof cls) || _stricmp(cls, "Function")) continue;
+            if (!ObjPath(o, path, sizeof path) || !ContainsCI(path, filt)) continue;
+            char sig[600] = "", ret[200] = "";
+            uintptr_t field = ReadU32(o + 0x30);
+            int w = 0;
+            for (int g = 0; field && g < 32; g++, field = ReadU32(field + 0x2C)) {
+                uint32_t fl = ReadU32(field + 0x38);
+                if (!(fl & kCpfParm)) continue;
+                char nm[64] = "?", pc[48] = "?";
+                ObjName(field, nm, sizeof nm);
+                ObjName(ObjClass(field), pc, sizeof pc);
+                if (fl & kCpfReturnParm) { _snprintf_s(ret, _TRUNCATE, " : %s", pc); continue; }
+                int k = _snprintf_s(sig + w, sizeof sig - w, _TRUNCATE, "%s%s%s %s@%u", w ? ", " : "",
+                    (fl & kCpfOutParm) ? "out " : "", pc, nm, ReadU32(field + 0x30) >> 20);
+                if (k < 0) break;
+                w += k;
+            }
+            uintptr_t fn = ReadU32(o + 0x68);
+            Log("asfuncs: %s(%s)%s flags=%08X func=%s+0x%X", path, sig, ret, ReadU32(o + 0x54),
+                (fn >= exe && fn < exe + 0x2400000) ? "exe" : "?", (unsigned)(fn - exe));
+            shown++;
+        }
+        Log("asfuncs: %d shown", shown);
+        return true;
+    }
+    return false;
+}

@@ -305,6 +305,24 @@ D3D11/DXGI; мод хукает DXGI Present и отдаёт кадры в OpenX
   запрос на 192.168.31.255 и 26.255.255.255, поддельный сервер на адресе домашней сети попал в список, мост
   закрывается вместе с убитой игрой. Не проверено: второй ПК.
 
+### Мультиплеер: родные меню (netui.cpp, перенос из TFOC-VR)
+- Хук ProcessEvent (`PePre`) перехватывает нативные функции `TnOnlineActionScriptBinding` /
+  `HmDataStoreActionScriptBinding` (таблица `kFns`, ищутся по имени и классу).
+- Главное меню > Мультиплеер: `CheckCanPlayOnline` = true, `OpenPartyLobby` снимает проверки логина/кампании,
+  включает TcpNetDriver и защищает вход в лобби (`NetProtectLobbyEntry`).
+- Find Game (`menuMultiplayerPlaylists_mc`): строки плейлистов подменяются нашими (id >= 9000) - фильтр
+  Steam/LAN/IP, найденные серверы, подключение по IP; описание и «Игроков в списке» (сумма игроков, без NaN).
+  Автообновление каждые 15 с (`FindGameWatch`) перерисовывает меню (closeMenu + findGame onClick) с сохранением фокуса.
+- Host Game: режим из `EditGameMode` (`g_hostMode`); строка «Выбор карты» (`<TnGameSettings:MapSelectionMethod>`)
+  отдаёт наши карты режима (`NetUiMapCount`, `NetMapLabel`); `WriteValue` этой строки -> `NetUiSelect`, поле игры
+  не трогается. Create -> `PlayPrivateGame(tag)` -> `NetUiModeByTag` + `NetUiHost` (listen-сервер).
+- Отладка: `mp gfx list|kids|get|set|call <movie#> <path> [args]` (movie 1 = PartyLobby), `mp astrace`,
+  `mp asfuncs`. Строку настроек можно переключить `mp gfx set 1 <...>.listItem1_mc.currentSelectionIndex N`
+  (пад-нажатия в MockXR в эти меню не доходят).
+- Проверено в MockXR: вход в лобби, Find Game со строками и без NaN, Host Game TDM - смена карты на Complex ->
+  хостинг `MP_UND_Complex_BASE_m ... listen`. Не сделано: вид игрового лобби, управление сервером из паузы,
+  kick/ban/миграция хоста, передача лимита времени/очков.
+
 ---
 
 ## 6. Адреса и смещения (TWFC.exe, PE timestamp 1274231782, база 0x10900000)

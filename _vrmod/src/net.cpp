@@ -6,6 +6,7 @@
 //    (twfcvr_servers.txt), and remote VR pose sync (UDP + Steam P2P ch2).
 #include "common.h"
 #include "net.h"
+#include "netui.h"
 #include "MinHook.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -187,6 +188,7 @@ typedef void(__fastcall* QuitMsgBoxTickFn_t)(void* self, void* edx, uint32_t arg
 QuitMsgBoxTickFn_t g_origQuitMsgBoxTick = nullptr;
 bool g_disconnectHookInstalled = false;
 volatile DWORD g_voluntaryLeaveUntil = 0;
+volatile DWORD g_lobbyEntryUntil = 0;   // menu A presses must not count as leaving while the party lobby loads
 
 void QueueBridgeReq(const std::string& req);
 void SetConnectedServerAddr(const char* rawAddr);
@@ -214,7 +216,8 @@ void __cdecl HookDisconnectFront()
     uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
     uintptr_t ret = (uintptr_t)_ReturnAddress();
     uint32_t retOff = (ret >= base) ? (uint32_t)(ret - base) : (uint32_t)ret;
-    const bool voluntary = (g_voluntaryLeaveUntil != 0 && (int)(g_voluntaryLeaveUntil - now) > 0);
+    const bool entering = (g_lobbyEntryUntil != 0 && (int)(g_lobbyEntryUntil - now) > 0);
+    const bool voluntary = !entering && (g_voluntaryLeaveUntil != 0 && (int)(g_voluntaryLeaveUntil - now) > 0);
     if (g_tcpPatched && !voluntary && LiveGameNetMode() >= 2) {
         static DWORD lastLog = 0;
         if (now - lastLog > 2000) {
@@ -1409,6 +1412,12 @@ void NetMarkVoluntaryLeave(uint32_t durationMs)
     g_voluntaryLeaveUntil = until;
 }
 
+void NetProtectLobbyEntry(uint32_t durationMs)
+{
+    DWORD until = GetTickCount() + durationMs;
+    g_lobbyEntryUntil = until ? until : 1;
+}
+
 bool NetTcpDriverEnabled() { return g_tcpPatched; }
 
 bool NetSetTcpDriver(bool enable)
@@ -1476,6 +1485,7 @@ void NetStart()
 {
     EnsureMapLists();
     InstallDisconnectHook();
+    NativeUiStart();
     if (g_cfg.netUseTcpDriver) NetSetTcpDriver(true);
     g_hostInstanceId = GetCurrentProcessId() ^ GetTickCount();
     if (!g_hostInstanceId) g_hostInstanceId = 1;
@@ -1562,6 +1572,36 @@ void NetUiStepMap(int dir)
     int cnt = 0;
     MapListForMode(g_ui.selMode, cnt);
     if (cnt > 0) g_ui.selMap = (g_ui.selMap + cnt + (dir >= 0 ? 1 : -1)) % cnt;
+    g_ui.version++;
+}
+
+// the native menus' host settings: a mode by its settings tag (the listen one: "SV" = Escalation co-op)
+int NetUiModeByTag(const char* tag)
+{
+    if (!tag || !*tag) return -1;
+    for (int i = 0; i < kModeCount; ++i)
+        if (kModes[i].listen && !_stricmp(kModes[i].tag, tag)) return i;
+    return -1;
+}
+
+int NetUiMapCount(int modeIdx)
+{
+    int cnt = 0;
+    MapListForMode(modeIdx, cnt);
+    return cnt;
+}
+
+// mode (its map kept when it stays the same, else the first) and map (< 0: unchanged)
+void NetUiSelect(int modeIdx, int mapIdx)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (modeIdx < 0 || modeIdx >= kModeCount) return;
+    if (g_ui.selMode != modeIdx) { g_ui.selMode = modeIdx; g_ui.selMap = 0; }
+    if (mapIdx >= 0) {
+        int cnt = 0;
+        MapListForMode(modeIdx, cnt);
+        g_ui.selMap = cnt > 0 ? std::min(mapIdx, cnt - 1) : 0;
+    }
     g_ui.version++;
 }
 
@@ -1861,6 +1901,7 @@ void NetUiDirectJoin()
 
 void NetUiLeave()
 {
+    g_lobbyEntryUntil = 0;
     g_voluntaryLeaveUntil = GetTickCount() + 6000;
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -1958,6 +1999,7 @@ void NetHandleCommand(const char* args)
             (unsigned long long)st.txPkts, (unsigned long long)st.rxPkts);
         return;
     }
+    if (NativeUiCommand(args)) return;
     if (!_strnicmp(args, "tcp ", 4)) { NetSetTcpDriver(atoi(args + 4) != 0); return; }
     if (!_stricmp(args, "tab")) { VRDebugMenu("tab 4"); return; }
     if (!_stricmp(args, "servers")) { VRDebugNetView(0); NetUiRefreshServers(); return; }

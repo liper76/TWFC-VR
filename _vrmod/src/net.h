@@ -67,6 +67,9 @@ uint32_t NetUiVersion();
 void NetUiStepMode(int dir);
 void NetUiStepMap(int dir);
 void NetUiStepLobby(int dir);
+int NetUiModeByTag(const char* tag);
+int NetUiMapCount(int modeIdx);
+void NetUiSelect(int modeIdx, int mapIdx);
 void NetUiHost();
 void NetUiUpdateServer();
 bool NetIsHostingServer();
@@ -82,6 +85,8 @@ void NetUiInvite();
 void NetUiDirectJoin();
 void NetUiLeave();
 void NetMarkVoluntaryLeave(uint32_t durationMs = 5000);
+// While set, Demonware DisconnectFront is suppressed even right after a menu A press (party lobby entry)
+void NetProtectLobbyEntry(uint32_t durationMs);
 std::wstring NetModeLabel(int modeIdx, bool en);
 std::wstring NetMapLabel(int modeIdx, int mapIdx, bool en);
 std::wstring NetFormatServerModeMap(const std::string& modeTag, const std::string& mapPkg, const std::string& fallbackAddr, bool en);
