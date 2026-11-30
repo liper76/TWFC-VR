@@ -286,6 +286,8 @@ std::wstring IKVehicleName();              // current vehicle skeleton name, "" 
 bool IKVehicleIsJet();                     // true when current vehicle skeleton is a flying jet/plane
 bool IKVehicleIsTank();                    // true when current vehicle skeleton is a tank (right-hand turret steer)
 void IKDebugBones();                       // debug "bones": dump resolved WFC bone map & leg frames
+void IKDebugLegs(int frames = 12);         // debug "legdbg [frames]": log leg bone transforms & L2W yaw per pass
+void IKOnDrawViewportPass(int pass);       // game.cpp: inspect rendered Mesh LocalToWorld before DrawViewport pass
 bool IKWristWatchFrame(int hand, float axisWorld[3], float normalWorld[3]);   // Stage 5.1: solved forearm axis & dorsal normal
 void IKSetBelt(void* comp, float size = 0); // a component attached to the hips, placed each frame on the belt (or null); its world size (0 = weapons')
 bool IKWeaponHasScope();                    // first person, holding a weapon from ScopeWeapons

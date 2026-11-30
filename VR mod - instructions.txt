@@ -218,15 +218,15 @@ PHYSICAL CONTROLS (new)
   In vehicle form the camera is third person by default (VehicleCamera=1, ChaseDistance / ChaseHeight);
     VehicleCamera=0 - from the cockpit (VehicleEyeHeight / VehicleEyeForward, with vehicle+character profiles).
   Video movies, in-engine cutscenes and menus are on the virtual screen ([VR] Cutscenes3D=1 - cutscenes in 3D
-    around you). CutsceneMode=0 (auto) / 1 (1st-person at pawn eyes) / 2 (3rd-person game camera); CutsceneExitGlide=1
-    glides smoothly back into the robot's visor. MotionBlur=0 and DisableDof=1 keep VR stereo sharp.
+    around you, the game's camera with your head on top). CutsceneExitGlide=1 glides smoothly back into the robot's
+    visor. MotionBlur=0 and DisableDof=1 keep VR stereo sharp.
     Hold any face button (A/B/X/Y for SkipHold=0.6 s) to skip intro/story Bink videos (loading screens are never skipped).
 
 NEW VR BODY, PHYSICS, UI & MULTIPLAYER FEATURES
   Game Menus & VR Settings (5 Tabs):
     - Point either controller's laser at the main menu / pause screen and pull the trigger to click (right stick scrolls).
     - A docked "VR SETTINGS | SERVERS / CO-OP" bar sits above the menu screen for one-click access.
-    - 5 tabs: MAIN (with Comfort/Standard presets, CutsceneMode, MotionBlur/DOF), BODY & HANDS, COMBAT & HUD, CONTROLS,
+    - 5 tabs: MAIN (with Comfort/Standard presets, Cutscenes3D, MotionBlur/DOF), BODY & HANDS, COMBAT & HUD, CONTROLS,
       and ONLINE (Server Browser, Host, My Server).
   Forearm Smartwatch & Holo-Arc Weapon Wheel:
     - Look at your off-hand forearm to reveal the Cybertronian smartwatch (WristMenu=1): live HP bar, cutscene mode

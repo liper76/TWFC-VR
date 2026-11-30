@@ -261,6 +261,7 @@ static void LoadConfig()
     g_cfg.damageVignette = (int)IniFloat(ini, L"HUD", L"DamageVignette", IniFloat(ini, L"VR", L"DamageVignette", (float)g_cfg.damageVignette));
     // Deprecated / removed player-facing features kept off unconditionally so older twfcvr.ini files stay clean
     g_cfg.scope = 0;
+    g_cfg.cutsceneMode = 0;
     g_cfg.immersiveVehicle = 0;
     g_cfg.immersiveHeadRot = 0;
     g_cfg.boostCamFollow = 0;

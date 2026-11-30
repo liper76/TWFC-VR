@@ -1841,6 +1841,7 @@ Vec3 g_frozenPawn;
 Pose g_gunWorld;               // the gun in the world as last posed (front grip for the two-handed hold)
 bool g_gunWorldValid;
 volatile long g_armDump;        // debug "armdump": the right arm's bones as animated, once
+volatile long g_legDbgFrames;   // debug "legdbg [frames]": log leg bone transforms & L2W yaw
 Vec3 g_gripWorld;               // the right hand target (world) when it was posed
 Vec3 g_ctrlWorld[3];            // the right controller's axes then
 
@@ -1990,6 +1991,15 @@ void OnSkelPose(uint8_t* comp)
         static bool moved[kMaxBones], driven[kMaxBones];
         for (int i = 0; i < n; i++) { anim[i] = pose[i] = Load(bases + i * 16); moved[i] = driven[i] = false; }
 
+        static long s_dbgFrame = -1;
+        static int s_dbgCallInFrame = 0;
+        const long gfNow = GameFrameCount();
+        if (gfNow != s_dbgFrame) { s_dbgFrame = gfNow; s_dbgCallInFrame = 0; }
+        ++s_dbgCallInFrame;
+        const float animHipsYaw = (g_sk.hips >= 0 && g_sk.hips < n)
+            ? atan2f(anim[g_sk.hips].ax[0].y, anim[g_sk.hips].ax[0].x) : 0.0f;
+        float hipsFix = 0.0f;   // the yaw the game's aim offset gave the hips, turned back (step 2)
+
         const bool xformOut = CameraTransformOutside();
         const bool showFullBody = CameraCutsceneGlideOutside() || xformOut;
         if (xformOut) {
@@ -2034,6 +2044,32 @@ void OnSkelPose(uint8_t* comp)
                 else if (moved[p]) pose[i] = Compose(Compose(anim[i], Inverse(anim[p])), pose[p]);
                 else continue;
                 moved[i] = true;
+            }
+            // the game's own aim offset turns the hips (and the legs with them) toward where the gun points - in VR
+            // that is the gun hand, so the legs swung round with it while VRIK set the feet by the body: two leg
+            // directions at once. The hips and everything below them (not the spine, already on bind hips) are
+            // turned back by that yaw, round the hips: the legs face where the body does.
+            const int hb = g_sk.hips;
+            const Pose& rh = hips;
+            int k = 0;
+            float best = -1.0f;
+            for (int a = 0; a < 3; a++) {
+                float h = rh.ax[a].x * rh.ax[a].x + rh.ax[a].y * rh.ax[a].y;
+                if (h > best) { best = h; k = a; }
+            }
+            const Vec3 ra = rh.ax[k], aa = anim[hb].ax[k];
+            if (best > 0.25f && aa.x * aa.x + aa.y * aa.y > 0.25f) {
+                hipsFix = remainderf(atan2f(ra.y, ra.x) - atan2f(aa.y, aa.x), 6.2831853f);
+                bool low[kMaxBones] = {};
+                const Vec3 c = pose[hb].pos;
+                for (int i = 0; i < n; i++) {
+                    int p = g_sk.parent[i];
+                    low[i] = i == hb || (p >= 0 && low[p] && !g_sk.bindPose[i]);
+                    if (!low[i]) continue;
+                    pose[i].pos = Add(c, YawRotate(Sub(pose[i].pos, c), hipsFix));
+                    for (auto& ax : pose[i].ax) ax = YawRotate(ax, hipsFix);
+                    moved[i] = true;
+                }
             }
         }
         // the body turns in two parts, as VR body IK usually does (VRIK, VRChat), and stays under the head when you
@@ -2554,6 +2590,23 @@ void OnSkelPose(uint8_t* comp)
         }
         if (eye == 0) g_armDump = 0;
         for (int i = 0; i < n; i++) Store(pose[i], bases + i * 16);
+        if (g_legDbgFrames > 0) {
+            int pYawU = *(int*)((uint8_t*)g_pawn + kActorRotation + 4);
+            Pose rawL2W = Load((float*)(comp + kCompLocalToWorld));
+            float predYaw = atan2f(compToWorld.ax[0].y, compToWorld.ax[0].x) * 57.29578f;
+            float rawYaw = atan2f(rawL2W.ax[0].y, rawL2W.ax[0].x) * 57.29578f;
+            float k2d = 57.29578f;
+            auto wp = [&](int b) -> Vec3 { return (b >= 0 && b < n) ? PointTo(compToWorld, pose[b].pos) : Vec3{}; };
+            Vec3 hpW = wp(g_sk.hips);
+            Vec3 lThW = wp(g_sk.thigh[0]), lKnW = wp(g_sk.knee[0]), lAnW = wp(g_sk.ankle[0]);
+            Vec3 rThW = wp(g_sk.thigh[1]), rKnW = wp(g_sk.knee[1]), rAnW = wp(g_sk.ankle[1]);
+            Log("legdbg pose f=%ld call=%d eye=%d pawnY=%.1f rawL2WY=%.1f predL2WY=%.1f bodyY=%.1f pelvY=%.1f chestY=%.1f headY=%.1f standW=%.2f step=%d/%d animHipsY=%.1f fix=%.1f | H(%.1f,%.1f,%.1f) LTh(%.1f,%.1f) LKn(%.1f,%.1f) LAn(%.1f,%.1f) RTh(%.1f,%.1f) RKn(%.1f,%.1f) RAn(%.1f,%.1f)",
+                gfNow, s_dbgCallInFrame, eye, pYawU * (360.0f / 65536.0f), rawYaw, predYaw,
+                g_bodyYaw * k2d, pelvisYaw * k2d, chestYaw * k2d, g_headYaw * k2d,
+                g_vrikStandW, g_vrikFoot[0].stepping ? 1 : 0, g_vrikFoot[1].stepping ? 1 : 0, animHipsYaw * k2d, hipsFix * k2d,
+                hpW.x, hpW.y, hpW.z, lThW.x, lThW.y, lKnW.x, lKnW.y, lAnW.x, lAnW.y,
+                rThW.x, rThW.y, rKnW.x, rKnW.y, rAnW.x, rAnW.y);
+        }
 
         // ---- remember for the right eye and for the two-handed hold ----
         if (eye == 0) {
@@ -2923,6 +2976,15 @@ static void OnRemoteSkelPose(uint8_t* comp)
 int __fastcall HookSkelUpdate(void* self, void* edx, uint8_t* comp, void* arg)
 {
     int r = g_origSkelUpdate(self, edx, comp, arg);
+    if (g_legDbgFrames > 0 && comp && g_pawn) {
+        __try {
+            uint8_t* pawnMesh = *(uint8_t**)((uint8_t*)g_pawn + kPawnMesh);
+            uint8_t* owner = *(uint8_t**)(comp + kCompOwner);
+            if (comp != pawnMesh && owner == (uint8_t*)g_pawn) {
+                Log("legdbg extra-skel comp=%p (%ls) flags=%X", comp, SkelName(comp), *(uint32_t*)(comp + kCompFlags));
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
     OnSkelPose(comp);
     if (comp && comp == g_armComp && g_armOurs && !g_armBindOff) ArmModelBindPose(comp);
     OnRemoteSkelPose(comp);
@@ -3248,6 +3310,57 @@ void IKDebugBones()
         g_vrikStandW, g_vrikAirW, g_vrikSpinePitch, g_vrikSpineRoll, g_vrikSpineYaw,
         g_vrikFoot[0].valid ? 1 : 0, g_vrikFoot[0].stepping ? 1 : 0,
         g_vrikFoot[1].valid ? 1 : 0, g_vrikFoot[1].stepping ? 1 : 0);
+}
+
+void IKDebugLegs(int frames)
+{
+    int nf = frames > 0 ? frames : 12;
+    if (nf > 60) nf = 60;
+    const Skeleton& k = g_sk;
+    Log("legdbg: arming %d frames (pawn=%p mesh=%p hips=%d chest=%d spine=%d/%d/%d L=%d/%d/%d R=%d/%d/%d)",
+        nf, g_pawn, k.mesh, k.hips, k.chest, k.spine[0], k.spine[1], k.spine[2],
+        k.thigh[0], k.knee[0], k.ankle[0], k.thigh[1], k.knee[1], k.ankle[1]);
+    if (k.mesh) {
+        for (int i = 0; i < k.n; ++i) {
+            const wchar_t* nm = NameOf(BoneName(i));
+            if (!nm) continue;
+            if (wcsstr(nm, L"Leg") || wcsstr(nm, L"Hip") || wcsstr(nm, L"Pelvis") ||
+                wcsstr(nm, L"Spine") || wcsstr(nm, L"Lumbar") || wcsstr(nm, L"Toes") ||
+                i == k.hips || i == k.chest) {
+                Log("legdbg bone %d '%ls': parent=%d group=%u bind=%d armour=%d gear=%d",
+                    i, nm, k.parent[i], (unsigned)k.group[i], k.bindPose[i] ? 1 : 0,
+                    k.armour[i] ? 1 : 0, k.shoulderGear[i] ? 1 : 0);
+            }
+        }
+    }
+    InterlockedExchange(&g_legDbgFrames, nf);
+}
+
+void IKOnDrawViewportPass(int pass)
+{
+    if (g_legDbgFrames <= 0 || !g_pawn) return;
+    __try {
+        uint8_t* comp = *(uint8_t**)((uint8_t*)g_pawn + kPawnMesh);
+        if (!comp) return;
+        float* bases = *(float**)(comp + kCompSpaceBases);
+        int n = *(int*)(comp + kCompSpaceBases + 4);
+        if (!bases || n <= 0 || n > kMaxBones) return;
+        Pose l2w = Load((float*)(comp + kCompLocalToWorld));
+        int pYawU = *(int*)((uint8_t*)g_pawn + kActorRotation + 4);
+        float l2wYaw = atan2f(l2w.ax[0].y, l2w.ax[0].x) * 57.29578f;
+        auto wb = [&](int b) -> Vec3 {
+            if (b < 0 || b >= n) return {};
+            return PointTo(l2w, Load(bases + b * 16).pos);
+        };
+        Vec3 hp = wb(g_sk.hips);
+        Vec3 lTh = wb(g_sk.thigh[0]), lKn = wb(g_sk.knee[0]), lAn = wb(g_sk.ankle[0]);
+        Vec3 rTh = wb(g_sk.thigh[1]), rKn = wb(g_sk.knee[1]), rAn = wb(g_sk.ankle[1]);
+        Log("legdbg draw pass=%d f=%ld pawnY=%.1f l2wY=%.1f l2wPos=(%.1f,%.1f,%.1f) | H(%.1f,%.1f,%.1f) LTh(%.1f,%.1f) LKn(%.1f,%.1f) LAn(%.1f,%.1f) RTh(%.1f,%.1f) RKn(%.1f,%.1f) RAn(%.1f,%.1f)",
+            pass, GameFrameCount(), pYawU * (360.0f / 65536.0f), l2wYaw, l2w.pos.x, l2w.pos.y, l2w.pos.z,
+            hp.x, hp.y, hp.z, lTh.x, lTh.y, lKn.x, lKn.y, lAn.x, lAn.y,
+            rTh.x, rTh.y, rKn.x, rKn.y, rAn.x, rAn.y);
+        if (pass == 0 || pass == 2) InterlockedDecrement(&g_legDbgFrames);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
 void IKInstall()

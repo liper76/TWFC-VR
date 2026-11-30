@@ -137,7 +137,6 @@ static const char kDefaultIni[] =
     "DisableDof=1\n"
     "; 1 = smooth glide from cutscene camera into player eyes\n"
     "CutsceneExitGlide=1\n"
-    "; Cutscene camera mode: 0 = auto, 1 = 1st person (at pawn eyes), 2 = 3rd person (game camera)\n"
     "CutsceneMode=0\n"
     "; Boneworks/Bonelab full VRIK body, narrow hitbox, hand/wall collisions & physical locomotion\n"
     "CrouchLegs=1\n"

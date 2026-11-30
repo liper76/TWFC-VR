@@ -1030,6 +1030,10 @@ static void RunLine(const char* line)
         CameraWallDebug(atoi(line + 8));
     } else if (!strcmp(line, "bones")) {
         IKDebugBones();
+    } else if (!strncmp(line, "legdbg", 6)) {
+        int nf = 12;
+        sscanf_s(line + 6, "%d", &nf);
+        IKDebugLegs(nf);
     } else if (!strncmp(line, "cutscenemode ", 13)) {
         VRDebugCutsceneMode(atoi(line + 13));
     } else if (!strncmp(line, "cubecap ", 8)) {

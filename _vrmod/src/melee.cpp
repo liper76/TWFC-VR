@@ -410,7 +410,7 @@ bool MeleeContact(int hand, bool swinging, DWORD now)
     float pos[3], fwd[3], rel[3];
     if (!player || !IKHandWorld(hand, pos, fwd, rel)) { g_prevValid[hand] = false; return false; }
     const float ws = fmaxf(g_cfg.worldScale, 50.0f);
-    const float reach = 0.35f * ws;
+    const float reach = 0.65f * ws;
     float head[3] = { pos[0] + fwd[0] * reach, pos[1] + fwd[1] * reach, pos[2] + fwd[2] * reach };
     float prev[3] = { head[0], head[1], head[2] };
     if (g_prevValid[hand]) memcpy(prev, g_prevHead[hand], sizeof(prev));
@@ -460,9 +460,9 @@ bool MeleeContact(int hand, bool swinging, DWORD now)
     else { atkDir[0] = 1.0f; atkDir[1] = 0.0f; }
 
     const int kSteps = 8;
-    const float radius = fmaxf(g_cfg.meleeHitRadius * 1.35f, 0.45f * ws);
-    const float halfHeight = fmaxf(radius * 1.9f, 0.85f * ws);
-    const float strikeRange = fmaxf(1.30f * ws, 250.0f);
+    const float radius = fmaxf(g_cfg.meleeHitRadius * 1.85f, 0.70f * ws);
+    const float halfHeight = fmaxf(radius * 2.0f, 1.15f * ws);
+    const float strikeRange = fmaxf(2.15f * ws, 420.0f);
     uint8_t* bestEnemy = nullptr;
     float bestDist2 = 1e30f;
     float bestHitPt[3] = {};
@@ -489,7 +489,7 @@ bool MeleeContact(int hand, bool swinging, DWORD now)
         float hDist = hypotf(dx, dy);
         if (!hit && hDist < strikeRange && fabsf(dz) < halfHeight) {
             float dot = hDist > 1.0f ? (dx * atkDir[0] + dy * atkDir[1]) / hDist : 1.0f;
-            if (dot > 0.35f) {
+            if (dot > 0.25f) {
                 hit = true;
                 hitPt[0] = at.x; hitPt[1] = at.y; hitPt[2] = at.z;
             }
@@ -516,9 +516,9 @@ bool MeleeContact(int hand, bool swinging, DWORD now)
         return true;        // Fallback to native scripted lunge strike (RS) so swing still connects
     }
     // Check physical contact against nearby destructible props / crates / boxes (AABB closest-point + cone)
-    float punchTip[3] = { pos[0] + fwd[0] * (0.55f * ws), pos[1] + fwd[1] * (0.55f * ws), pos[2] + fwd[2] * (0.55f * ws) };
-    float propRad = fmaxf(radius, 0.75f * ws);
-    float coneReach = fmaxf(1.10f * ws, 200.0f);
+    float punchTip[3] = { pos[0] + fwd[0] * (0.85f * ws), pos[1] + fwd[1] * (0.85f * ws), pos[2] + fwd[2] * (0.85f * ws) };
+    float propRad = fmaxf(radius, 0.95f * ws);
+    float coneReach = fmaxf(1.65f * ws, 320.0f);
     uint8_t* bestDest = nullptr;
     float bestDestD = 1e30f;
     float bestDestPt[3] = {};
@@ -535,7 +535,7 @@ bool MeleeContact(int hand, bool swinging, DWORD now)
         if (!hit && d <= coneReach) {
             float dx = chosen[0] - pos[0], dy = chosen[1] - pos[1], dz = chosen[2] - pos[2];
             float hd = hypotf(dx, dy);
-            if (fabsf(dz) < halfHeight && (hd < propRad || (hd > 1.0f && (dx * atkDir[0] + dy * atkDir[1]) / hd > 0.35f)))
+            if (fabsf(dz) < halfHeight && (hd < propRad || (hd > 1.0f && (dx * atkDir[0] + dy * atkDir[1]) / hd > 0.25f)))
                 hit = true;
         }
         if (hit && d < bestDestD) {

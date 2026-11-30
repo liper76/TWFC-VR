@@ -1484,7 +1484,7 @@ static void UpdateGestures(XINPUT_GAMEPAD& p, DWORD now)
         for (int h = 0; h < 2; h++) {
             bool busy = (xr.twoHand && h == S) || (xr.grenade && xr.grenadeHand == h) || g_tg.held[h] >= 0 || PullHoldingProp(h);
             if (busy) continue;
-            bool swinging = speed[h] >= 1.25f;
+            bool swinging = speed[h] >= 1.10f;
             if (MeleeContact(h, swinging, now) && now - xr.meleeAt > 500) {
                 xr.meleeAt = now;
                 xr.meleePulse = 10;
@@ -4372,7 +4372,6 @@ static const SettingItem kSettings[] = {
     { 5, L"Input", L"UISound", L"\x0417\x0432\x0443\x043A\x0438 VR-\x0438\x043D\x0442\x0435\x0440\x0444\x0435\x0439\x0441\x0430", L"VR UI & interaction sounds", 1, 1, 0, 1 },
     { 5, nullptr, L"#", L"\x041A\x0430\x0442\x0441\x0446\x0435\x043D\x044B \x0438 \x043C\x0435\x043D\x044E", L"Cutscenes & menu", 0, 0, 0, 0 },
     { 5, L"VR", L"Cutscenes3D", L"\x0417\x0430\x0441\x0442\x0430\x0432\x043A\x0438 \x0432 3D", L"Cutscenes in 3D", 1, 1, 0, 1 },
-    { 5, L"VR", L"CutsceneMode", L"\x0420\x0435\x0436\x0438\x043C \x043A\x0430\x0442\x0441\x0446\x0435\x043D: 0 \x0430\x0432\x0442\x043E, 1 1-\x0435 \x043B\x0438\x0446\x043E, 2 3-\x0435", L"Cutscene mode: 0 auto, 1 1P, 2 3P", 0, 1, 0, 2 },
     { 5, L"VR", L"CutsceneExitGlide", L"\x041F\x043B\x0430\x0432\x043D\x044B\x0439 \x0432\x043B\x0451\x0442 \x0432 \x0433\x043B\x0430\x0437\x0430 \x043F\x043E\x0441\x043B\x0435 \x043A\x0430\x0442\x0441\x0446\x0435\x043D\x044B", L"Smooth cutscene exit glide", 1, 1, 0, 1 },
     { 5, L"VR", L"MenuRoomTheme", L"\x0424\x043E\x043D \x043C\x0435\x043D\x044E (0 = \x041A\x0438\x0431\x0435\x0440\x0442\x0440\x043E\x043D 360, 1 = \x043A\x0443\x043F\x043E\x043B)", L"Menu 360 room (0 = Cybertron, 1 = dome)", 0, 1, 0, 1 },
     { 5, L"VR", L"MenuCurved", L"\x0418\x0437\x043E\x0433\x043D\x0443\x0442\x044B\x0439 \x044D\x043A\x0440\x0430\x043D \x043C\x0435\x043D\x044E (16:9)", L"Curved 16:9 menu screen", 1, 1, 0, 1 },

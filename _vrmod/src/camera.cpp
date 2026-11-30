@@ -1578,8 +1578,6 @@ static void UpdateBoneworksLocomotion(uintptr_t pawn, bool robotForm, bool onTur
     }
     if (g_pl.prevPhys == 1 && inAir && !climbing && velF[2] > 100.0f && g_cfg.physWeight > 0.05f) {
         float lvx = velF[0], lvy = velF[1], lvz = velF[2];
-        const float sp01 = g_cfg.bonelabSprint ? VRBonelabSprint01() : 0.0f;
-        if (sp01 > 0.25f) { float c = 1.0f + 0.16f * sp01; lvx *= c; lvy *= c; }
         float irlSpring = fmaxf(g_pl.physHeadVelZ - 0.50f, 0.0f) * 0.45f;
         float charge = fminf(g_pl.peakCrouchRecent + irlSpring, 1.0f);
         if (charge >= 0.15f) {
@@ -1588,9 +1586,9 @@ static void UpdateBoneworksLocomotion(uintptr_t pawn, bool robotForm, bool onTur
         }
         g_pl.jumpTakeoffVelXY = { lvx, lvy, 0.0f };
         g_pl.jumpMomentumActive = (hypotf(lvx, lvy) > 120.0f);
-        if (oVel > 0 && (lvz > velF[2] + 5.0f || sp01 > 0.25f)) {
+        if (oVel > 0 && lvz > velF[2] + 5.0f) {
             writeVec(pawn + oVel, { lvx, lvy, lvz });
-            if (lvz > velF[2] + 5.0f) Log("physloc: crouch-jump boost (charge=%.2f, velZ %.0f -> %.0f)", charge, velF[2], lvz);
+            Log("physloc: crouch-jump boost (charge=%.2f, velZ %.0f -> %.0f)", charge, velF[2], lvz);
             velF[0] = lvx; velF[1] = lvy; velF[2] = lvz;
         }
         float jAmp = fminf(0.20f + 0.20f * charge, 0.40f);
@@ -1641,27 +1639,29 @@ static void UpdateBoneworksLocomotion(uintptr_t pawn, bool robotForm, bool onTur
     g_pl.prevPhys = phys;
 
     // ---- D) Stage 3.5: Bonelab Progressive Sprint & Tactical Walk Speed via GroundSpeed / AccelRate ----
+    // Never exceed the game's native running speed (origGroundSpeed): walk starts at 78% and sprints up to 100%.
     const float hSpd = hypotf(velF[0], velF[1]);
-    const float spVal = (g_pl.dbgSprint01 >= 0.0f) ? g_pl.dbgSprint01 : (g_cfg.bonelabSprint ? VRBonelabSprint01() : 0.0f);
+    const float spVal = fminf(fmaxf((g_pl.dbgSprint01 >= 0.0f) ? g_pl.dbgSprint01 : (g_cfg.bonelabSprint ? VRBonelabSprint01() : 0.0f), 0.0f), 1.0f);
     if (!climbing && g_pl.origGroundSpeed > 100.0f && oGS > 0) {
         const bool combatSlow = VRCombatSlow() && (g_pl.dbgSprint01 < 0.05f);
         const DWORD hitEl = now - g_pl.lastDamageTick;
         const float hitSlow = (g_pl.lastDamageTick && hitEl < 500u) ? (0.66f + 0.34f * ((float)hitEl / 500.0f)) : 1.0f;
-        const float speedMul = (combatSlow ? 0.76f : (1.0f + 0.35f * spVal)) * hitSlow;
+        const float baseMul = g_cfg.bonelabSprint ? (0.78f + 0.22f * spVal) : 1.0f;
+        const float speedMul = fminf((combatSlow ? fminf(baseMul, 0.76f) : baseMul) * hitSlow, 1.0f);
         const float targetGS = g_pl.origGroundSpeed * speedMul;
         writeF(pawn + oGS, targetGS);
         float lsX = 0.0f, lsY = 0.0f; VRGetLeftStick(lsX, lsY);
         const bool movingStick = (hypotf(lsX, lsY) > 0.25f) || (g_pl.dbgSprint01 > 0.1f);
         if (onGround && oVel > 0 && movingStick) {
-            if (!combatSlow && spVal > 0.2f && hitSlow > 0.99f && hSpd > g_pl.origGroundSpeed * 0.55f && hSpd < targetGS - 8.0f) {
+            if (!combatSlow && spVal > 0.2f && hitSlow > 0.99f && hSpd > g_pl.origGroundSpeed * 0.45f && hSpd < targetGS - 8.0f) {
                 float sc = (hSpd + (targetGS - hSpd) * fminf(dt / 0.12f, 0.55f)) / hSpd;
                 writeVec(pawn + oVel, { velF[0] * sc, velF[1] * sc, velF[2] });
-            } else if ((combatSlow || hitSlow < 0.99f) && hSpd > targetGS + 15.0f) {
+            } else if ((combatSlow || hitSlow < 0.99f || g_cfg.bonelabSprint) && hSpd > targetGS + 15.0f) {
                 float sc = (hSpd + (targetGS - hSpd) * fminf(dt / 0.10f, 0.55f)) / hSpd;
                 writeVec(pawn + oVel, { velF[0] * sc, velF[1] * sc, velF[2] });
             }
         }
-        if (onGround && !combatSlow && spVal > 0.45f && hSpd > g_pl.origGroundSpeed * 1.06f && now - g_pl.footHapticAt >= 330) {
+        if (onGround && !combatSlow && spVal > 0.45f && hSpd > g_pl.origGroundSpeed * 0.88f && now - g_pl.footHapticAt >= 330) {
             g_pl.footHapticAt = now; g_pl.footSide ^= 1;
             VRHaptic(g_pl.footSide, 0.06f, 0.015f);
         }
@@ -2314,20 +2314,6 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
         IKSetPawn(nullptr, nullptr);
         if (!CameraPlayerView()) UpdateBoneworksLocomotion(0, false, false);
         g_latchValid = false;
-        // Stage 4.7: 1st-person cutscene mode (CutsceneMode=1) anchors camera at live pawn eyes when available
-        bool used1P = false;
-        if (g_cfg.cutsceneMode == 1 && !scripted && ControllerHasPawn(pc)) {
-            void* cutPawn = nullptr;
-            __try { cutPawn = *(void**)((uint8_t*)pc + 0x1C8); } __except (EXCEPTION_EXECUTE_HANDLER) {}
-            Vec3f pLoc = {};
-            int pRot[3] = {};
-            if (cutPawn && ReadActorLocation(cutPawn, pLoc) && ReadActorRotation(cutPawn, pRot)) {
-                Vec3f eyeBase = CameraEyeBase(pLoc, pRot[1] * kUURotToRad);
-                pov->x = eyeBase.x; pov->y = eyeBase.y; pov->z = eyeBase.z;
-                pov->pitch = 0; pov->yaw = pRot[1] & 0xFFFF; pov->roll = 0;
-                used1P = true;
-            }
-        }
         if (scripted) pov->yaw = (int)(pov->yaw + scriptYaw) & 0xFFFF;
         int cutBaseYaw = pov->yaw;
         TPOV right = *pov;
@@ -2335,7 +2321,7 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
         if (pair) { ApplyHeadOnly(&right, eye2); GameSetRightEyeView(right); }
         Vec3 eyeMid = pair ? Vec3{ 0.5f * (pov->x + right.x), 0.5f * (pov->y + right.y), 0.5f * (pov->z + right.z) }
                            : Vec3{ pov->x, pov->y, pov->z };
-        NoteCutsceneFrame(eyeMid, cutBaseYaw, !used1P);
+        NoteCutsceneFrame(eyeMid, cutBaseYaw, true);
         return;
     }
 

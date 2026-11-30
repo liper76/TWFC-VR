@@ -581,10 +581,12 @@ static void __stdcall HookDrawViewport(void* viewport)
                 *(uint32_t*)(cam + 0x1D4) = savedFlags & ~3u;
                 cleared = true;
             } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            IKOnDrawViewportPass(0);
             g_origDrawViewport(viewport);
             if (cleared) __try { *(uint32_t*)(cam + 0x1D4) = savedFlags; } __except (EXCEPTION_EXECUTE_HANDLER) {}
             return;
         }
+        IKOnDrawViewportPass(0);
         g_origDrawViewport(viewport);
         return;
     }
@@ -609,6 +611,7 @@ static void __stdcall HookDrawViewport(void* viewport)
 
     // Pass 1: Left Eye
     g_inStereoPair = true;
+    IKOnDrawViewportPass(1);
     { LARGE_INTEGER t0 = PerfNow(); g_origDrawViewport(viewport); PerfAddSince(kPerfEye0, t0); }
 
     // Pass 2: Right Eye (same world state, separate FSceneViewState for per-eye motion blur & occlusion queries)
@@ -641,6 +644,7 @@ static void __stdcall HookDrawViewport(void* viewport)
         ++*(volatile long*)0x12A2E3DC;   // GFrameNumber
         ++*(volatile long*)0x12A363F0;   // GFrameNumberRenderThread
     }
+    IKOnDrawViewportPass(2);
     { LARGE_INTEGER t0 = PerfNow(); g_origDrawViewport(viewport); PerfAddSince(kPerfEye1, t0); }
     g_drawingRightEye = false;
     g_inStereoPair = false;
