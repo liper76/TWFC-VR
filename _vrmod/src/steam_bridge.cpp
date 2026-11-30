@@ -724,18 +724,33 @@ static int RunSelfTest()
            g_appId, (unsigned long long)g_st.myId, g_st.myName.c_str());
     if (!g_st.steamOk || g_appId != 480 || !g_st.myId) {
         printf("SelfTest: FAIL init\n");
+        BridgeLog("SelfTest: FAIL init (exit 2)");
         return 2;
     }
     std::string h = CmdHost("SV", "MP_ESC_BrokenHope_Base_m", 4);
     printf("SelfTest HOST -> %s\n", h.c_str());
-    if (h.rfind("OK ", 0) != 0 || !g_st.lobbyId) return 3;
-    Sleep(350);
-    std::string l = CmdList();
-    printf("SelfTest LIST ->\n%s\n", l.c_str());
+    if (h.rfind("OK ", 0) != 0 || !g_st.lobbyId) {
+        BridgeLog("SelfTest: FAIL host (exit 3)");
+        return 3;
+    }
+    // a new lobby's data reaches Steam's lobby search after a moment: look for it a few times
     char idNeedle[64];
     _snprintf_s(idNeedle, _TRUNCATE, "id=%llu", (unsigned long long)g_st.lobbyId);
-    bool foundSelf = l.find(idNeedle) != std::string::npos;
+    bool foundSelf = false;
+    DWORD t0 = GetTickCount();
+    for (int attempt = 1; attempt <= 6 && !foundSelf; attempt++) {
+        DWORD wait = GetTickCount() + (attempt == 1 ? 1000 : 1500);
+        while ((int)(wait - GetTickCount()) > 0) { g_api.RunCallbacks(); Sleep(15); }
+        std::string l = CmdList();
+        printf("SelfTest LIST %d ->\n%s\n", attempt, l.c_str());
+        foundSelf = l.find(idNeedle) != std::string::npos;
+        const size_t c = l.find("count=");
+        BridgeLog("SelfTest: list %d after %lu ms: %s lobbies, own lobby %s", attempt, GetTickCount() - t0,
+                  c == std::string::npos ? "?" : l.substr(c + 6, l.find('\n', c) - c - 6).c_str(),
+                  foundSelf ? "found" : "not found");
+    }
     printf("SelfTest foundOwnLobby=%d\n", foundSelf ? 1 : 0);
+    BridgeLog("SelfTest: %s", foundSelf ? "PASS (exit 0)" : "FAIL own lobby not found (exit 4)");
     LeaveCurrentLobby();
     return foundSelf ? 0 : 4;
 }
@@ -743,6 +758,7 @@ static int RunSelfTest()
 int wmain(int argc, wchar_t** argv)
 {
     bool selfTest = false;
+    DWORD parentPid = 0;
     for (int i = 1; i < argc; i++) {
         if (!wcscmp(argv[i], L"--appid") && i + 1 < argc) g_appId = _wtoi(argv[++i]);
         else if (!wcscmp(argv[i], L"--ctrl-port") && i + 1 < argc) g_ctrlPort = _wtoi(argv[++i]);
@@ -753,6 +769,7 @@ int wmain(int argc, wchar_t** argv)
             const wchar_t* tw = argv[++i];
             for (; *tw && g_authToken.size() < 64; ++tw) g_authToken.push_back((char)*tw);
         }
+        else if (!wcscmp(argv[i], L"--parent") && i + 1 < argc) parentPid = (DWORD)_wtoi(argv[++i]);
         else if (!wcscmp(argv[i], L"--selftest")) selfTest = true;
     }
     wchar_t exePath[MAX_PATH];
@@ -784,11 +801,23 @@ int wmain(int argc, wchar_t** argv)
     g_st.poseSock = MakeNonBlockUdp((uint16_t)g_posePort);
     if (g_st.poseSock != INVALID_SOCKET) BridgeLog("Pose: VR IK ch2 relay bound on 127.0.0.1:%d", g_posePort);
 
+    // the game that started us: we end with it (a killed / crashed game sends no QUIT, and an orphaned bridge would
+    // hold the control port, so the next game's bridge could not start)
+    HANDLE parent = parentPid ? OpenProcess(SYNCHRONIZE, FALSE, parentPid) : nullptr;
+    BridgeLog("Ctrl: listening on 127.0.0.1:%d, game pid %lu%s", g_ctrlPort, parentPid,
+              parentPid && !parent ? " (not found)" : "");
     bool running = true;
-    DWORD lastCb = 0;
+    DWORD lastCb = 0, lastParent = 0;
     char cmdBuf[1024];
     while (running) {
         DWORD now = GetTickCount();
+        if (parent && now - lastParent >= 500) {
+            lastParent = now;
+            if (WaitForSingleObject(parent, 0) == WAIT_OBJECT_0) {
+                BridgeLog("Ctrl: the game (pid %lu) is gone: quitting", parentPid);
+                break;
+            }
+        }
         if (g_st.steamOk && now - lastCb >= 15) {
             lastCb = now;
             g_api.RunCallbacks();
@@ -852,6 +881,7 @@ int wmain(int argc, wchar_t** argv)
         }
     }
 
+    if (parent) CloseHandle(parent);
     closesocket(ctrl);
     if (g_st.poseSock != INVALID_SOCKET) {
         closesocket(g_st.poseSock);

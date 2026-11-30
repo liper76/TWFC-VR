@@ -9,6 +9,7 @@
 #include "MinHook.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -154,6 +155,7 @@ std::queue<std::string> g_reqQ;
 HANDLE g_wakeEv = nullptr;
 HANDLE g_thread = nullptr;
 HANDLE g_bridgeProc = nullptr;
+DWORD g_bridgeLastTry = 0;   // the last bridge start (one try per 15 s; 0 = start now)
 volatile bool g_stop = false;
 volatile bool g_tcpPatched = false;
 std::string g_bridgeToken;
@@ -279,6 +281,71 @@ std::wstring Utf8ToW(const char* s)
     return w;
 }
 
+uint64_t ProcCreateTime(HANDLE h)
+{
+    FILETIME c = {}, e = {}, k = {}, u = {};
+    if (!h || !GetProcessTimes(h, &c, &e, &k, &u)) return 0;
+    return ((uint64_t)c.dwHighDateTime << 32) | c.dwLowDateTime;
+}
+
+// Bridges left over by a game that is gone (killed / crashed before NetShutdown sent QUIT; old bridges don't watch
+// their game): such a bridge holds the control port, so ours quits at start ("Ctrl: failed to bind") and Steam shows
+// Spacewar only for a moment or not at all. A bridge is an orphan when its parent process is gone, isn't TWFC.exe, or
+// is a newer process with a reused id; a live TWFC.exe's bridge (another game on this PC) is left alone.
+int KillOrphanBridges(DWORD keepPid)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    std::vector<PROCESSENTRY32W> all;
+    PROCESSENTRY32W pe = { sizeof(pe) };
+    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) all.push_back(pe);
+    CloseHandle(snap);
+    int killed = 0;
+    for (const PROCESSENTRY32W& b : all) {
+        if (_wcsicmp(b.szExeFile, L"twfcvr_steam_bridge.exe") || b.th32ProcessID == keepPid) continue;
+        HANDLE hb = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, b.th32ProcessID);
+        if (!hb) continue;
+        const uint64_t bornB = ProcCreateTime(hb);
+        bool parentOk = false;
+        for (const PROCESSENTRY32W& p : all) {
+            if (p.th32ProcessID != b.th32ParentProcessID || _wcsicmp(p.szExeFile, L"TWFC.exe")) continue;
+            HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p.th32ProcessID);
+            DWORD code = 0;
+            parentOk = hp && GetExitCodeProcess(hp, &code) && code == STILL_ACTIVE && ProcCreateTime(hp) <= bornB;
+            if (hp) CloseHandle(hp);
+        }
+        if (!parentOk) {
+            const BOOL t = TerminateProcess(hb, 0);
+            if (t) WaitForSingleObject(hb, 1000);
+            Log("net: steam bridge pid %lu has no game (parent pid %lu gone): %s", b.th32ProcessID,
+                b.th32ParentProcessID, t ? "ended" : "could not end it");
+            killed += t ? 1 : 0;
+        }
+        CloseHandle(hb);
+    }
+    return killed;
+}
+
+// The bridge dies with this game even when the game is killed or crashes: a kill-on-close job holds it (its handle
+// closes with the game), and the bridge watches its --parent too
+HANDLE BridgeJob()
+{
+    static HANDLE job = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        job = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = {};
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (job && !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li))) {
+            CloseHandle(job);
+            job = nullptr;
+        }
+        if (!job) Log("net: no job object for the steam bridge (err %lu)", GetLastError());
+    }
+    return job;
+}
+
 bool EnsureBridgeStarted()
 {
     if (g_bridgeProc) {
@@ -286,11 +353,15 @@ bool EnsureBridgeStarted()
         if (GetExitCodeProcess(g_bridgeProc, &code) && code == STILL_ACTIVE) return true;
         CloseHandle(g_bridgeProc);
         g_bridgeProc = nullptr;
+        // exit 1: the control port is held - by an orphaned bridge most likely: end it and start ours again now
+        if (code == 1 && KillOrphanBridges(0)) {
+            Log("net: steam bridge: an orphaned bridge held port %d", g_cfg.netControlPort);
+            g_bridgeLastTry = 0;
+        }
     }
-    static DWORD s_lastAttemptMs = 0;
     DWORD nowMs = GetTickCount();
-    if (s_lastAttemptMs && (nowMs - s_lastAttemptMs) < 15000) return false;
-    s_lastAttemptMs = nowMs;
+    if (g_bridgeLastTry && (nowMs - g_bridgeLastTry) < 15000) return false;
+    g_bridgeLastTry = nowMs;
 
     std::wstring dir = ModDir() + L"steam_bridge\\";
     std::wstring exe = dir + L"twfcvr_steam_bridge.exe";
@@ -314,15 +385,20 @@ bool EnsureBridgeStarted()
         return false;
     }
     wchar_t cmd[512];
-    swprintf_s(cmd, L"\"%ls\" --appid %d --ctrl-port %d --game-port %d --tunnel-port %d --pose-port %d --token %S",
+    swprintf_s(cmd, L"\"%ls\" --appid %d --ctrl-port %d --game-port %d --tunnel-port %d --pose-port %d --parent %lu --token %S",
                exe.c_str(), g_cfg.netSteamAppId, g_cfg.netControlPort, g_cfg.netGamePort,
-               g_cfg.netTunnelPort, g_cfg.netBridgePosePort, g_bridgeToken.c_str());
+               g_cfg.netTunnelPort, g_cfg.netBridgePosePort, GetCurrentProcessId(), g_bridgeToken.c_str());
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi = {};
-    if (!CreateProcessW(exe.c_str(), cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi)) {
+    if (!CreateProcessW(exe.c_str(), cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr,
+                        dir.c_str(), &si, &pi)) {
         Log("net: failed to start steam bridge (err %lu)", GetLastError());
         return false;
     }
+    HANDLE job = BridgeJob();
+    if (job && !AssignProcessToJobObject(job, pi.hProcess))
+        Log("net: steam bridge not put in the job (err %lu): its --parent watch ends it with the game", GetLastError());
+    ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     g_bridgeProc = pi.hProcess;
     Log("net: started twfcvr_steam_bridge.exe (pid %lu, appId %d, ctrl %d, game %d, tunnel %d)",
@@ -649,6 +725,27 @@ void PumpHostBeacon()
     }
 }
 
+// the subnet broadcast address of each IPv4 adapter that is up (loopback and point-to-point /32 left out)
+std::vector<in_addr> SubnetBroadcasts(SOCKET s)
+{
+    std::vector<in_addr> v;
+    INTERFACE_INFO ii[32] = {};
+    DWORD got = 0;
+    if (WSAIoctl(s, SIO_GET_INTERFACE_LIST, nullptr, 0, ii, sizeof(ii), &got, nullptr, nullptr) != 0) return v;
+    for (DWORD i = 0; i < got / sizeof(INTERFACE_INFO) && i < 32; i++) {
+        const u_long f = ii[i].iiFlags;
+        if (!(f & IFF_UP) || (f & IFF_LOOPBACK)) continue;
+        const uint32_t a = ii[i].iiAddress.AddressIn.sin_addr.s_addr, m = ii[i].iiNetmask.AddressIn.sin_addr.s_addr;
+        if (!a || !m || m == 0xFFFFFFFFu) continue;
+        in_addr b = {};
+        b.s_addr = a | ~m;
+        bool dup = false;
+        for (const in_addr& x : v) dup = dup || x.s_addr == b.s_addr;
+        if (!dup) v.push_back(b);
+    }
+    return v;
+}
+
 struct LanReply {
     std::string ip;
     int gamePort = 7777;
@@ -715,6 +812,23 @@ void RunUnifiedRefresh()
         inet_pton(AF_INET, "127.0.0.1", &aLoop);
         sendProbe(aBcast);
         sendProbe(aLoop);
+        // 255.255.255.255 leaves by one network adapter only: each adapter's own subnet broadcast as well (a VPN LAN
+        // such as Radmin / Hamachi / ZeroTier, a second network card)
+        {
+            static std::string s_lastNets;
+            std::string nets;
+            for (const in_addr& b : SubnetBroadcasts(ps)) {
+                sendProbe(b);
+                char ipStr[32] = "";
+                inet_ntop(AF_INET, &b, ipStr, sizeof(ipStr));
+                nets += nets.empty() ? ipStr : std::string(", ") + ipStr;
+            }
+            if (nets != s_lastNets) {
+                s_lastNets = nets;
+                Log("net: LAN query to 255.255.255.255 and the adapters' broadcasts: %s",
+                    nets.empty() ? "(none found)" : nets.c_str());
+            }
+        }
 
         for (size_t i = 0; i < saved.size(); ++i) {
             in_addr direct = {};
@@ -738,7 +852,7 @@ void RunUnifiedRefresh()
             }
         }
 
-        while (GetTickCount() - tSent < 350) {
+        while (GetTickCount() - tSent < 600) {   // (a VPN LAN or Wi-Fi answers in 100-300 ms)
             PumpHostBeacon();
             for (int k = 0; k < 32; ++k) {
                 char rbuf[1024];
@@ -883,7 +997,10 @@ DWORD WINAPI NetThread(LPVOID)
     WSADATA wsa = {};
     WSAStartup(MAKEWORD(2, 2), &wsa);
     DWORD lastPing = 0;
-    bool ensureTried = false;
+    // Steam (Spacewar) from the game's start, not from the first multiplayer request: an orphaned bridge ended first
+    KillOrphanBridges(0);
+    bool ensureTried = g_cfg.netSteamAppId > 0 && EnsureBridgeStarted();
+    bool bridgeBlocked = false;
     while (!g_stop) {
         PumpHostBeacon();
         std::string req;
@@ -908,7 +1025,9 @@ DWORD WINAPI NetThread(LPVOID)
             continue;
         }
         bool bridgeUp = false;
-        if (!req.empty()) {
+        if (bridgeBlocked) {
+            // another live game's bridge holds the control port: Steam stays off here (LAN and IP work)
+        } else if (!req.empty()) {
             if (!ensureTried) { ensureTried = true; bridgeUp = EnsureBridgeStarted(); if (bridgeUp) Sleep(250); }
             else bridgeUp = EnsureBridgeStarted();
         } else if (ensureTried && g_bridgeProc != nullptr) {
@@ -933,7 +1052,7 @@ DWORD WINAPI NetThread(LPVOID)
         }
         const std::string sendStr = req.empty() ? "PING" : req;
         std::string resp;
-        bool ok = SendBridgeCmd(sendStr, resp, req.empty() ? 200 : 3500);
+        bool ok = SendBridgeCmd(sendStr, resp, req.empty() ? 200 : req == "SELFTEST" ? 15000 : 3500);   // (the self-test looks for its lobby ~10 s)
         if (req.empty()) {
             lastPing = GetTickCount();
             if (ok) ApplyStatusResponse(resp);
@@ -944,8 +1063,15 @@ DWORD WINAPI NetThread(LPVOID)
             continue;
         }
         if (resp.find("ERR reason=unauthorized") == 0) {
+            // Another bridge (not ours: another token) holds the UDP control port. An orphan is ended and ours
+            // started again; a live game's bridge (another TWFC on this PC) blocks ours: stop respawning duplicates
+            const int ended = KillOrphanBridges(0);
             if (g_bridgeProc) { CloseHandle(g_bridgeProc); g_bridgeProc = nullptr; }
-            ensureTried = false;
+            ensureTried = true;
+            bridgeBlocked = !ended;
+            if (ended) { g_bridgeLastTry = 0; EnsureBridgeStarted(); }
+            Log("net: the control port %d answers with another token: %s", g_cfg.netControlPort,
+                ended ? "an orphaned bridge ended, ours started" : "another game's bridge, Steam off here");
         }
         if (!ok) {
             std::lock_guard<std::mutex> lk(g_mu);
