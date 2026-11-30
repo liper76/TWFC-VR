@@ -11,6 +11,7 @@ struct NetLobbyInfo {
     std::string mode;
     std::string map;
     std::string host;
+    uint32_t migr = 0;      // the server's hand-over token (a successor's lobby), 0 none
 };
 
 enum NetServerSource { kSrvSteam = 0, kSrvLan = 1, kSrvSaved = 2 };
@@ -28,6 +29,7 @@ struct NetServerEntry {
     int pingMs = -1;        // >= 0 measured UDP RTT ms, -1 = P2P / unprobed
     bool online = true;     // false for unprobed saved IP (still 1-click joinable)
     bool isLocalSelf = false;
+    uint32_t migr = 0;      // the server's hand-over token once a successor's map is up (host migration), 0 none
 };
 
 struct NetUiState {
@@ -120,7 +122,14 @@ NetHostInfo NetGetHostInfo();
 void NetSetHostPlayerCount(int n);            // netui: the match's players, for the LAN beacon
 int NetModeCount();
 std::string NetConnectedServerIp();           // a client's server ("" through Steam)
-void NetUiStopServer();                       // the host: the server ended for everyone
+void NetUiStopServer();                       // the host: the server ended for everyone (no hand-over)
+// Host migration: the host names a random player (one whose game sends the heartbeat below) as its successor and
+// sends the plan (mode, map, options, the server's token) to its clients each second. When the host leaves (or goes
+// silent 6 s) the successor hosts the same server with the same token and the others find it by that token (the LAN
+// beacon's migr=, the Steam lobby's "migr" tag) and join it: the server and its admin rights go on with the new host.
+void NetMigrTick();                           // netui (game thread), once a second
+uint64_t NetMigrSuccessor();                  // the host's current successor (0 none: leaving ends the server)
+std::wstring NetMigrNote();                   // the migration's status line ("" none)
 void NetApplyLiveHostOptions();               // netui: max players / access applied to the running server at once
 std::wstring NetFormatServerModeMap(const std::string& modeTag, const std::string& mapPkg, const std::string& fallbackAddr, bool en);
 
@@ -153,6 +162,31 @@ struct VrNetPosePkt {
 };
 #pragma pack(pop)
 static_assert(sizeof(VrNetPosePkt) == 124, "VrNetPosePkt must be 124 bytes");
+
+constexpr uint32_t kVrMigrMagic = 0x4D525654u; // 'TVRM'
+enum VrMigrKind : uint8_t { kMigrPlan = 1, kMigrBeat = 2 };
+enum VrMigrFlags : uint8_t { kMigrNow = 1 << 0, kMigrClosed = 1 << 1, kMigrSteam = 1 << 2 };
+
+#pragma pack(push, 1)
+struct VrNetMigrPkt {          // on the pose channel (UDP netPosePort / the bridge's Steam P2P channel 2)
+    uint32_t magic;
+    uint8_t  version;
+    uint8_t  kind;             // kMigrPlan host -> clients, kMigrBeat client -> host
+    uint8_t  flags;            // kMigrNow the host leaves now, kMigrClosed it ends the server, kMigrSteam a Steam lobby
+    uint8_t  access;
+    uint64_t senderId;         // offset 8 as in the pose packet: the host's bridge stamps a member's Steam id there
+    uint32_t token;            // the server's lineage, kept by each successor
+    uint32_t succIp;           // the successor's IPv4 as the host sees it (network order), 0 a Steam peer / none
+    uint64_t succId;           // the successor's sender id, 0 none
+    int16_t  maxPlayers;
+    int16_t  timeLimit;
+    int16_t  pointsToWin;
+    uint16_t seq;
+    char     mode[8];
+    char     map[48];
+};
+#pragma pack(pop)
+static_assert(sizeof(VrNetMigrPkt) == 96, "VrNetMigrPkt must be 96 bytes");
 
 struct NetRemotePose {
     VrNetPosePkt prev;

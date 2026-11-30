@@ -1070,6 +1070,8 @@ std::vector<Row> MakeRows()
     {   // the status row first: who Steam knows us as, what was found
         std::wstring t = st.bridgeOnline ? kTxtStSteam + Clip(W(st.steamName), 12) : std::wstring(kTxtStNoSteam);
         wchar_t b[192];
+        const std::wstring migNote = NetMigrNote();   // the host left: seeking / joining its successor's server
+        if (!migNote.empty()) t = migNote + L"  |  " + t;
         if (g_searching) t += kTxtStSearch;
         else { swprintf_s(b, kTxtStFound, (int)found.size()); t += b; }
         swprintf_s(b, kTxtDescStatus, nSrc[kSrvSteam], nSrc[kSrvLan], nSrc[kSrvSaved], st.appId);
@@ -1659,6 +1661,8 @@ const wchar_t* const kTxtPmMode = L"\u0420\u0435\u0436\u0438\u043C: ";
 const wchar_t* const kTxtPmUnban = L"\u0421\u043D\u044F\u0442\u044C \u0431\u043B\u043E\u043A\u0438\u0440\u043E\u0432\u043A\u0438 (%d)";
 const wchar_t* const kTxtPmInvite = L"\u041F\u0440\u0438\u0433\u043B\u0430\u0441\u0438\u0442\u044C \u0434\u0440\u0443\u0433\u0430 Steam";
 const wchar_t* const kTxtPmStop = L"\u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C \u0441\u0435\u0440\u0432\u0435\u0440 (\u0432 \u0433\u043B\u0430\u0432\u043D\u043E\u0435 \u043C\u0435\u043D\u044E)";
+const wchar_t* const kTxtPmHandover = L"\x041F\x043E\x043A\x0438\x043D\x0443\x0442\x044C \x0441\x0435\x0440\x0432\x0435\x0440 (\x043E\x043D \x043F\x0435\x0440\x0435\x0439\x0434\x0451\x0442 \x0434\x0440\x0443\x0433\x043E\x043C\x0443 \x0438\x0433\x0440\x043E\x043A\x0443)";
+const wchar_t* const kTxtPmStopAll = L"\x041E\x0441\x0442\x0430\x043D\x043E\x0432\x0438\x0442\x044C \x0441\x0435\x0440\x0432\x0435\x0440 \x0434\x043B\x044F \x0432\x0441\x0435\x0445";
 const wchar_t* const kTxtPmLeave = L"\u041E\u0442\u043A\u043B\u044E\u0447\u0438\u0442\u044C\u0441\u044F \u043E\u0442 \u0441\u0435\u0440\u0432\u0435\u0440\u0430";
 const wchar_t* const kTxtPmList = L"\u0418\u0433\u0440\u043E\u043A\u0438 \u043D\u0430 \u0441\u0435\u0440\u0432\u0435\u0440\u0435";
 const wchar_t* const kTxtPmYou = L" (\u0432\u044B)";
@@ -1854,6 +1858,8 @@ void PmHostTree(uintptr_t pc)
         if (NetMapPackage(mode, i) == hi.mapPkg) map = i;
     const std::vector<SrvPlayer> pl = SrvPlayers(pc, 2);
     const int humans = Humans(pl);
+    const std::wstring migNote = NetMigrNote();   // "the host left: you host the server now"
+    if (!migNote.empty()) PmAdd(0, migNote);
     PmAdd(0, Dash(NetFormatServerModeMap(hi.modeTag, hi.mapPkg, "", false)));
     PmAdd(0, Fmt(kTxtPmPlayers, humans, std::max(hi.maxPlayers, humans)));
     PmAdd(0, kTxtPmAdmin);
@@ -1898,7 +1904,12 @@ void PmHostTree(uintptr_t pc)
     PmAdd(st, hi.steamLobby ? kTxtPmSteamYes : kTxtPmSteamNo);
 
     if (hi.steamLobby) PmAdd(0, kTxtPmInvite, "invite");
-    PmAdd(0, kTxtPmStop, "stop");
+    if (NetMigrSuccessor()) {   // another player's game can take the server over: leave (hand over) or end it for all
+        PmAdd(0, kTxtPmHandover, "leave");
+        PmAdd(0, kTxtPmStopAll, "stop");
+    } else {
+        PmAdd(0, kTxtPmStop, "stop");
+    }
 }
 
 // a client's "Server": the server, its players, its address, leave
@@ -1922,6 +1933,8 @@ void PmClientTree(uintptr_t pc)
     const std::vector<SrvPlayer> pl = SrvPlayers(pc, 3);
     const int humans = Humans(pl);
     const int maxP = gri && o.griMax >= 0 ? (int)ReadU32(gri + o.griMax) : 0;
+    const std::wstring migNote = NetMigrNote();   // "the server went over to its new host"
+    if (!migNote.empty()) PmAdd(0, migNote);
     PmAdd(0, Dash(NetFormatServerModeMap(tag, pkg, "", false)));
     PmAdd(0, Fmt(kTxtPmPlayers, humans, std::max(maxP, humans)));
     PmPlayerList(0, pl);
@@ -2387,6 +2400,7 @@ void SrvTick(uintptr_t cur)
     if ((int)(now - g_srvNext) >= 0) {
         g_srvNext = now + 1000;
         SrvWatch(pc, nm);
+        NetMigrTick();   // host migration: the host's readiness / Steam tag, a client's plan and seek
     }
     PmTick(pc, nm);
 }
