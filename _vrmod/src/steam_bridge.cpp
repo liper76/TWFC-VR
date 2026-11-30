@@ -694,9 +694,16 @@ static std::string CmdList()
     return out;
 }
 
+static std::string JoinReply()
+{
+    return BuildStatusLine("OK") + " addr=127.0.0.1:" + std::to_string(g_tunnelPort);
+}
+
 static std::string CmdJoin(uint64_t lobbyId)
 {
     if (!g_st.steamOk || !lobbyId) return BuildStatusLine("ERR reason=bad_arg");
+    if (g_st.role == kClient && g_st.lobbyId == lobbyId && g_st.clientProxy != INVALID_SOCKET)
+        return JoinReply();
     LeaveCurrentLobby();
     ISteamMatchmaking009* mm = g_api.Matchmaking();
     LobbyEnter_t enter = {};
@@ -721,9 +728,7 @@ static std::string CmdJoin(uint64_t lobbyId)
     g_api.Networking()->SendP2PPacket(CSteamID(g_st.hostId), &hello, 0, k_EP2PSendReliable, 1);
     BridgeLog("Lobby: joined %llu (owner=%llu), UDP tunnel 127.0.0.1:%d",
               (unsigned long long)g_st.lobbyId, (unsigned long long)g_st.hostId, g_tunnelPort);
-    char extra[96];
-    _snprintf_s(extra, _TRUNCATE, "%s addr=127.0.0.1:%d", BuildStatusLine("OK").c_str(), g_tunnelPort);
-    return extra;
+    return JoinReply();
 }
 
 static int RunSelfTest()

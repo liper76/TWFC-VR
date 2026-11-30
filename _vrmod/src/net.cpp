@@ -1095,7 +1095,7 @@ void RunUnifiedRefresh(const std::vector<std::string>* extraIps = nullptr, uint3
             e.maxPlayers = lb.maxMembers;
             e.pingMs = -1;
             e.online = true;
-            e.isLocalSelf = (g_ui.lobbyId != 0 && lb.lobbyId == g_ui.lobbyId);
+            e.isLocalSelf = (g_ui.role == "HOST" && g_ui.lobbyId != 0 && lb.lobbyId == g_ui.lobbyId);
             e.migr = lb.migr;
             merged.push_back(std::move(e));
             ++cSteam;
@@ -1241,7 +1241,9 @@ DWORD WINAPI NetThread(LPVOID)
         }
         const std::string sendStr = req.empty() ? "PING" : req;
         std::string resp;
-        bool ok = SendBridgeCmd(sendStr, resp, req.empty() ? 200 : req == "SELFTEST" ? 15000 : 3500);   // (the self-test looks for its lobby ~10 s)
+        // JoinLobby waits up to 7 s inside the bridge.
+        bool ok = SendBridgeCmd(sendStr, resp, req.empty() ? 200 : req == "SELFTEST" ? 15000 :
+                                req.rfind("JOIN ", 0) == 0 ? 8500 : 3500);
         if (req.empty()) {
             lastPing = GetTickCount();
             if (ok) ApplyStatusResponse(resp);
@@ -1287,6 +1289,7 @@ DWORD WINAPI NetThread(LPVOID)
                     joinMode = g_joinModeTag;
                 }
                 GfxQueueClientTravel((addr + TeamUrlOption(joinMode)).c_str());
+                Log("net: Steam tunnel ready, queued client travel to %s", addr.c_str());
                 std::lock_guard<std::mutex> lk(g_mu);
                 g_ui.busy = false;
                 g_ui.noteRu = L"\x041F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435 \x043A Steam-\x043B\x043E\x0431\x0431\x0438...";
@@ -2053,9 +2056,9 @@ void NetUiHost()
 
 bool NetIsHostingServer()
 {
-    int gm = LiveGameNetMode();
     std::lock_guard<std::mutex> lk(g_mu);
-    return g_hostBeaconActive || g_ui.role == "HOST" || gm == 2;
+    // The local party menu also runs a listen world, even for a player browsing other servers.
+    return g_hostBeaconActive || g_ui.role == "HOST";
 }
 
 std::string NetGetCurrentHostUrl()

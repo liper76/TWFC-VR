@@ -1822,7 +1822,11 @@ const SrvOffs& Offs()
 
 uintptr_t Live(uintptr_t v) { return v && IsLiveObject(v) ? v : 0; }
 uintptr_t At(uintptr_t o, int off) { return o && off >= 0 ? Live(ReadU32(o + off)) : 0; }
-int NetModeOf(uintptr_t pc) { return Live(pc) ? EngineWorldNetMode(pc) : 0; }
+int NetModeOf(uintptr_t pc)
+{
+    const int mode = Live(pc) ? EngineWorldNetMode(pc) : 0;
+    return mode == 2 && !NetIsHostingServer() ? 0 : mode;
+}
 uintptr_t ThePc() { return (uintptr_t)GamePlayerController(); }
 
 struct SrvPlayer {
