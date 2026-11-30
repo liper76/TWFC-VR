@@ -1013,12 +1013,22 @@ enum RowKind { kRowServer, kRowRefresh, kRowDirect, kRowFilter, kRowStatus, kRow
 struct Row {
     RowKind kind; std::string id; std::wstring text; std::string modeTag; int players = 0; std::wstring desc;
     std::wstring same;  // SameRows compares this one when it's set (a server's row without its ping)
+    std::wstring who;   // a server's / the direct row's: its name or address (the join watch's "connecting: <who>")
 };
 std::vector<Row> g_rows;          // as last counted (GetCollectionRowCount): the reads and PlayPlaylist index it
 constexpr int kRowIdBase = 9000;  // PlaylistId of row i
 int g_descRow = -1;               // the row the menu selected (EditPlaylist): the description read next is its
 bool g_searching = false;         // our refresh runs (net.cpp's busy is also set by hosting / joining)
 DWORD g_fgAutoNext = 0;           // FindGameWatch: the list searched again by itself while Find Game is open
+// the join watch (JoinWatch): the row that started the last join says it waits / got no answer
+bool g_joinRowSet = false;
+RowKind g_joinKind = kRowDirect;
+std::string g_joinId;
+DWORD g_pendSince = 0;            // the engine's pending connection, first seen
+DWORD g_joinFailUntil = 0;        // "no answer" shown until
+const wchar_t* const kTxtJoining = L"\x041F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435: ";
+const wchar_t* const kTxtNoAnswer = L"\x041D\x0435\x0442 \x043E\x0442\x0432\x0435\x0442\x0430: ";
+const wchar_t* const kTxtDescNoAnswer = L"\x0421\x0435\x0440\x0432\x0435\x0440 \x043D\x0435 \x043E\x0442\x0432\x0435\x0442\x0438\x043B \x0437\x0430 25 \x0441: \x043F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435 \x043E\x0442\x043C\x0435\x043D\x0435\x043D\x043E.";
 
 Row MkRow(RowKind k, const std::wstring& text, const std::wstring& desc)
 {
@@ -1065,6 +1075,7 @@ std::vector<Row> MakeRows()
         if (!s.mode.empty() || !s.map.empty()) d += mm + L". ";
         d += s.address.empty() ? std::wstring(kTxtViaSteam) : kTxtDescAddr + W(s.address);
         r.desc = d;
+        r.who = who;
         found.push_back(r);
     }
     {   // the status row first: who Steam knows us as, what was found
@@ -1083,9 +1094,17 @@ std::vector<Row> MakeRows()
     rows.push_back(MkRow(kRowRefresh, g_searching ? kTxtSearching : kTxtRefresh, kTxtDescRefresh));
     const std::wstring direct = W(g_cfg.netDirectAddr[0] ? g_cfg.netDirectAddr : "127.0.0.1:7777");
     rows.push_back(MkRow(kRowDirect, kTxtDirect + direct, kTxtDescDirect));
+    rows.back().who = direct;
     const wchar_t* fl = st.serverFilter == 1 ? L"Steam" : st.serverFilter == 2 ? L"LAN" : st.serverFilter == 3 ? kTxtSaved : kTxtAll;
     rows.push_back(MkRow(kRowFilter, std::wstring(kTxtFilter) + fl, kTxtDescFilter));
     rows.push_back(MkRow(kRowTcp, std::wstring(kTxtTcp) + (st.tcpDriver ? kTxtOn : kTxtOff), kTxtDescTcp));
+    const bool failed = g_joinFailUntil && (int)(GetTickCount() - g_joinFailUntil) < 0;
+    for (Row& r : rows)
+        if (g_joinRowSet && (g_pendSince || failed) && r.kind == g_joinKind && r.id == g_joinId) {
+            r.text = Clip((g_pendSince ? kTxtJoining : kTxtNoAnswer) + r.who + (g_pendSince ? L"..." : L""), kRowMax);
+            r.same.clear();
+            if (!g_pendSince) r.desc = kTxtDescNoAnswer;
+        }
     return rows;
 }
 
@@ -1211,11 +1230,79 @@ void FindGameWatch()
         closed, opened, to);
 }
 
+// ---- joins: a connection the server doesn't answer is cancelled ----
+// ClientTravel to an address leaves the engine's GameEngine.GPendingLevel (a NetPendingLevel) until the server
+// answers; with nothing listening at the address it stays there ~60 s (the engine's own connect timeout) with no
+// message, the menu just sits. After kJoinWaitMs it gets the "cancel" console command (GameEngine::Exec:
+// CancelPending), net.cpp's status says so and Find Game's row that started it reads "no answer".
+// net.cpp's joins (Find Game, the VR menu, "mp join") start it.
+constexpr DWORD kJoinWaitMs = 25000;
+volatile DWORD g_joinWatchUntil = 0;   // set from net.cpp's thread too
+int g_offPendingLevel = -2;
+DWORD g_joinNext = 0;
+
+void ForceFindGameRedraw() { g_fgVer = NetUiVersion() - 1; }   // its rows compared anew
+
+uintptr_t GameEngineObj()
+{
+    const uintptr_t e = ReadU32(0x12B10968);   // GEngine (UGameEngine*)
+    return e && IsLiveObject(e) ? e : 0;
+}
+
+void JoinWatch()
+{
+    const DWORD now = GetTickCount();
+    if ((int)(now - g_joinNext) < 0) return;
+    g_joinNext = now + 500;
+    if (g_offPendingLevel == -2) {
+        g_offPendingLevel = PropOffset("Engine.GameEngine.GPendingLevel");
+        Log("netui: GameEngine.GPendingLevel +%X", g_offPendingLevel);
+    }
+    const uintptr_t eng = GameEngineObj();
+    if (g_offPendingLevel < 0 || !eng) { g_joinWatchUntil = 0; return; }
+    const uintptr_t pending = ReadU32(eng + g_offPendingLevel);
+    if (!pending) {
+        if (g_pendSince) {   // answered: the map loads
+            g_pendSince = 0;
+            g_joinRowSet = false;
+            ForceFindGameRedraw();
+        }
+        if (g_joinFailUntil && (int)(now - g_joinFailUntil) > 0) {
+            g_joinFailUntil = 0;
+            g_joinRowSet = false;
+            ForceFindGameRedraw();
+        }
+        if (!g_joinFailUntil && (int)(now - g_joinWatchUntil) > 0) g_joinWatchUntil = 0;
+        return;
+    }
+    g_joinWatchUntil = now + 60000;
+    if (!g_pendSince) {
+        g_pendSince = now;
+        Log("netui: connecting (pending level %08X)", (unsigned)pending);
+        ForceFindGameRedraw();
+        return;
+    }
+    if (now - g_pendSince < kJoinWaitMs) return;
+    Log("netui: no answer from the server in %u s - connection cancelled", (unsigned)(kJoinWaitMs / 1000));
+    if (!EngineConsoleCommand((uintptr_t)GamePlayerController(), "cancel"))
+        Log("netui: the cancel didn't run: the engine gives up by itself in ~60 s");
+    g_pendSince = 0;
+    g_joinFailUntil = now + 20000;
+    g_joinNext = now + 1000;
+    NetJoinFailed();
+}
+
 void RunRow(int i)
 {
     if (i < 0 || i >= (int)g_rows.size()) { Log("netui: Find Game row %d out of range", i); return; }
     const Row r = g_rows[i];
     Log("netui: Find Game row %d (kind %d)", i, (int)r.kind);
+    if (r.kind == kRowServer || r.kind == kRowDirect) {
+        g_joinRowSet = true;
+        g_joinKind = r.kind;
+        g_joinId = r.id;
+        g_joinFailUntil = 0;
+    }
     switch (r.kind) {
     case kRowServer: NetUiConnectServer(r.id); break;
     case kRowRefresh: RefreshServers(); break;
@@ -2485,6 +2572,7 @@ bool __cdecl PePre(uintptr_t func, uintptr_t obj, void* parms)
         if (!g_fnResolved) ResolveFns();
         if (!g_rows.empty() && IsTickFn(func)) FindGameWatch();
         if (IsTickFn(func)) SrvTick(obj);
+        if (g_joinWatchUntil) JoinWatch();
         if (func == g_kickedFn && func && obj == g_kickedPc && !g_leaveAt) {   // kicked by the server
             Log("netui: srv: ClientWasKicked: back to the front end");
             g_leaveAt = GetTickCount() + 300;
@@ -2561,6 +2649,12 @@ bool InstallPeHook()
 }
 
 } // namespace
+
+void NativeUiNoteJoin()
+{
+    const DWORD t = GetTickCount() + 60000;
+    g_joinWatchUntil = t ? t : 1;
+}
 
 void NativeUiStart()
 {

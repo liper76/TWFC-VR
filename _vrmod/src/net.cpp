@@ -184,6 +184,7 @@ NetHostOptions HostOptions()
 
 // the game lobby's "Switch team" (?Team=N on our host / join URL): 0 Autobots, 1 Decepticons, -1 the game's choice
 volatile int g_teamPref = -1;
+std::string g_joinModeTag;   // the Steam lobby being joined: its mode (the bridge's JOIN answer does the travel)
 
 bool IsTeamModeTag(const std::string& tag)
 {
@@ -1279,7 +1280,13 @@ DWORD WINAPI NetThread(LPVOID)
             _snprintf_s(expectedTunnel, _TRUNCATE, "127.0.0.1:%d", g_cfg.netTunnelPort);
             if (resp.rfind("OK ", 0) == 0 && addr == expectedTunnel) {
                 NetSetTcpDriver(true);
-                GfxQueueClientTravel(addr.c_str());
+                NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
+                std::string joinMode;
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    joinMode = g_joinModeTag;
+                }
+                GfxQueueClientTravel((addr + TeamUrlOption(joinMode)).c_str());
                 std::lock_guard<std::mutex> lk(g_mu);
                 g_ui.busy = false;
                 g_ui.noteRu = L"\x041F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435 \x043A Steam-\x043B\x043E\x0431\x0431\x0438...";
@@ -2150,6 +2157,7 @@ static bool ConnectServerEntryLocked(const NetServerEntry& srv)
         g_ui.noteEn = L"Joining Steam lobby: " + Utf8ToW(srv.name.c_str());
         g_ui.version++;
         uint64_t lid = srv.lobbyId;
+        g_joinModeTag = srv.mode;
         NetSetTcpDriver(true);
         SetConnectedServerAddr("");
         char cmd[64];
@@ -2172,7 +2180,8 @@ static bool ConnectServerEntryLocked(const NetServerEntry& srv)
     g_ui.version++;
     NetSetTcpDriver(true);
     SetConnectedServerAddr(addr.c_str());
-    GfxQueueClientTravel(addr.c_str());
+    NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
+    GfxQueueClientTravel((addr + TeamUrlOption(srv.mode)).c_str());
     Log("net: connecting server id=%s addr=%s name=\"%s\"", srv.id.c_str(), addr.c_str(), srv.name.c_str());
     return true;
 }
@@ -2280,11 +2289,40 @@ void NetUiDirectJoin()
     MigrForget();
     NetSetTcpDriver(true);
     SetConnectedServerAddr(addr.c_str());
+    NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
     GfxQueueClientTravel(addr.c_str());
     std::lock_guard<std::mutex> lk(g_mu);
     g_ui.noteRu = L"\x041F\x0440\x044F\x043C\x043E\x0435 \x043F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435: " + Utf8ToW(addr.c_str());
     g_ui.noteEn = L"Direct connect: " + Utf8ToW(addr.c_str());
     g_ui.version++;
+}
+
+// netui's join watch: the server didn't answer, the engine's pending connection was cancelled
+void NetJoinFailed()
+{
+    {
+        std::lock_guard<std::mutex> lk(g_migMu);
+        if (g_mig.phase == kMigrJoining) {
+            const DWORD now = GetTickCount();
+            if ((int)(g_mig.deadline - now) > 0) {
+                g_mig.phase = kMigrSeek;
+                g_mig.nextSeek = now;
+                Log("net: migration: the successor's server didn't answer, seeking again");
+            } else {
+                g_mig.phase = kMigrIdle;
+                MigrSetNote(kMnFail, 15000);
+                Log("net: migration: the successor's server didn't answer, giving up");
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_ui.busy = false;
+        g_ui.noteRu = L"\x0421\x0435\x0440\x0432\x0435\x0440 \x043D\x0435 \x043E\x0442\x0432\x0435\x0447\x0430\x0435\x0442: \x043F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435 \x043E\x0442\x043C\x0435\x043D\x0435\x043D\x043E";
+        g_ui.noteEn = L"No answer from the server: connection cancelled";
+        g_ui.version++;
+    }
+    SetConnectedServerAddr("");
 }
 
 void NetUiLeave()
@@ -2919,6 +2957,7 @@ void NetHandleCommand(const char* args)
             MigrForget();
             NetSetTcpDriver(true);
             SetConnectedServerAddr(addr.c_str());
+            NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
             GfxQueueClientTravel(addr.c_str());
         } else {
             Log("net: security: blocked invalid join addr \"%s\"", addrRaw);

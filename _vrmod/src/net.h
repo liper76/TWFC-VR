@@ -94,6 +94,7 @@ std::wstring NetMapLabel(int modeIdx, int mapIdx, bool en);
 std::string NetMapPackage(int modeIdx, int mapIdx);   // "MP_ESC_BrokenHope_Base_m"
 std::string NetModeTag(int modeIdx);                  // "SV", "TDM", ...
 bool NetModeHasTeams(const std::string& modeTag);     // the TnVersusGame modes: the team choice (?Team=N) counts there
+void NetJoinFailed();                                // netui: the server didn't answer a join, the connection was cancelled
 void NetSetTeamPref(int team);                        // the lobby's "Switch team": 0 Autobots, 1 Decepticons, -1 the game's
 int NetTeamPref();
 

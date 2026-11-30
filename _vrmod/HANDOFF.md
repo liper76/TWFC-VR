@@ -347,6 +347,12 @@ D3D11/DXGI; мод хукает DXGI Present и отдаёт кадры в OpenX
 - Проверено в MockXR (один экземпляр): токен и ready=1 после загрузки карты, stop -> 3 отправки kClosed,
   fakeplan self now -> перехост с принятым токеном, fakeplan other now -> поиск каждые 3 с. Живая передача
   между двумя ПК и Steam-лобби не проверены.
+- **Подключение** (`JoinWatch`, как в TFOC-VR): после ClientTravel на адрес `GameEngine.GPendingLevel` (+0x468)
+  держится, пока сервер не ответит (~60 с без сообщений). Через 25 с - консольная `cancel` (в этой сборке нет
+  `Actor.ConsoleCommand`: `EngineDebugConsoleCommand` через `TnDebugActionScriptBinding.ConsoleCommand`), статус
+  «Сервер не отвечает», строка Find Game «Подключение: ...» / «Нет ответа: ...», `NetJoinFailed` (мигрирующий
+  клиент ищет дальше). `?Team=N` (выбор команды) идёт и в подключения Steam / LAN / сохранённых.
+  Проверено в MockXR: `mp join 127.0.0.1:7799` -> отмена через 25 с, pending снят.
 
 ---
 

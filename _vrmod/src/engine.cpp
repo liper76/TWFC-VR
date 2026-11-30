@@ -1197,6 +1197,49 @@ bool EngineServerTravel(uintptr_t pc, const char* url, bool bAbsolute, bool bSki
     return EngineClientTravel(pc, url);
 }
 
+// A UnrealScript call with one FString parameter at oCmd (ConsoleCommand's)
+static bool CallWithCommand(uintptr_t obj, uintptr_t fn, int oCmd, const char* cmd)
+{
+    wchar_t wbuf[260] = {};
+    int n = 0;
+    for (; cmd[n] && n < 258; ++n) wbuf[n] = (wchar_t)(unsigned char)cmd[n];
+    struct FStr { wchar_t* data; int32_t num; int32_t max; } fs = { wbuf, n + 1, n + 1 };
+    alignas(16) uint8_t buf[96] = {};
+    memcpy(buf + oCmd, &fs, sizeof fs);
+    return EngineProcessEvent(obj, fn, buf);
+}
+
+// This build has no Actor / PlayerController.ConsoleCommand: the Scaleform debug binding's
+// (TnDebugActionScriptBinding.ConsoleCommand, a live instance of the front end's / the HUD's movie) runs it
+bool EngineDebugConsoleCommand(const char* cmd)
+{
+    if (!cmd || !*cmd || !ObjCount()) return false;
+    static uintptr_t cls, fn, inst;
+    static int oCmd = -1;
+    if (!fn) {
+        cls = FindObject("TransGame.TnDebugActionScriptBinding", FindObject("Class"));
+        fn = cls ? FindObject("TransGame.TnDebugActionScriptBinding.ConsoleCommand", FindObject("Function", FindObject("Class"))) : 0;
+        if (!fn) return false;
+        const uint16_t sz = EngineFuncParmsSize(fn);
+        oCmd = EngineFuncParamOffset(fn, "Cmd");
+        if (oCmd < 0) oCmd = EngineFuncParamOffset(fn, "Command");
+        if (sz < 12 || sz > 96) oCmd = -1;
+        Log("engine: debug binding ConsoleCommand %08X (parms %u): Cmd+%X", (unsigned)fn, (unsigned)sz, oCmd);
+    }
+    if (oCmd < 0) return false;
+    if (!inst || !IsObj(inst) || ObjClass(inst) != cls) {
+        inst = 0;
+        char path[256];
+        for (uint32_t i = 0, n = ObjCount(); i < n && !inst; i++) {
+            const uintptr_t o = ObjAt(i);
+            if (o && ObjClass(o) == cls && ObjPath(o, path, sizeof path) && !strstr(path, "Default__")) inst = o;
+        }
+    }
+    if (!inst) { Log("engine: console \"%s\": no live TnDebugActionScriptBinding", cmd); return false; }
+    Log("engine: console \"%s\" via TnDebugActionScriptBinding %08X", cmd, (unsigned)inst);
+    return CallWithCommand(inst, fn, oCmd, cmd);
+}
+
 bool EngineConsoleCommand(uintptr_t pc, const char* cmd)
 {
     if (!pc || !cmd || !*cmd || !IsObj(pc)) return false;
@@ -1215,9 +1258,12 @@ bool EngineConsoleCommand(uintptr_t pc, const char* cmd)
             if (oCmd < 0 && parmsSz >= 12) oCmd = 0;
             char fp[160] = ""; ObjPath(fnCmd, fp, sizeof fp);
             Log("engine: ConsoleCommand %08X (%s, parms %u): Command+%X", (unsigned)fnCmd, fp, (unsigned)parmsSz, oCmd);
+        } else {
+            Log("engine: no Actor.ConsoleCommand in this build: the debug binding's is used");
         }
     }
-    if (!fnCmd || parmsSz < 12 || parmsSz > 96 || oCmd < 0) return false;
+    if (!fnCmd) return EngineDebugConsoleCommand(cmd);
+    if (parmsSz < 12 || parmsSz > 96 || oCmd < 0) return false;
     wchar_t wbuf[260] = {};
     int n = 0;
     for (; cmd[n] && n < 258; ++n) wbuf[n] = (wchar_t)(unsigned char)cmd[n];
