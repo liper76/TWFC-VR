@@ -89,6 +89,36 @@ void NetMarkVoluntaryLeave(uint32_t durationMs = 5000);
 void NetProtectLobbyEntry(uint32_t durationMs);
 std::wstring NetModeLabel(int modeIdx, bool en);
 std::wstring NetMapLabel(int modeIdx, int mapIdx, bool en);
+std::string NetMapPackage(int modeIdx, int mapIdx);   // "MP_ESC_BrokenHope_Base_m"
+std::string NetModeTag(int modeIdx);                  // "SV", "TDM", ...
+bool NetModeHasTeams(const std::string& modeTag);     // the TnVersusGame modes: the team choice (?Team=N) counts there
+void NetSetTeamPref(int team);                        // the lobby's "Switch team": 0 Autobots, 1 Decepticons, -1 the game's
+int NetTeamPref();
+
+// The host's own settings (netui: rows of the game's host settings screen, the pause menu's server control). The next
+// NetUiHost / NetUiUpdateServer applies them; 0 = the mode's / the game's own.
+struct NetHostOptions {
+    int maxPlayers = 0;    // capped to the mode's own (kModes)
+    int access = 0;        // 0 open: Steam lobby + LAN beacon + IP; 1 LAN + IP (no Steam lobby); 2 IP only (no beacon answer)
+    int timeLimit = 0;     // minutes (?TimeLimit=), versus modes
+    int pointsToWin = 0;   // ?PointsToWin=, versus modes
+};
+void NetSetHostOptions(const NetHostOptions& o);
+NetHostOptions NetGetHostOptions();
+int NetModeMaxPlayers(int modeIdx);           // the mode's own limit
+bool NetModeIsEsc(int modeIdx);
+bool NetModeIsPvp(int modeIdx);
+bool NetModeIsListen(int modeIdx);
+struct NetHostInfo {                          // the server this game runs (NetIsHostingServer)
+    bool active = false;
+    std::string modeTag, mapPkg;
+    int maxPlayers = 0, access = 0, gamePort = 0, queryPort = 0;
+    bool steamLobby = false;                  // a Steam lobby of ours lists it
+    uint64_t lobbyId = 0;
+};
+NetHostInfo NetGetHostInfo();
+void NetSetHostPlayerCount(int n);            // netui: the match's players, for the LAN beacon
+void NetApplyLiveHostOptions();               // netui: max players / access applied to the running server at once
 std::wstring NetFormatServerModeMap(const std::string& modeTag, const std::string& mapPkg, const std::string& fallbackAddr, bool en);
 
 constexpr uint32_t kVrPoseMagic = 0x50525654u; // 'TVRP'

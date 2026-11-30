@@ -169,6 +169,42 @@ int g_hostMaxPlayers = 4;
 uint32_t g_hostInstanceId = 0;
 SOCKET g_beaconSock = INVALID_SOCKET;
 
+// The host's settings (netui's host settings rows / server control). Their own lock: BuildTravelUrl runs under g_mu
+// (lock order g_mu -> g_optMu, never the other way).
+std::mutex g_optMu;
+NetHostOptions g_hostOpt;
+int g_hostAccess = 0;            // the running server's (under g_mu)
+volatile int g_hostPlayers = 0;  // the match's players as netui counted them (0: not known)
+
+NetHostOptions HostOptions()
+{
+    std::lock_guard<std::mutex> lk(g_optMu);
+    return g_hostOpt;
+}
+
+// the game lobby's "Switch team" (?Team=N on our host / join URL): 0 Autobots, 1 Decepticons, -1 the game's choice
+volatile int g_teamPref = -1;
+
+bool IsTeamModeTag(const std::string& tag)
+{
+    for (const ModeDef& md : kModes)
+        if (!_stricmp(md.tag, tag.c_str())) return md.group == kMapPvp && !strstr(md.gameClass, "FreeForAll");
+    return false;
+}
+
+std::string TeamUrlOption(const std::string& modeTag)
+{
+    const int t = g_teamPref;
+    return (t == 0 || t == 1) && IsTeamModeTag(modeTag) ? "?Team=" + std::to_string(t) : std::string();
+}
+
+int EffectiveMaxPlayers(int m, const NetHostOptions& o)
+{
+    const int cap = kModes[m].maxPlayers;
+    if (o.maxPlayers <= 0) return cap;
+    return std::min(cap, std::max(2, o.maxPlayers));
+}
+
 std::mutex g_poseMu;
 std::string g_connectedServerIp;
 uint64_t g_myPoseSenderId = 0;
@@ -511,10 +547,18 @@ std::string BuildTravelUrl(int modeIdx, int mapIdx)
     int cnt = 0;
     const MapDef* maps = MapListForMode(m, cnt);
     int mi = std::max(0, std::min(mapIdx, cnt - 1));
-    char buf[280];
-    _snprintf_s(buf, _TRUNCATE, "%s?Game=%s?GameModeTag=%s?GameTeamStatus=%d?MaxPlayers=%d%s",
+    const NetHostOptions o = HostOptions();
+    // the host settings' time limit and score (the game's own rows; the versus modes read ?TimeLimit / ?PointsToWin)
+    std::string rules;
+    if (kModes[m].group == kMapPvp) {
+        if (o.timeLimit > 0) rules += "?TimeLimit=" + std::to_string(o.timeLimit);
+        if (o.pointsToWin > 0) rules += "?PointsToWin=" + std::to_string(o.pointsToWin);
+    }
+    char buf[400];
+    _snprintf_s(buf, _TRUNCATE, "%s?Game=%s?GameModeTag=%s?GameTeamStatus=%d?MaxPlayers=%d%s%s%s",
                 maps[mi].pkg, kModes[m].gameClass, kModes[m].tag, kModes[m].teamStatus,
-                kModes[m].maxPlayers, kModes[m].listen ? "?listen" : "");
+                EffectiveMaxPlayers(m, o), rules.c_str(), TeamUrlOption(kModes[m].tag).c_str(),
+                kModes[m].listen ? "?listen" : "");
     return buf;
 }
 
@@ -674,10 +718,11 @@ void PumpHostBeacon()
 {
     bool active = false;
     std::string modeTag, mapPkg, steamName;
-    int maxPlayers = 4, members = 0, peers = 0;
+    int maxPlayers = 4, members = 0, peers = 0, access = 0;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         active = g_hostBeaconActive;
+        access = g_hostAccess;
         modeTag = g_hostModeTag;
         mapPkg = g_hostMapPkg;
         maxPlayers = g_hostMaxPlayers;
@@ -717,13 +762,14 @@ void PumpHostBeacon()
         while (*p == ' ' || *p == '\t') ++p;
         while (*p && tok.size() < 32 && (isalnum((unsigned char)*p) || *p == '_' || *p == '-')) tok.push_back(*p++);
         if (tok.empty()) tok = "0";
+        if (access >= 2) continue;   // "IP only": the server isn't listed on the LAN
         char reply[512];
         int rlen = _snprintf_s(reply, _TRUNCATE,
             "TWFCVR_A tok=%s sid=%u name=\"%s\" mode=%s map=%s players=%d max=%d port=%d",
             tok.c_str(), g_hostInstanceId, hostName.c_str(),
             modeTag.empty() ? "SV" : modeTag.c_str(),
             mapPkg.empty() ? "MP_ESC_BrokenHope_Base_m" : mapPkg.c_str(),
-            players, std::max(1, maxPlayers), g_cfg.netGamePort);
+            g_hostPlayers > 0 ? (int)g_hostPlayers : players, std::max(1, maxPlayers), g_cfg.netGamePort);
         if (rlen > 0) sendto(g_beaconSock, reply, rlen, 0, (const sockaddr*)&from, flen);
     }
 }
@@ -1651,17 +1697,32 @@ void NetUiHost()
     Log("net: hosting \"%s\"", url.c_str());
     GfxQueueClientTravel(url.c_str());
     if (md.listen) {
+        const NetHostOptions o = HostOptions();
+        const int maxP = EffectiveMaxPlayers(mode, o);
         {
             std::lock_guard<std::mutex> lk(g_mu);
             g_hostBeaconActive = true;
             g_hostModeTag = md.tag;
             g_hostMapPkg = maps[mi].pkg;
-            g_hostMaxPlayers = md.maxPlayers;
+            g_hostMaxPlayers = maxP;
+            g_hostAccess = o.access;
             g_hostTravelUrl = url;
+            g_hostPlayers = 0;
+            if (o.access >= 1) {   // no Steam lobby: the bridge gets no HOST (and its answer won't clear busy)
+                g_ui.busy = false;
+                g_ui.noteRu = o.access >= 2 ? L"\u0421\u0435\u0440\u0432\u0435\u0440 \u0437\u0430\u043F\u0443\u0449\u0435\u043D: \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u043E IP"
+                                            : L"\u0421\u0435\u0440\u0432\u0435\u0440 \u0437\u0430\u043F\u0443\u0449\u0435\u043D: LAN \u0438 IP, \u0431\u0435\u0437 Steam";
+                g_ui.noteEn = o.access >= 2 ? L"Server started: IP only" : L"Server started: LAN and IP, no Steam";
+                g_ui.version++;
+            }
         }
-        char cmd[192];
-        _snprintf_s(cmd, _TRUNCATE, "HOST %s %s %d", md.tag, maps[mi].pkg, md.maxPlayers);
-        QueueBridgeReq(cmd);
+        Log("net: host settings: max players %d, access %d, time limit %d, points %d", maxP, o.access, o.timeLimit,
+            o.pointsToWin);
+        if (o.access < 1) {
+            char cmd[192];
+            _snprintf_s(cmd, _TRUNCATE, "HOST %s %s %d", md.tag, maps[mi].pkg, maxP);
+            QueueBridgeReq(cmd);
+        }
     } else {
         std::lock_guard<std::mutex> lk(g_mu);
         g_hostBeaconActive = false;
@@ -1708,22 +1769,32 @@ void NetUiUpdateServer()
     std::string url = BuildTravelUrl(mode, map);
     NetSetTcpDriver(true);
     SetConnectedServerAddr("");
+    const NetHostOptions o = HostOptions();
+    const int maxP = EffectiveMaxPlayers(mode, o);
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_hostBeaconActive = true;
         g_hostModeTag = md.tag;
         g_hostMapPkg = maps[mi].pkg;
-        g_hostMaxPlayers = md.maxPlayers;
+        g_hostMaxPlayers = maxP;
+        g_hostAccess = o.access;
         g_hostTravelUrl = url;
-        g_ui.busy = true;
+        g_ui.busy = o.access < 1;
         g_ui.noteRu = L"\x041E\x0431\x043D\x043E\x0432\x043B\x0435\x043D\x0438\x0435 \x0441\x0435\x0440\x0432\x0435\x0440\x0430: " +
                       std::wstring(md.ru) + L" \x00B7 " + maps[mi].ru;
         g_ui.noteEn = L"Updating server: " + std::wstring(md.en) + L" \x00B7 " + maps[mi].en;
         g_ui.version++;
     }
-    char cmd[192];
-    _snprintf_s(cmd, _TRUNCATE, "%s %s %s %d", hasLobby ? "UPDATE" : "HOST", md.tag, maps[mi].pkg, md.maxPlayers);
-    QueueBridgeReq(cmd);
+    Log("net: host settings: max players %d, access %d, time limit %d, points %d", maxP, o.access, o.timeLimit,
+        o.pointsToWin);
+    if (o.access < 1) {
+        char cmd[192];
+        _snprintf_s(cmd, _TRUNCATE, "%s %s %s %d", hasLobby ? "UPDATE" : "HOST", md.tag, maps[mi].pkg, maxP);
+        QueueBridgeReq(cmd);
+    } else if (hasLobby) {
+        Log("net: access %d: the Steam lobby is left (LAN / IP only)", o.access);
+        QueueBridgeReq("LEAVE");
+    }
     if (inListenWorld) {
         Log("net: ServerTravel \"%s\" (in-place %s)", url.c_str(), hasLobby ? "UPDATE" : "HOST");
         GfxQueueServerTravel(url.c_str());
@@ -1928,6 +1999,87 @@ std::wstring NetMapLabel(int modeIdx, int mapIdx, bool en)
     const MapDef* maps = MapListForMode(modeIdx, cnt);
     int mi = std::max(0, std::min(mapIdx, cnt - 1));
     return en ? maps[mi].en : maps[mi].ru;
+}
+
+std::string NetMapPackage(int modeIdx, int mapIdx)
+{
+    int cnt = 0;
+    const MapDef* maps = MapListForMode(modeIdx, cnt);
+    return maps[std::max(0, std::min(mapIdx, cnt - 1))].pkg;
+}
+
+static const ModeDef& ModeAt(int modeIdx) { return kModes[std::max(0, std::min(modeIdx, kModeCount - 1))]; }
+std::string NetModeTag(int modeIdx) { return ModeAt(modeIdx).tag; }
+bool NetModeHasTeams(const std::string& modeTag) { return IsTeamModeTag(modeTag); }
+void NetSetTeamPref(int team) { g_teamPref = team == 0 || team == 1 ? team : -1; }
+int NetTeamPref() { return g_teamPref; }
+
+void NetSetHostOptions(const NetHostOptions& o)
+{
+    {
+        std::lock_guard<std::mutex> lk(g_optMu);
+        g_hostOpt = o;
+        g_hostOpt.access = std::max(0, std::min(o.access, 2));
+    }
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_ui.version++;
+}
+
+NetHostOptions NetGetHostOptions() { return HostOptions(); }
+int NetModeMaxPlayers(int modeIdx) { return ModeAt(modeIdx).maxPlayers; }
+bool NetModeIsEsc(int modeIdx) { return ModeAt(modeIdx).group == kMapEsc; }
+bool NetModeIsPvp(int modeIdx) { return ModeAt(modeIdx).group == kMapPvp; }
+bool NetModeIsListen(int modeIdx) { return ModeAt(modeIdx).listen; }
+
+NetHostInfo NetGetHostInfo()
+{
+    NetHostInfo h;
+    h.active = NetIsHostingServer();
+    std::lock_guard<std::mutex> lk(g_mu);
+    h.modeTag = g_hostModeTag;
+    h.mapPkg = g_hostMapPkg;
+    h.maxPlayers = g_hostMaxPlayers;
+    h.access = g_hostAccess;
+    h.gamePort = g_cfg.netGamePort;
+    h.queryPort = g_cfg.netQueryPort;
+    h.steamLobby = g_ui.role == "HOST" && g_ui.lobbyId != 0;
+    h.lobbyId = g_ui.lobbyId;
+    return h;
+}
+
+void NetSetHostPlayerCount(int n) { g_hostPlayers = std::max(0, n); }
+
+// netui's server control (the pause menu): max players / access changed on the running listen server. The LAN beacon
+// answers with them at once; the Steam lobby gets its new size (UPDATE), is made (HOST) or left (LEAVE). No travel.
+void NetApplyLiveHostOptions()
+{
+    const NetHostOptions o = HostOptions();
+    std::string tag, pkg;
+    int maxP = 0;
+    bool hasLobby = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_hostBeaconActive) return;
+        int mode = -1;
+        for (int i = 0; i < kModeCount && mode < 0; i++)
+            if (kModes[i].listen && !_stricmp(kModes[i].tag, g_hostModeTag.c_str())) mode = i;
+        if (mode < 0) return;
+        maxP = EffectiveMaxPlayers(mode, o);
+        g_hostMaxPlayers = maxP;
+        g_hostAccess = o.access;
+        tag = g_hostModeTag;
+        pkg = g_hostMapPkg;
+        hasLobby = g_ui.role == "HOST" && g_ui.lobbyId != 0;
+        g_ui.version++;
+    }
+    Log("net: live host settings: max players %d, access %d (%s)", maxP, o.access, hasLobby ? "Steam lobby" : "no Steam lobby");
+    if (o.access < 1) {
+        char cmd[192];
+        _snprintf_s(cmd, _TRUNCATE, "%s %s %s %d", hasLobby ? "UPDATE" : "HOST", tag.c_str(), pkg.c_str(), maxP);
+        QueueBridgeReq(cmd);
+    } else if (hasLobby) {
+        QueueBridgeReq("LEAVE");
+    }
 }
 
 std::wstring NetFormatServerModeMap(const std::string& modeTag, const std::string& mapPkg, const std::string& fallbackAddr, bool en)

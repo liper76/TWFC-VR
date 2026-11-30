@@ -785,8 +785,11 @@ void PatchLobbyChecks()
 
 enum NuFn {
     kFnCheckCanPlayOnline, kFnOpenPartyLobby, kFnPlayPlaylist, kFnPlayPrivateGame, kFnEditPlaylist,
-    kFnRowCount, kFnRowEnabled, kFnReadColl, kFnReadValue, kFnEditGameMode, kFnWriteValue, kFnCount
+    kFnRowCount, kFnRowEnabled, kFnReadColl, kFnReadValue, kFnEditGameMode, kFnWriteValue,
+    kFnStoreFields, kFnColHeader, kFnColTag,   // optional (the host settings' rows of ours)
+    kFnCount
 };
+constexpr int kFnRequired = kFnStoreFields;
 struct FnDef { const char* name; const char* cls; };
 const FnDef kFns[kFnCount] = {
     { "CheckCanPlayOnlineModes", "TnOnlineActionScriptBinding" },
@@ -800,6 +803,9 @@ const FnDef kFns[kFnCount] = {
     { "ReadValue", "HmDataStoreActionScriptBinding" },
     { "EditGameMode", "TnOnlineActionScriptBinding" },
     { "WriteValue", "HmDataStoreActionScriptBinding" },
+    { "GetDataStoreFields", "HmDataStoreActionScriptBinding" },
+    { "GetCollectionColumnHeader", "HmDataStoreActionScriptBinding" },
+    { "GetCollectionColumnTag", "HmDataStoreActionScriptBinding" },
 };
 uintptr_t g_fn[kFnCount] = {};
 bool g_fnResolved = false;
@@ -810,16 +816,21 @@ void ResolveFns()
     DWORD now = GetTickCount();
     if (g_fnResolved || now - g_fnTry < 2000) return;
     g_fnTry = now;
-    int got = 0;
+    int got = 0, req = 0;
     for (int i = 0; i < kFnCount; i++) {
         if (!g_fn[i]) {
             uintptr_t cls = ClassNamed(kFns[i].cls);
             if (cls) g_fn[i] = FuncOnClass(cls, kFns[i].name);
         }
-        if (g_fn[i]) got++;
+        if (g_fn[i]) got++, req += i < kFnRequired;
     }
-    g_fnResolved = got == kFnCount;
-    if (g_fnResolved) Log("netui: front-end bindings resolved");
+    static int s_reqTries = 0;   // the optional ones: a few more tries once the required are there
+    g_fnResolved = got == kFnCount || (req == kFnRequired && ++s_reqTries > 5);
+    if (g_fnResolved) {
+        Log("netui: front-end bindings resolved (%d of %d)", got, kFnCount);
+        for (int i = kFnRequired; i < kFnCount; i++)
+            if (!g_fn[i]) Log("netui: no %s.%s", kFns[i].cls, kFns[i].name);
+    }
 }
 
 bool SetRetBool(uintptr_t func, void* parms, bool v)
@@ -1359,13 +1370,228 @@ const Parm* WriteValueArg()
     return nullptr;
 }
 
+// The host settings' rows of ours (listen modes): fields the data store doesn't have (GetDataStoreFields gets them
+// added). The game's calls for them run on the map row's field (StrSwap) and their answers are ours; WriteValue on
+// Create sets NetHostOptions.
+const wchar_t* const kTxtOptMax = L"\u041C\u0430\u043A\u0441. \u0438\u0433\u0440\u043E\u043A\u043E\u0432";
+const wchar_t* const kTxtOptAccess = L"\u0414\u043E\u0441\u0442\u0443\u043F";
+const wchar_t* const kTxtOptServer = L"\u041F\u043E\u0440\u0442\u044B UDP";
+const wchar_t* const kTxtAcc0 = L"Steam, LAN \u0438 IP";
+const wchar_t* const kTxtAcc1 = L"\u0422\u043E\u043B\u044C\u043A\u043E LAN \u0438 IP";
+const wchar_t* const kTxtAcc2 = L"\u0422\u043E\u043B\u044C\u043A\u043E \u043F\u043E IP";
+const wchar_t* const kTxtSrvPorts = L"%d \u0438 %d";
+const wchar_t* const kTxtMap = L"\u041A\u0430\u0440\u0442\u0430";
+
+enum HostOpt { kOptNone = -1, kOptMaxPlayers, kOptAccess, kOptServer, kOptCount };
+const char* const kOptFields[kOptCount] = { "VrMaxPlayers", "VrAccess", "VrServerInfo" };
+const wchar_t* const* const kOptHeaders[kOptCount] = { &kTxtOptMax, &kTxtOptAccess, &kTxtOptServer };
+const wchar_t* const* const kAccLabels[3] = { &kTxtAcc0, &kTxtAcc1, &kTxtAcc2 };
+
+HostOpt OptOf(const std::string& m)
+{
+    if (g_hostMode < 0 || m.size() < 18 || _strnicmp(m.c_str(), "<TnGameSettings:", 16) || m.back() != '>') return kOptNone;
+    const std::string f = m.substr(16, m.size() - 17);
+    for (int i = 0; i < kOptCount; i++)
+        if (!_stricmp(f.c_str(), kOptFields[i])) return (HostOpt)i;
+    return kOptNone;
+}
+
+int OptCap() { return NetModeMaxPlayers(g_hostMode); }
+int OptCount(HostOpt o) { return o == kOptMaxPlayers ? std::max(1, OptCap() - 1) : o == kOptAccess ? 3 : 1; }
+
+std::wstring OptLabel(HostOpt o, int row)
+{
+    if (o == kOptMaxPlayers) return std::to_wstring(std::max(0, row) + 2);
+    if (o == kOptAccess) return *kAccLabels[std::max(0, std::min(row, 2))];
+    const NetHostInfo hi = NetGetHostInfo();
+    wchar_t b[96];
+    swprintf_s(b, kTxtSrvPorts, hi.gamePort, hi.queryPort);
+    return b;
+}
+
+int OptCurrent(HostOpt o)
+{
+    const NetHostOptions ho = NetGetHostOptions();
+    if (o == kOptMaxPlayers) return std::max(0, (ho.maxPlayers > 0 ? std::min(ho.maxPlayers, OptCap()) : OptCap()) - 2);
+    if (o == kOptAccess) return std::max(0, std::min(ho.access, 2));
+    return 0;
+}
+
+// the field parameter of an original call put on a field the data store has (the map row's), put back after; the
+// string is the engine's (a script may reassign it): whatever the call leaves there is freed
+struct StrSwap {
+    uint8_t* at = nullptr;
+    uint8_t saved[12] = {};
+    StrSwap(void* parms, const Parm* sp, bool doIt) {
+        if (!doIt || !sp || !parms) return;
+        at = (uint8_t*)parms + sp->off;
+        memcpy(saved, at, 12);
+        memset(at, 0, 12);
+        if (!WriteFStr(at, L"<TnGameSettings:MapSelectionMethod>")) { memcpy(at, saved, 12); at = nullptr; }
+    }
+    ~StrSwap() {
+        if (!at) return;
+        wchar_t* const p = *(wchar_t**)at;
+        if (p && AppRealloc()) AppRealloc()(p, 0);
+        memcpy(at, saved, 12);
+    }
+};
+const Parm* FieldParm(int fn) { return FnParm(fn, nullptr, "StrProperty"); }
+
+bool OnOptRowCount(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const Parm* ret = FnRet(kFnRowCount);
+    const HostOpt o = OptOf(StrArg(kFnRowCount, parms));
+    if (!ret || o == kOptNone) return false;
+    {
+        StrSwap sw(parms, FieldParm(kFnRowCount), true);
+        CallOrigPe(obj, func, parms);
+    }
+    *(int*)((uint8_t*)parms + ret->off) = OptCount(o);
+    return true;
+}
+
+bool OnOptRowEnabled(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const Parm* ret = FnRet(kFnRowEnabled);
+    const Parm* rp = FnParm(kFnRowEnabled, nullptr, "IntProperty");
+    if (!ret || !rp || OptOf(StrArg(kFnRowEnabled, parms)) == kOptNone) return false;
+    {
+        RowSwap sw(parms, rp);
+        StrSwap ss(parms, FieldParm(kFnRowEnabled), true);
+        CallOrigPe(obj, func, parms);
+    }
+    SetBool((uint8_t*)parms, *ret, true);
+    return true;
+}
+
+bool OnOptReadColl(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const Parm* ret = FnRet(kFnReadColl);
+    const Parm* rp = FnParm(kFnReadColl, nullptr, "IntProperty");
+    const HostOpt o = OptOf(StrArg(kFnReadColl, parms));
+    if (!ret || !rp || o == kOptNone) return false;
+    const int row = *(int*)((uint8_t*)parms + rp->off);
+    {
+        RowSwap sw(parms, rp);
+        StrSwap ss(parms, FieldParm(kFnReadColl), true);
+        CallOrigPe(obj, func, parms);
+    }
+    if (row >= 0 && row < OptCount(o)) SetRetStr(parms, ret, OptLabel(o, row));
+    return true;
+}
+
+bool OnOptReadValue(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const Parm* ret = FnRet(kFnReadValue);
+    const HostOpt o = OptOf(StrArg(kFnReadValue, parms));
+    if (!ret || o == kOptNone) return false;
+    {
+        StrSwap ss(parms, FieldParm(kFnReadValue), true);
+        CallOrigPe(obj, func, parms);
+    }
+    SetRetStr(parms, ret, OptLabel(o, OptCurrent(o)));
+    return true;
+}
+
+// the rows' titles: ours, and the map row's when the game has none ("Map")
+bool OnColHeader(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const std::string m = StrArg(kFnColHeader, parms);
+    const HostOpt o = OptOf(m);
+    const Parm* ret = FnRet(kFnColHeader);
+    if (!ret || (o == kOptNone && !IsMapField(m))) return false;
+    {
+        StrSwap ss(parms, FieldParm(kFnColHeader), o != kOptNone);
+        CallOrigPe(obj, func, parms);
+    }
+    if (o != kOptNone) SetRetStr(parms, ret, *kOptHeaders[o]);
+    else if (ArgStrW(parms, ret).empty()) SetRetStr(parms, ret, kTxtMap);
+    return true;
+}
+
+// a column tag of our rows: the map row's (ReadCollectionValue gets it back, ours ignore it)
+bool OnColTag(uintptr_t obj, uintptr_t func, void* parms)
+{
+    if (OptOf(StrArg(kFnColTag, parms)) == kOptNone) return false;
+    StrSwap ss(parms, FieldParm(kFnColTag), true);
+    CallOrigPe(obj, func, parms);
+    return true;
+}
+
+// GetDataStoreFields('TnGameSettings'): the server's own rows added for a listen mode
+bool OnStoreFields(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const Parm* ret = FnRet(kFnStoreFields);
+    if (g_hostMode < 0 || !ret || _stricmp(StrArg(kFnStoreFields, parms).c_str(), "TnGameSettings")) return false;
+    CallOrigPe(obj, func, parms);
+    const std::wstring was = ArgStrW(parms, ret);
+    std::wstring v = was;
+    auto add = [&](const wchar_t* f) {
+        if (v.find(f) == std::wstring::npos) v += (v.empty() ? L"" : L",") + std::wstring(f);
+    };
+    if (NetModeIsListen(g_hostMode)) {
+        add(L"VrMaxPlayers");
+        add(L"VrAccess");
+        add(L"VrServerInfo");
+    }
+    if (v != was) SetRetStr(parms, ret, v);
+    Log("netui: host settings fields (mode %d): \"%s\" -> \"%s\"", g_hostMode, U8(was).c_str(), U8(v).c_str());
+    return true;
+}
+
+// a settings row's choice as a number: "15 minutes" -> 15, "Unlimited" / no digits -> 0
+int LeadingNumber(const std::wstring& s)
+{
+    for (size_t i = 0; i < s.size(); i++)
+        if (iswdigit(s[i])) return _wtoi(s.c_str() + i);
+    return 0;
+}
+
 bool OnWriteValue(void* parms)
 {
     const std::string m = StrArg(kFnWriteValue, parms);
-    if (!IsMapField(m)) return false;
+    if (g_hostMode < 0) return false;
     const Parm* ap = WriteValueArg();
     if (!ap) return false;
     const std::wstring raw = ArgStrW(parms, ap), val = UnAnsi(raw);
+    const HostOpt opt = OptOf(m);
+    if (opt != kOptNone) {
+        // ours (Create): the values the next NetUiHost uses; the data store never sees these fields
+        NetHostOptions ho = NetGetHostOptions();
+        if (opt == kOptMaxPlayers) {
+            const int v = _wtoi(raw.c_str());   // "2".."10": ASCII
+            if (v >= 2) ho.maxPlayers = std::min(v, OptCap());
+        } else if (opt == kOptAccess) {
+            int k = -1;
+            for (int i = 0; i < 3 && k < 0; i++)
+                if (val == *kAccLabels[i] || raw == *kAccLabels[i]) k = i;
+            if (k < 0)   // garbled: by the ASCII part
+                k = raw.find(L"Steam, LAN") != std::wstring::npos ? 0 : raw.find(L"LAN") != std::wstring::npos ? 1
+                  : raw.find(L"IP") != std::wstring::npos ? 2 : -1;
+            if (k >= 0) ho.access = k;
+        } else {
+            return true;   // the server row: nothing to set
+        }
+        NetSetHostOptions(ho);
+        Log("netui: host settings: %s \"%s\" -> max players %d, access %d", kOptFields[opt], U8(val).c_str(),
+            ho.maxPlayers, ho.access);
+        return true;
+    }
+    const bool timeLimit = ContainsCI(m, "TimeLimit");
+    if (timeLimit || ContainsCI(m, "PointsToWin") || ContainsCI(m, "ScoreLimit") || ContainsCI(m, "GoalScore")) {
+        // the game's own rows: their number goes into our host URL too (?TimeLimit= / ?PointsToWin=); the game keeps it
+        NetHostOptions ho = NetGetHostOptions();
+        const int v = std::max(0, LeadingNumber(val));
+        (timeLimit ? ho.timeLimit : ho.pointsToWin) = v;
+        NetSetHostOptions(ho);
+        Log("netui: host settings: %s \"%s\" -> %d", m.c_str(), U8(val).c_str(), v);
+        return false;
+    }
+    if (!IsMapField(m)) {
+        Log("netui: host settings: %s \"%s\" (the game's)", m.c_str(), U8(val).c_str());
+        return false;
+    }
     for (int i = 0, n = NetUiMapCount(g_hostMode); i < n; i++) {
         const std::wstring l = HostMapLabel(i);
         const size_t par = l.rfind(L'(');   // "... (Seed)": the ASCII part survives any code page
@@ -1423,13 +1649,23 @@ bool NativeMenuCall(int fn, uintptr_t func, uintptr_t obj, void* parms)
         const std::string tag = StrArg(kFnEditGameMode, parms);
         g_hostMode = NetUiModeByTag(tag.c_str());
         Log("netui: EditGameMode(\"%s\") -> mode %d", tag.c_str(), g_hostMode);
+        // a new mode's settings: its own player limit, time and points (the access choice stays)
+        NetHostOptions ho = NetGetHostOptions();
+        ho.maxPlayers = ho.timeLimit = ho.pointsToWin = 0;
+        NetSetHostOptions(ho);
         return false;   // the game's own: the mode's settings and description
     }
     case kFnWriteValue: return OnWriteValue(parms);
-    case kFnRowCount: return OnMapRowCount(obj, func, parms) || OnRowCount(obj, func, parms);
-    case kFnRowEnabled: return OnRowEnabled(obj, func, parms);
-    case kFnReadColl: return OnMapReadColl(obj, func, parms) || OnReadColl(obj, func, parms);
-    case kFnReadValue: return OnMapReadValue(obj, func, parms) || OnReadValue(obj, func, parms);
+    case kFnRowCount:
+        return OnOptRowCount(obj, func, parms) || OnMapRowCount(obj, func, parms) || OnRowCount(obj, func, parms);
+    case kFnRowEnabled: return OnOptRowEnabled(obj, func, parms) || OnRowEnabled(obj, func, parms);
+    case kFnReadColl:
+        return OnOptReadColl(obj, func, parms) || OnMapReadColl(obj, func, parms) || OnReadColl(obj, func, parms);
+    case kFnReadValue:
+        return OnOptReadValue(obj, func, parms) || OnMapReadValue(obj, func, parms) || OnReadValue(obj, func, parms);
+    case kFnStoreFields: return OnStoreFields(obj, func, parms);
+    case kFnColHeader: return OnColHeader(obj, func, parms);
+    case kFnColTag: return OnColTag(obj, func, parms);
     }
     return false;
 }
