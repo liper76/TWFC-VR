@@ -378,6 +378,9 @@ static SOCKET MakeNonBlockUdp(uint16_t bindPort)
     if (s == INVALID_SOCKET) return INVALID_SOCKET;
     u_long nb = 1;
     ioctlsocket(s, FIONBIO, &nb);
+    BOOL connReset = FALSE;
+    DWORD bytesRet = 0;
+    WSAIoctl(s, _WSAIOW(IOC_VENDOR, 12), &connReset, sizeof(connReset), nullptr, 0, &bytesRet, nullptr, nullptr);
     int rcvBuf = 256 * 1024, sndBuf = 256 * 1024;
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char*)&rcvBuf, sizeof(rcvBuf));
     setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char*)&sndBuf, sizeof(sndBuf));

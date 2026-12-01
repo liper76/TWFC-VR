@@ -985,9 +985,30 @@ static void DisablePhysXHardware(bool supported)
         Log("game: PhysXLoader!NxCreatePhysicsSDK hook installed (CPU PhysX)");
 }
 
+static void BypassSingleInstanceForTest(bool supported)
+{
+    if (!supported) return;
+    wchar_t env[8] = {};
+    if (GetEnvironmentVariableW(L"TWFCVR_ALLOW_MULTI", env, 8) == 0 || env[0] != L'1') return;
+    uint8_t* p = (uint8_t*)GetModuleHandleW(nullptr) + 0x0070BEE0u;
+    static const uint8_t expect[7] = { 0x3D, 0xB7, 0x00, 0x00, 0x00, 0x74, 0x1E };
+    if (memcmp(p, expect, sizeof(expect)) != 0) {
+        Log("game: multi-instance patch skipped (unexpected bytes at +0x70BEE0)");
+        return;
+    }
+    DWORD old = 0;
+    VirtualProtect(p + 5, 2, PAGE_EXECUTE_READWRITE, &old);
+    p[5] = 0x90;
+    p[6] = 0x90;
+    VirtualProtect(p + 5, 2, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p + 5, 2);
+    Log("game: multi-instance check bypassed (TWFCVR_ALLOW_MULTI=1)");
+}
+
 void GameEarlyPatches()
 {
     bool supported = GameIsSupportedBuild();
+    BypassSingleInstanceForTest(supported);
     if (supported && g_cfg.vrEnabled && g_cfg.singleThreadRender) {
         uint8_t* p = (uint8_t*)addr::kStartRenderThreadTail;
         static const uint8_t expect[] = { 0xA3, 0x44, 0x0C, 0xB1, 0x12, 0xE9 };

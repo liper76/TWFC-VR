@@ -34,18 +34,24 @@ namespace {
 // - Push operand at RVA 0xD8D01C (0x1168D01C, UGameEngine::CreateNamedNetDriver, opcode 0x68 at -1)
 // - CheckCustomCharacterDataLoaded at RVA 0x2EBF47 (0x10BEBF47: 75 05 -> EB 05 skips offline TnLoadCustomCharactersStatusMessageBox)
 // - DisconnectLocalToFrontEnd at RVA 0x198B40 (0x10A98B40: "disconnect local" + UI_FrontEnd_m)
-// - OfflineLoginKick at RVA 0x21E6E0 (0x10B1E6E0: LTCG EDI=this; executes "disconnect local", pops "must be signed in", calls DisconnectFront)
+// - OfflineLoginKick at RVA 0x21E6E0 (0x10B1E6E0: LTCG EDI=self+0x10; executes "disconnect local", pops "must be signed in", calls DisconnectFront)
+// - OfflineClientKick at RVA 0x21E880 (0x10B1E880: LTCG EAX=self+0x10; client-side/GRI "disconnect local" + 0x10A98AA0)
+// - OfflineSessionKick at RVA 0x21EA30 (0x10B1EA30: __thiscall ECX=self+0x10; ATnPlayerController offline "disconnect local" + 0x10A98AA0)
 // - Demonware bdNet port load at RVA 0xE36605 (0x11736605: mov ax,[esp+1Ch] reads URL.Port=7777 before TcpNetDriver listens)
-constexpr uint32_t kExpectedTimestamp  = 1274231782u;
-constexpr uint32_t kRvaOrigNetDevStr   = 0x2039698u;
-constexpr uint32_t kRvaPushListen      = 0x0C920A3u;
-constexpr uint32_t kRvaPushPending     = 0x0D40E03u;
-constexpr uint32_t kRvaPushNamed       = 0x0D8D01Cu;
-constexpr uint32_t kRvaCharLoadJne     = 0x02EBF47u;
-constexpr uint32_t kRvaDisconnectFront = 0x0198B40u;
-constexpr uint32_t kRvaOfflineLoginKick = 0x021E6E0u;
-constexpr uint32_t kRvaQuitMsgBoxTick  = 0x023AD90u;
-constexpr uint32_t kRvaDwPortLoad      = 0x0E36605u;
+constexpr uint32_t kExpectedTimestamp      = 1274231782u;
+constexpr uint32_t kRvaGWorld              = 0x2210A9Cu;
+constexpr uint32_t kRvaOrigNetDevStr       = 0x2039698u;
+constexpr uint32_t kRvaPushListen          = 0x0C920A3u;
+constexpr uint32_t kRvaPushPending         = 0x0D40E03u;
+constexpr uint32_t kRvaPushNamed           = 0x0D8D01Cu;
+constexpr uint32_t kRvaCharLoadJne         = 0x02EBF47u;
+constexpr uint32_t kRvaDisconnectFront     = 0x0198B40u;
+constexpr uint32_t kRvaOfflineLoginKick    = 0x021E6E0u;
+constexpr uint32_t kRvaOfflineClientKick   = 0x021E880u;
+constexpr uint32_t kRvaOfflineSessionKick  = 0x021EA30u;
+constexpr uint32_t kRvaValidateSessionUid  = 0x021DDA0u;
+constexpr uint32_t kRvaQuitMsgBoxTick      = 0x023AD90u;
+constexpr uint32_t kRvaDwPortLoad          = 0x0E36605u;
 
 static const wchar_t kTcpNetDriverW[] = L"IpDrv.TcpNetDriver";
 
@@ -339,6 +345,10 @@ void MigrHostLeaving(uint8_t flag)
 typedef void(__cdecl* DisconnectFrontFn_t)(void);
 DisconnectFrontFn_t g_origDisconnectFront = nullptr;
 uintptr_t g_origOfflineLoginKick = 0;
+uintptr_t g_origOfflineClientKick = 0;
+typedef void(__fastcall* OfflineSessionKickFn_t)(void* selfPlus10, void* edx);
+OfflineSessionKickFn_t g_origOfflineSessionKick = nullptr;
+uintptr_t g_origValidateSessionUid = 0;
 typedef void(__fastcall* QuitMsgBoxTickFn_t)(void* self, void* edx, uint32_t arg1);
 QuitMsgBoxTickFn_t g_origQuitMsgBoxTick = nullptr;
 bool g_disconnectHookInstalled = false;
@@ -348,11 +358,64 @@ volatile DWORD g_lobbyEntryUntil = 0;   // menu A presses must not count as leav
 void QueueBridgeReq(const std::string& req);
 void SetConnectedServerAddr(const char* rawAddr);
 
+// `selfPlus10` in TWFC's Demonware helpers (0x10B1E6E0 / 0x10B1E880 / 0x10B1EA30) is Actor+0x10,
+// so WorldInfo is at +0x88 (Actor+0x98 = 152) and WorldInfo->NetMode is at +0x39C.
+static int ReadNetModeFromSelfPlus10(const void* selfPlus10)
+{
+    if ((uintptr_t)selfPlus10 < 0x10000u) return -1;
+    __try {
+        const uintptr_t wi = *(const uintptr_t*)((const uint8_t*)selfPlus10 + 0x88u);
+        if (wi < 0x10000u) return -1;
+        const uint8_t nm = *(const uint8_t*)(wi + 0x39Cu);
+        return (nm <= 3u) ? (int)nm : -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+static bool ReadGWorldNetState(int* outNetMode, bool* outHasNetDriver)
+{
+    if (outNetMode) *outNetMode = -1;
+    if (outHasNetDriver) *outHasNetDriver = false;
+    __try {
+        const uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+        if (!base) return false;
+        const uintptr_t gw = *(const uintptr_t*)(base + kRvaGWorld);
+        if (gw < 0x10000u) return false;
+        const uintptr_t netDrv = *(const uintptr_t*)(gw + 0xBCu);
+        if (outHasNetDriver) *outHasNetDriver = (netDrv >= 0x10000u);
+        const uintptr_t level = *(const uintptr_t*)(gw + 0x40u);
+        if (level >= 0x10000u) {
+            const uintptr_t actorsData = *(const uintptr_t*)(level + 0x28u);
+            const int actorsNum = *(const int*)(level + 0x2Cu);
+            if (actorsData >= 0x10000u && actorsNum > 0) {
+                const uintptr_t wi = *(const uintptr_t*)actorsData;
+                if (wi >= 0x10000u) {
+                    const uint8_t nm = *(const uint8_t*)(wi + 0x39Cu);
+                    if (outNetMode && nm <= 3u) *outNetMode = (int)nm;
+                }
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 static int LiveGameNetMode()
 {
+    int gwNm = -1;
+    if (ReadGWorldNetState(&gwNm, nullptr) && gwNm >= 0) return gwNm;
     uintptr_t a = (uintptr_t)IKPawn();
     if (!a) a = (uintptr_t)GamePlayerController();
     return EngineWorldNetMode(a);
+}
+
+static bool LiveGWorldHasNetDriver()
+{
+    bool hasDrv = false;
+    ReadGWorldNetState(nullptr, &hasDrv);
+    return hasDrv;
 }
 
 static bool InListenMpMap()
@@ -373,15 +436,19 @@ void __cdecl HookDisconnectFront()
     uint32_t retOff = (ret >= base) ? (uint32_t)(ret - base) : (uint32_t)ret;
     const bool entering = (g_lobbyEntryUntil != 0 && (int)(g_lobbyEntryUntil - now) > 0);
     const bool voluntary = !entering && (g_voluntaryLeaveUntil != 0 && (int)(g_voluntaryLeaveUntil - now) > 0);
-    if (g_tcpPatched && !voluntary && LiveGameNetMode() >= 2) {
+    const int nm = LiveGameNetMode();
+    const bool hasNetDrv = LiveGWorldHasNetDriver();
+    if (g_tcpPatched && !voluntary && (nm >= 2 || hasNetDrv || entering)) {
         static DWORD lastLog = 0;
         if (now - lastLog > 2000) {
             lastLog = now;
-            Log("net: suppressed offline Demonware DisconnectFront (ret=+0x%X, netMode=%d)", retOff, LiveGameNetMode());
+            Log("net: suppressed offline Demonware DisconnectFront (ret=+0x%X, netMode=%d, netDrv=%d, entering=%d)",
+                retOff, nm, hasNetDrv ? 1 : 0, entering ? 1 : 0);
         }
         return;
     }
-    Log("net: DisconnectFront pass-through (ret=+0x%X, voluntary=%d, netMode=%d)", retOff, voluntary ? 1 : 0, LiveGameNetMode());
+    Log("net: DisconnectFront pass-through (ret=+0x%X, voluntary=%d, netMode=%d, netDrv=%d)",
+        retOff, voluntary ? 1 : 0, nm, hasNetDrv ? 1 : 0);
     g_origDisconnectFront();
 }
 
@@ -406,23 +473,66 @@ void __fastcall HookQuitMsgBoxTick(void* self, void* edx, uint32_t arg1)
     g_origQuitMsgBoxTick(self, edx, arg1);
 }
 
-bool __cdecl ShouldSuppressOfflineLoginKick()
+// ValidateUniqueIdInSession (0x10B1DDA0, LTCG: ESI = Actor+0x10, stack arg = const FUniqueNetId*, ret 4):
+// Host calls this inside ServerSetUniquePlayerId -> ValidateUniqueId (+0x21DD40) right before checking banned/mute lists.
+// When offline over TcpNetDriver, no Demonware session exists so it returns 0 and the host kicks the client + closes
+// ControlChannel (leaving State=USOCK_Closed). Returning 1 when ShouldSuppressOfflineKick allows lets BanList (+0xE890C0) still enforce bans.
+
+static bool ShouldSuppressOfflineKick(const char* kind, uint32_t rva, const void* selfPlus10)
 {
     const DWORD now = GetTickCount();
     const bool entering = (g_lobbyEntryUntil != 0 && (int)(g_lobbyEntryUntil - now) > 0);
     const bool voluntary = !entering && (g_voluntaryLeaveUntil != 0 && (int)(g_voluntaryLeaveUntil - now) > 0);
-    const int nm = LiveGameNetMode();
-    if (g_tcpPatched && !voluntary && (nm >= 2 || entering)) {
+    const int nmSelf = ReadNetModeFromSelfPlus10(selfPlus10);
+    int nmWorld = -1;
+    bool hasNetDriver = false;
+    ReadGWorldNetState(&nmWorld, &hasNetDriver);
+    const int nm = (nmSelf >= 0) ? nmSelf : (nmWorld >= 0 ? nmWorld : LiveGameNetMode());
+    if (g_tcpPatched && !voluntary && (nm >= 2 || hasNetDriver || entering)) {
         static DWORD lastLog = 0;
-        if (now - lastLog > 2000) {
+        static uint32_t lastRva = 0;
+        if (now - lastLog > 1500 || lastRva != rva) {
             lastLog = now;
-            Log("net: suppressed offline Demonware login-kick (RVA +0x%X, netMode=%d, entering=%d)",
-                kRvaOfflineLoginKick, nm, entering ? 1 : 0);
+            lastRva = rva;
+            Log("net: suppressed offline Demonware %s (RVA +0x%X, netMode=%d, netDrv=%d, entering=%d)",
+                kind, rva, nm, hasNetDriver ? 1 : 0, entering ? 1 : 0);
         }
         return true;
     }
-    Log("net: OfflineLoginKick pass-through (voluntary=%d, netMode=%d)", voluntary ? 1 : 0, nm);
+    Log("net: offline Demonware %s pass-through (RVA +0x%X, voluntary=%d, netMode=%d, netDrv=%d)",
+        kind, rva, voluntary ? 1 : 0, nm, hasNetDriver ? 1 : 0);
     return false;
+}
+
+static uint32_t __stdcall HookOfflineValidateUidImpl(const void* selfPlus10, uint32_t origRet)
+{
+    if (origRet) return origRet;
+    return ShouldSuppressOfflineKick("uid session check", kRvaValidateSessionUid, selfPlus10) ? 1u : 0u;
+}
+
+__declspec(naked) void HookOfflineValidateUidStub()
+{
+    __asm {
+        push esi
+        push dword ptr [esp + 8]
+        call g_origValidateSessionUid
+        mov edx, [esp]
+        push eax
+        push edx
+        call HookOfflineValidateUidImpl
+        pop esi
+        ret 4
+    }
+}
+
+static bool __cdecl CheckOfflineLoginKick(const void* selfPlus10)
+{
+    return ShouldSuppressOfflineKick("login-kick", kRvaOfflineLoginKick, selfPlus10);
+}
+
+static bool __cdecl CheckOfflineClientKick(const void* selfPlus10)
+{
+    return ShouldSuppressOfflineKick("client-kick", kRvaOfflineClientKick, selfPlus10);
 }
 
 void __declspec(naked) HookOfflineLoginKickStub()
@@ -430,7 +540,9 @@ void __declspec(naked) HookOfflineLoginKickStub()
     __asm {
         pushad
         pushfd
-        call ShouldSuppressOfflineLoginKick
+        push edi
+        call CheckOfflineLoginKick
+        add esp, 4
         test al, al
         jz pass_through
         popfd
@@ -441,6 +553,32 @@ void __declspec(naked) HookOfflineLoginKickStub()
         popad
         jmp dword ptr [g_origOfflineLoginKick]
     }
+}
+
+void __declspec(naked) HookOfflineClientKickStub()
+{
+    __asm {
+        pushad
+        pushfd
+        push eax
+        call CheckOfflineClientKick
+        add esp, 4
+        test al, al
+        jz pass_through
+        popfd
+        popad
+        ret
+    pass_through:
+        popfd
+        popad
+        jmp dword ptr [g_origOfflineClientKick]
+    }
+}
+
+void __fastcall HookOfflineSessionKick(void* selfPlus10, void* edx)
+{
+    if (ShouldSuppressOfflineKick("session-kick", kRvaOfflineSessionKick, selfPlus10)) return;
+    g_origOfflineSessionKick(selfPlus10, edx);
 }
 
 void InstallDisconnectHook()
@@ -474,6 +612,41 @@ void InstallDisconnectHook()
     } else {
         Log("net: OfflineLoginKick hook skipped (unexpected bytes %02X %02X %02X %02X %02X %02X at RVA +0x%X)",
             kp[0], kp[1], kp[2], kp[3], kp[4], kp[5], kRvaOfflineLoginKick);
+    }
+
+    uint8_t* vp = base + kRvaValidateSessionUid;
+    static const uint8_t kWantVal[6] = { 0x8B, 0x86, 0x88, 0x00, 0x00, 0x00 };
+    if (!memcmp(vp, kWantVal, sizeof kWantVal)) {
+        MH_STATUS vs = MH_CreateHook(vp, (void*)HookOfflineValidateUidStub, (void**)&g_origValidateSessionUid);
+        if (vs == MH_OK) vs = MH_EnableHook(vp);
+        Log("net: ValidateSessionUid hook=%s (RVA +0x%X)", vs == MH_OK ? "ok" : "fail", kRvaValidateSessionUid);
+    } else {
+        Log("net: ValidateSessionUid hook skipped (unexpected bytes %02X %02X %02X %02X %02X %02X at RVA +0x%X)",
+            vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], kRvaValidateSessionUid);
+    }
+
+    uint8_t* cp = base + kRvaOfflineClientKick;
+    static const uint8_t kWantClientKick[15] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x3C, 0x53, 0x56, 0x57, 0x8B, 0xF8, 0x8B
+    };
+    if (!memcmp(cp, kWantClientKick, sizeof kWantClientKick)) {
+        MH_STATUS cs = MH_CreateHook(cp, (void*)HookOfflineClientKickStub, (void**)&g_origOfflineClientKick);
+        if (cs == MH_OK) cs = MH_EnableHook(cp);
+        Log("net: OfflineClientKick hook=%s (RVA +0x%X)", cs == MH_OK ? "ok" : "fail", kRvaOfflineClientKick);
+    } else {
+        Log("net: OfflineClientKick hook skipped (unexpected bytes at RVA +0x%X)", kRvaOfflineClientKick);
+    }
+
+    uint8_t* sp = base + kRvaOfflineSessionKick;
+    static const uint8_t kWantSessionKick[15] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x3C, 0x53, 0x56, 0x8B, 0xF1, 0x8B, 0x86
+    };
+    if (!memcmp(sp, kWantSessionKick, sizeof kWantSessionKick)) {
+        MH_STATUS ss = MH_CreateHook(sp, (void*)HookOfflineSessionKick, (void**)&g_origOfflineSessionKick);
+        if (ss == MH_OK) ss = MH_EnableHook(sp);
+        Log("net: OfflineSessionKick hook=%s (RVA +0x%X)", ss == MH_OK ? "ok" : "fail", kRvaOfflineSessionKick);
+    } else {
+        Log("net: OfflineSessionKick hook skipped (unexpected bytes at RVA +0x%X)", kRvaOfflineSessionKick);
     }
 }
 
@@ -1341,6 +1514,7 @@ DWORD WINAPI NetThread(LPVOID)
             _snprintf_s(expectedTunnel, _TRUNCATE, "127.0.0.1:%d", g_cfg.netTunnelPort);
             if (resp.rfind("OK ", 0) == 0 && addr == expectedTunnel) {
                 NetSetTcpDriver(true);
+                NetProtectLobbyEntry(25000);
                 NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
                 std::string joinMode;
                 {
@@ -2096,6 +2270,7 @@ void NetUiHost()
     int mi = std::max(0, std::min(map, cnt - 1));
     if (md.listen) {
         NetSetTcpDriver(true);
+        NetProtectLobbyEntry(25000);
         SetConnectedServerAddr("");
     }
     Log("net: hosting \"%s\"", url.c_str());
@@ -2298,6 +2473,7 @@ static bool ConnectServerEntry(const NetServerEntry& srv)
         g_ui.version++;
     }
     NetSetTcpDriver(true);
+    NetProtectLobbyEntry(25000);
     SetConnectedServerAddr(addr.c_str());
     NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
     GfxQueueClientTravel((addr + TeamUrlOption(srv.mode)).c_str());
@@ -2415,6 +2591,7 @@ void NetUiDirectJoin()
     MigrHostLeaving(kMigrNow);
     MigrForget();
     NetSetTcpDriver(true);
+    NetProtectLobbyEntry(25000);
     SetConnectedServerAddr(addr.c_str());
     NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
     GfxQueueClientTravel(addr.c_str());
@@ -3096,6 +3273,7 @@ void NetHandleCommand(const char* args)
             MigrHostLeaving(kMigrNow);
             MigrForget();
             NetSetTcpDriver(true);
+            NetProtectLobbyEntry(25000);
             SetConnectedServerAddr(addr.c_str());
             NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
             GfxQueueClientTravel(addr.c_str());

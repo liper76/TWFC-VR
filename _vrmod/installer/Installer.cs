@@ -21,27 +21,27 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("TWFC VR mod setup")]
 [assembly: AssemblyProduct("Transformers: War for Cybertron VR mod")]
 #endif
-[assembly: AssemblyVersion("1.1.8.0")]
-[assembly: AssemblyFileVersion("1.1.8.0")]
+[assembly: AssemblyVersion("1.1.9.0")]
+[assembly: AssemblyFileVersion("1.1.9.0")]
 
 static class Setup
 {
 #if MP_ONLY
-    public const string Version = "1.1.8 Multiplayer";
+    public const string Version = "1.1.9 Multiplayer";
     public const bool SteamBuild = false;
     public const string TargetDirName = "BinariesMP";
     public const string ShortcutFileName = "Transformers WFC Multiplayer.lnk";
     public const string ShortcutArgs = "-flat";
     public const string ShortcutDesc = "Transformers: War for Cybertron Multiplayer (Flatscreen Crossplay)";
 #elif STEAM   // TWFC-VR-Setup-Steam.exe: the same installer for the Steam version (always writes steam_appid.txt)
-    public const string Version = "1.1.8 Steam";
+    public const string Version = "1.1.9 Steam";
     public const bool SteamBuild = true;
     public const string TargetDirName = "BinariesVR";
     public const string ShortcutFileName = "Transformers WFC VR.lnk";
     public const string ShortcutArgs = "";
     public const string ShortcutDesc = "Transformers: War for Cybertron VR";
 #else
-    public const string Version = "1.1.8";
+    public const string Version = "1.1.9";
     public const bool SteamBuild = false;
     public const string TargetDirName = "BinariesVR";
     public const string ShortcutFileName = "Transformers WFC VR.lnk";

@@ -1092,7 +1092,9 @@ static void RunLine(const char* line)
 
 static DWORD WINAPI DebugThread(LPVOID)
 {
-    std::wstring path = ModDir() + L"twfcvr_cmd.txt";
+    wchar_t cmdEnv[MAX_PATH] = {};
+    DWORD nCmd = GetEnvironmentVariableW(L"TWFCVR_CMD_FILE", cmdEnv, MAX_PATH);
+    std::wstring path = ModDir() + ((nCmd > 0 && nCmd < MAX_PATH && cmdEnv[0]) ? std::wstring(cmdEnv) : L"twfcvr_cmd.txt");
     for (;;) {
         Sleep(200);
         FILE* f = _wfopen(path.c_str(), L"r");
