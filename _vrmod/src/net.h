@@ -92,6 +92,7 @@ void NetProtectLobbyEntry(uint32_t durationMs);
 std::wstring NetModeLabel(int modeIdx, bool en);
 std::wstring NetMapLabel(int modeIdx, int mapIdx, bool en);
 std::string NetMapPackage(int modeIdx, int mapIdx);   // "MP_ESC_BrokenHope_Base_m"
+bool NetHasMapPackage(const char* pkg);
 std::string NetModeTag(int modeIdx);                  // "SV", "TDM", ...
 bool NetModeHasTeams(const std::string& modeTag);     // the TnVersusGame modes: the team choice (?Team=N) counts there
 void NetJoinFailed();                                // netui: the server didn't answer a join, the connection was cancelled
@@ -130,7 +131,7 @@ void NetUiStopServer();                       // the host: the server ended for 
 // beacon's migr=, the Steam lobby's "migr" tag) and join it: the server and its admin rights go on with the new host.
 void NetMigrTick();                           // netui (game thread), once a second
 uint64_t NetMigrSuccessor();                  // the host's current successor (0 none: leaving ends the server)
-std::wstring NetMigrNote();                   // the migration's status line ("" none)
+std::wstring NetMigrNote(bool en = false);    // the migration's status line ("" none)
 void NetApplyLiveHostOptions();               // netui: max players / access applied to the running server at once
 std::wstring NetFormatServerModeMap(const std::string& modeTag, const std::string& mapPkg, const std::string& fallbackAddr, bool en);
 

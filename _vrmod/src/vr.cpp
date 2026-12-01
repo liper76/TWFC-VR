@@ -5296,7 +5296,8 @@ static bool RenderPanelPixels(std::vector<uint32_t>& px, bool rgba)
                         RECT rnm = { 92, ry0 + 2, 272, ry1 - 2 };
                         DrawTextW(dc, sName.c_str(), -1, &rnm, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                         std::wstring mmTxt = NetFormatServerModeMap(srv.mode, srv.map, srv.address, g_cfg.english != 0);
-                        SetTextColor(dc, srv.online ? RGB(155, 222, 245) : RGB(150, 172, 188));
+                        const bool noMap = !srv.map.empty() && srv.map != "?" && !NetHasMapPackage(srv.map.c_str());
+                        SetTextColor(dc, noMap ? RGB(255, 130, 95) : srv.online ? RGB(155, 222, 245) : RGB(150, 172, 188));
                         RECT rmm = { 278, ry0 + 2, 494, ry1 - 2 };
                         DrawTextW(dc, mmTxt.c_str(), -1, &rmm, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                         wchar_t pBuf[24] = L"--";
@@ -5308,13 +5309,16 @@ static bool RenderPanelPixels(std::vector<uint32_t>& px, bool rgba)
                         else wcscpy_s(pgBuf, srv.source == kSrvSteam ? L"P2P" : L"IP");
                         RECT rpg = { 568, ry0 + 2, 632, ry1 - 2 };
                         DrawTextW(dc, pgBuf, -1, &rpg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                        const bool hotJoin = (hot && g_srvHoverJoin), selfSteam = (srv.source == kSrvSteam && srv.isLocalSelf);
-                        drawChamfer(640, ry0 + 3, 728, ry1 - 3, 5, selfSteam ? RGB(26, 40, 52) : hotJoin ? RGB(255, 165, 52) : sel ? RGB(230, 128, 28) : RGB(24, 86, 114),
-                                    selfSteam ? RGB(64, 92, 112) : RGB(255, 200, 105), hotJoin ? 2 : 1);
+                        const bool hotJoin = (hot && g_srvHoverJoin), selfSteam = (srv.source == kSrvSteam && srv.isLocalSelf), dimBtn = selfSteam || noMap;
+                        drawChamfer(640, ry0 + 3, 728, ry1 - 3, 5, dimBtn ? RGB(26, 40, 52) : hotJoin ? RGB(255, 165, 52) : sel ? RGB(230, 128, 28) : RGB(24, 86, 114),
+                                    dimBtn ? RGB(64, 92, 112) : RGB(255, 200, 105), hotJoin && !dimBtn ? 2 : 1);
                         SelectObject(dc, tinyF);
-                        SetTextColor(dc, selfSteam ? RGB(135, 160, 178) : (hotJoin || sel) ? RGB(18, 10, 4) : RGB(220, 250, 255));
+                        SetTextColor(dc, dimBtn ? RGB(135, 160, 178) : (hotJoin || sel) ? RGB(18, 10, 4) : RGB(220, 250, 255));
                         RECT rjn = { 640, ry0 + 3, 728, ry1 - 3 };
-                        DrawTextW(dc, selfSteam ? Tr(L"\x0425\x041E\x0421\x0422", L"HOST") : Tr(L"\x0412\x041E\x0419\x0422\x0418", L"JOIN"), -1, &rjn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        DrawTextW(dc, noMap ? Tr(L"\x041D\x0415\x0422 \x041A\x0410\x0420\x0422\x042B", L"NO MAP")
+                                            : selfSteam ? Tr(L"\x0425\x041E\x0421\x0422", L"HOST")
+                                            : Tr(L"\x0412\x041E\x0419\x0422\x0418", L"JOIN"),
+                                  -1, &rjn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     }
                 }
                 drawChamfer(20, 448, 460, 480, 6, RGB(11, 24, 36), RGB(26, 78, 106), 1);

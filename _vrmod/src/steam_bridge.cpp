@@ -702,8 +702,17 @@ static std::string JoinReply()
 static std::string CmdJoin(uint64_t lobbyId)
 {
     if (!g_st.steamOk || !lobbyId) return BuildStatusLine("ERR reason=bad_arg");
-    if (g_st.role == kClient && g_st.lobbyId == lobbyId && g_st.clientProxy != INVALID_SOCKET)
+    if (g_st.role == kClient && g_st.lobbyId == lobbyId && g_st.clientProxy != INVALID_SOCKET) {
+        const uint64_t ownerId = g_api.Matchmaking()->GetLobbyOwner(CSteamID(g_st.lobbyId)).ConvertToUint64();
+        if (ownerId) g_st.hostId = ownerId;
+        g_st.clientGameAddrKnown = false;
+        const char hello = 0;
+        if (g_st.hostId) {
+            g_api.Networking()->AcceptP2PSessionWithUser(CSteamID(g_st.hostId));
+            g_api.Networking()->SendP2PPacket(CSteamID(g_st.hostId), &hello, 0, k_EP2PSendReliable, 1);
+        }
         return JoinReply();
+    }
     LeaveCurrentLobby();
     ISteamMatchmaking009* mm = g_api.Matchmaking();
     LobbyEnter_t enter = {};

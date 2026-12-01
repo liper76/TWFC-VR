@@ -118,6 +118,7 @@ bool g_mapsInitialized = false;
 
 bool MapPackageExists(const char* pkg)
 {
+    if (!pkg || !*pkg) return false;
     std::wstring wpkg(pkg, pkg + strlen(pkg));
     std::wstring p = ModDir() + L"..\\TransGame\\CookedPC\\" + wpkg + L".xxx";
     return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
@@ -127,17 +128,22 @@ void EnsureMapLists()
 {
     if (g_mapsInitialized) return;
     g_mapsInitialized = true;
-    auto fill = [](const MapDef* src, size_t n, std::vector<MapDef>& dst) {
+    auto fill = [](const MapDef* src, size_t n, std::vector<MapDef>& dst) -> unsigned {
         dst.clear();
         for (size_t i = 0; i < n; ++i)
             if (MapPackageExists(src[i].pkg)) dst.push_back(src[i]);
+        const unsigned realCount = (unsigned)dst.size();
         if (dst.empty() && n > 0) dst.push_back(src[0]);
+        return realCount;
     };
-    fill(kEscMapsAll, sizeof(kEscMapsAll) / sizeof(kEscMapsAll[0]), g_escMaps);
-    fill(kCoopMapsAll, sizeof(kCoopMapsAll) / sizeof(kCoopMapsAll[0]), g_coopMaps);
-    fill(kPvpMapsAll, sizeof(kPvpMapsAll) / sizeof(kPvpMapsAll[0]), g_pvpMaps);
-    Log("net: maps discovered on disk: esc=%u coop=%u pvp=%u",
-        (unsigned)g_escMaps.size(), (unsigned)g_coopMaps.size(), (unsigned)g_pvpMaps.size());
+    const unsigned foundEsc  = fill(kEscMapsAll, sizeof(kEscMapsAll) / sizeof(kEscMapsAll[0]), g_escMaps);
+    const unsigned foundCoop = fill(kCoopMapsAll, sizeof(kCoopMapsAll) / sizeof(kCoopMapsAll[0]), g_coopMaps);
+    const unsigned foundPvp  = fill(kPvpMapsAll, sizeof(kPvpMapsAll) / sizeof(kPvpMapsAll[0]), g_pvpMaps);
+    Log("net: maps discovered on disk: esc=%u coop=%u pvp=%u", foundEsc, foundCoop, foundPvp);
+    if (foundEsc == 0 || foundPvp == 0) {
+        Log("net: WARNING - missing MP_*.xxx map files in TransGame\\CookedPC (esc=%u, pvp=%u); Versus/Escalation servers cannot be joined until MP maps are installed",
+            foundEsc, foundPvp);
+    }
 }
 
 const MapDef* MapListForMode(int modeIdx, int& count)
@@ -1274,7 +1280,7 @@ DWORD WINAPI NetThread(LPVOID)
             Log("net: bridge cmd \"%s\" timed out", req.c_str());
             continue;
         }
-        Log("net: bridge \"%s\" -> %.160s", req.c_str(), resp.c_str());
+        Log("net: bridge \"%s\" -> %.256s", req.c_str(), resp.c_str());
         ApplyStatusResponse(resp);
         if (req.rfind("JOIN ", 0) == 0) {
             std::string addr = ExtractField(resp, "addr");
@@ -2150,6 +2156,18 @@ void NetUiSetServerFilter(int filter)
 // lock throws std::system_error, which crashed the game on every join from the server list).
 static bool ConnectServerEntry(const NetServerEntry& srv)
 {
+    if (!srv.map.empty() && srv.map != "?" && !MapPackageExists(srv.map.c_str())) {
+        std::wstring wPkg = Utf8ToW(srv.map.c_str());
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_ui.busy = false;
+            g_ui.noteRu = L"\x041D\x0435\x0442 \x043A\x0430\x0440\x0442\x044B: " + wPkg + L".xxx (\x043D\x0435\x0442 \x0432 TransGame\\CookedPC)";
+            g_ui.noteEn = L"Missing map: " + wPkg + L".xxx (not in TransGame\\CookedPC)";
+            g_ui.version++;
+        }
+        Log("net: blocked join to %s - missing map file %s.xxx", srv.id.c_str(), srv.map.c_str());
+        return false;
+    }
     if (srv.source == kSrvSteam) {
         const uint64_t lid = srv.lobbyId;
         {
@@ -2385,6 +2403,11 @@ std::string NetMapPackage(int modeIdx, int mapIdx)
     int cnt = 0;
     const MapDef* maps = MapListForMode(modeIdx, cnt);
     return maps[std::max(0, std::min(mapIdx, cnt - 1))].pkg;
+}
+
+bool NetHasMapPackage(const char* pkg)
+{
+    return MapPackageExists(pkg);
 }
 
 static const ModeDef& ModeAt(int modeIdx) { return kModes[std::max(0, std::min(modeIdx, kModeCount - 1))]; }
@@ -2723,13 +2746,25 @@ uint64_t NetMigrSuccessor()
     return g_mig.succId;
 }
 
-std::wstring NetMigrNote()
+std::wstring NetMigrNote(bool en)
 {
     std::lock_guard<std::mutex> lk(g_migMu);
     int k = kMnNone;
     if (g_mig.phase == kMigrSeek) k = kMnSeek;
     else if (g_mig.phase == kMigrJoining) k = kMnJoin;
     else if (g_mig.note != kMnSeek && g_mig.note != kMnJoin && (int)(g_mig.noteUntil - GetTickCount()) > 0) k = g_mig.note;
+    if (en) {
+        switch (k) {
+        case kMnSucc:   return L"Host left: you are now the host and admin";
+        case kMnSeek:   return L"Host left: searching for new host's server...";
+        case kMnJoin:   return L"Connecting to the new host's server...";
+        case kMnFail:   return L"New host's server not found";
+        case kMnDone:   return L"Server migrated to a new host";
+        case kMnClosed: return L"Host stopped the server";
+        case kMnBad:    return L"Server migration plan invalid";
+        default:        return std::wstring();
+        }
+    }
     switch (k) {
     case kMnSucc:   return L"\u0425\u043E\u0441\u0442 \u0432\u044B\u0448\u0435\u043B: \u0442\u0435\u043F\u0435\u0440\u044C \u0432\u044B \u0445\u043E\u0441\u0442 \u0438 \u0430\u0434\u043C\u0438\u043D \u0441\u0435\u0440\u0432\u0435\u0440\u0430";
     case kMnSeek:   return L"\u0425\u043E\u0441\u0442 \u0432\u044B\u0448\u0435\u043B: \u0438\u0449\u0435\u043C \u0441\u0435\u0440\u0432\u0435\u0440 \u043D\u043E\u0432\u043E\u0433\u043E \u0445\u043E\u0441\u0442\u0430...";
