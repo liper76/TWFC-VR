@@ -21,27 +21,27 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("TWFC VR mod setup")]
 [assembly: AssemblyProduct("Transformers: War for Cybertron VR mod")]
 #endif
-[assembly: AssemblyVersion("1.1.7.0")]
-[assembly: AssemblyFileVersion("1.1.7.0")]
+[assembly: AssemblyVersion("1.1.8.0")]
+[assembly: AssemblyFileVersion("1.1.8.0")]
 
 static class Setup
 {
 #if MP_ONLY
-    public const string Version = "1.1.7 Multiplayer";
+    public const string Version = "1.1.8 Multiplayer";
     public const bool SteamBuild = false;
     public const string TargetDirName = "BinariesMP";
     public const string ShortcutFileName = "Transformers WFC Multiplayer.lnk";
     public const string ShortcutArgs = "-flat";
     public const string ShortcutDesc = "Transformers: War for Cybertron Multiplayer (Flatscreen Crossplay)";
 #elif STEAM   // TWFC-VR-Setup-Steam.exe: the same installer for the Steam version (always writes steam_appid.txt)
-    public const string Version = "1.1.7 Steam";
+    public const string Version = "1.1.8 Steam";
     public const bool SteamBuild = true;
     public const string TargetDirName = "BinariesVR";
     public const string ShortcutFileName = "Transformers WFC VR.lnk";
     public const string ShortcutArgs = "";
     public const string ShortcutDesc = "Transformers: War for Cybertron VR";
 #else
-    public const string Version = "1.1.7";
+    public const string Version = "1.1.8";
     public const bool SteamBuild = false;
     public const string TargetDirName = "BinariesVR";
     public const string ShortcutFileName = "Transformers WFC VR.lnk";
@@ -412,10 +412,10 @@ class SetupForm : Form
         string headerText = "Transformers: War for Cybertron \u2014 " + T("Multiplayer Companion", "\u041c\u0443\u043b\u044c\u0442\u0438\u043f\u043b\u0435\u0435\u0440 (\u0431\u0435\u0437 VR)") + " " + Setup.Version;
         string infoText = T(
             "For NON-VR PC players: installs into BinariesMP without touching Binaries or BinariesVR.\n" +
-            "Lets you join/host across all 10 WFC modes (Spacewar 480 / LAN / IP) via F9 and see VR players' IK.\n" +
+            "Lets you join/host across all 10 WFC modes (Spacewar 480 / LAN / IP) right from the in-game Multiplayer menu and see VR players' IK.\n" +
             "No VR headset or OpenXR needed. [NOTE: Multiplayer is experimental and has NOT been tested yet.]",
             "\u0414\u043b\u044f \u0438\u0433\u0440\u043e\u043a\u043e\u0432 \u0411\u0415\u0417 VR-\u0448\u043b\u0435\u043c\u0430: \u0441\u0442\u0430\u0432\u0438\u0442\u0441\u044f \u0432 BinariesMP, \u043d\u0435 \u0442\u0440\u043e\u0433\u0430\u044f Binaries \u0438 BinariesVR.\n" +
-            "\u041f\u043e\u0437\u0432\u043e\u043b\u044f\u0435\u0442 \u0437\u0430\u0445\u043e\u0434\u0438\u0442\u044c \u043d\u0430 VR-\u0441\u0435\u0440\u0432\u0435\u0440\u044b (\u043a\u043b\u0430\u0432\u0438\u0448\u0430 F9) \u0438 \u0432\u0438\u0434\u0435\u0442\u044c \u0434\u0432\u0438\u0436\u0435\u043d\u0438\u044f VR-\u0438\u0433\u0440\u043e\u043a\u043e\u0432. VR-\u0448\u043b\u0435\u043c \u043d\u0435 \u043d\u0443\u0436\u0435\u043d.\n" +
+            "\u041f\u043e\u0437\u0432\u043e\u043b\u044f\u0435\u0442 \u0437\u0430\u0445\u043e\u0434\u0438\u0442\u044c \u043d\u0430 VR-\u0441\u0435\u0440\u0432\u0435\u0440\u044b \u0438 \u0441\u043e\u0437\u0434\u0430\u0432\u0430\u0442\u044c \u043c\u0430\u0442\u0447\u0438 \u043f\u0440\u044f\u043c\u043e \u0438\u0437 \u043c\u0435\u043d\u044e \u0438\u0433\u0440\u044b, \u0430 \u0442\u0430\u043a\u0436\u0435 \u0432\u0438\u0434\u0435\u0442\u044c \u0434\u0432\u0438\u0436\u0435\u043d\u0438\u044f VR-\u0438\u0433\u0440\u043e\u043a\u043e\u0432. VR-\u0448\u043b\u0435\u043c \u043d\u0435 \u043d\u0443\u0436\u0435\u043d.\n" +
             "[\u0412\u041d\u0418\u041c\u0410\u041d\u0418\u0415: \u043c\u0443\u043b\u044c\u0442\u0438\u043f\u043b\u0435\u0435\u0440 \u044d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u044b\u0439 \u0438 \u0435\u0449\u0451 \u041d\u0415 \u0442\u0435\u0441\u0442\u0438\u0440\u043e\u0432\u0430\u043b\u0441\u044f.]");
         string resetText = T("Reset multiplayer settings to defaults (yours stay as twfcvr.ini.bak)",
             "\u0421\u0431\u0440\u043e\u0441\u0438\u0442\u044c \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u043c\u0443\u043b\u044c\u0442\u0438\u043f\u043b\u0435\u0435\u0440\u0430 (\u0432\u0430\u0448\u0438 \u043e\u0441\u0442\u0430\u043d\u0443\u0442\u0441\u044f \u043a\u0430\u043a twfcvr.ini.bak)");
@@ -516,8 +516,8 @@ class SetupForm : Form
 #if MP_ONLY
                 Log(T("Done. Keep Steam open (for Spacewar P2P) and start \"Launch Multiplayer.bat\" (or Desktop shortcut).",
                       "\u0413\u043e\u0442\u043e\u0432\u043e. \u0414\u043b\u044f Spacewar P2P \u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0435 Steam \u0438 \u043e\u0442\u043a\u0440\u043e\u0439\u0442\u0435 \u00ab\u0417\u0430\u043f\u0443\u0441\u043a \u041c\u0443\u043b\u044c\u0442\u0438\u043f\u043b\u0435\u0435\u0440\u0430.bat\u00bb (\u0438\u043b\u0438 \u044f\u0440\u043b\u044b\u043a)."));
-                Log(T("Press F9 in the menu or in-game to open the Server Browser & Host panel.",
-                      "\u041d\u0430\u0436\u043c\u0438\u0442\u0435 F9 \u0432 \u043c\u0435\u043d\u044e \u0438\u043b\u0438 \u0438\u0433\u0440\u0435 \u0434\u043b\u044f \u043f\u043e\u0438\u0441\u043a\u0430/\u0441\u043e\u0437\u0434\u0430\u043d\u0438\u044f VR-\u0441\u0435\u0440\u0432\u0435\u0440\u0430."));
+                Log(T("Use the game's native Multiplayer, Co-op Campaign, Escalation, and Settings menus.",
+                      "\u0418\u0441\u043f\u043e\u043b\u044c\u0437\u0443\u0439\u0442\u0435 \u0448\u0442\u0430\u0442\u043d\u043e\u0435 \u043c\u0435\u043d\u044e \u0438\u0433\u0440\u044b: \u0421\u0435\u0442\u0435\u0432\u0430\u044f \u0438\u0433\u0440\u0430, \u041a\u043e\u043e\u043f-\u043a\u0430\u043c\u043f\u0430\u043d\u0438\u044f, \u042d\u0441\u043a\u0430\u043b\u0430\u0446\u0438\u044f \u0438 \u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438."));
 #else
                 Log(T("Done. Start your OpenXR runtime (SteamVR / Virtual Desktop / Link), then \"Launch VR.bat\"",
                       "\u0413\u043e\u0442\u043e\u0432\u043e. \u0417\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0435 OpenXR (SteamVR / Virtual Desktop / Link), \u0437\u0430\u0442\u0435\u043c \u00ab\u0417\u0430\u043f\u0443\u0441\u043a VR.bat\u00bb"));

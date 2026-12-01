@@ -183,9 +183,17 @@ static void LoadConfig()
         // Belarusian Windows, English otherwise
         wchar_t b[16] = {};
         GetPrivateProfileStringW(L"General", L"Language", L"auto", b, 16, ini.c_str());
-        LANGID ui = PRIMARYLANGID(GetUserDefaultUILanguage());
-        bool ru = !_wcsicmp(b, L"ru") || (_wcsicmp(b, L"en") && (ui == LANG_RUSSIAN || ui == LANG_UKRAINIAN || ui == LANG_BELARUSIAN));
-        g_cfg.english = ru ? 0 : 1;
+        int mode = !_wcsicmp(b, L"en") ? 1 : !_wcsicmp(b, L"ru") ? 2 : 0;
+        g_cfg.languageMode = mode;
+        if (mode == 1) {
+            g_cfg.english = 1;
+        } else if (mode == 2) {
+            g_cfg.english = 0;
+        } else {
+            LANGID ui = PRIMARYLANGID(GetUserDefaultUILanguage());
+            bool ru = (ui == LANG_RUSSIAN || ui == LANG_UKRAINIAN || ui == LANG_BELARUSIAN);
+            g_cfg.english = ru ? 0 : 1;
+        }
     }
     g_cfg.bodyFollowHead = (int)IniFloat(ini, L"VR", L"BodyFollowHead", (float)g_cfg.bodyFollowHead);
     g_cfg.crouchLegs = (int)IniFloat(ini, L"VR", L"CrouchLegs", (float)g_cfg.crouchLegs);
@@ -250,6 +258,7 @@ static void LoadConfig()
     g_cfg.alwaysFocused = (int)IniFloat(ini, L"Input", L"AlwaysFocused", (float)g_cfg.alwaysFocused);
     g_cfg.blockMouseKeyboard = (int)IniFloat(ini, L"Input", L"BlockMouseKeyboard", (float)g_cfg.blockMouseKeyboard);
     g_cfg.buttonHints = (int)IniFloat(ini, L"HUD", L"ButtonHints", (float)g_cfg.buttonHints);
+    g_cfg.controlHints = (int)IniFloat(ini, L"HUD", L"ControlHints", (float)g_cfg.controlHints);
     g_cfg.promptIcons = (int)IniFloat(ini, L"HUD", L"PromptIcons", (float)g_cfg.promptIcons);
     g_cfg.wristMenu = (int)IniFloat(ini, L"HUD", L"WristMenu", IniFloat(ini, L"VR", L"WristMenu", (float)g_cfg.wristMenu));
     g_cfg.holoWeaponSelect = (int)IniFloat(ini, L"Input", L"HoloWeaponSelect", (float)g_cfg.holoWeaponSelect);
@@ -295,6 +304,27 @@ void ConfigFlushIni()
 {
     std::lock_guard<std::mutex> lk(g_cfgMutex);
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, (ModDir() + L"twfcvr.ini").c_str());
+}
+
+void ConfigSetLanguage(int mode)
+{
+    g_cfg.languageMode = (mode == 1 || mode == 2) ? mode : 0;
+    if (g_cfg.languageMode == 1) {
+        g_cfg.english = 1;
+    } else if (g_cfg.languageMode == 2) {
+        g_cfg.english = 0;
+    } else {
+        LANGID ui = PRIMARYLANGID(GetUserDefaultUILanguage());
+        bool ru = (ui == LANG_RUSSIAN || ui == LANG_UKRAINIAN || ui == LANG_BELARUSIAN);
+        g_cfg.english = ru ? 0 : 1;
+    }
+    const wchar_t* tag = g_cfg.languageMode == 1 ? L"en" : g_cfg.languageMode == 2 ? L"ru" : L"auto";
+    WritePrivateProfileStringW(L"General", L"Language", tag, (ModDir() + L"twfcvr.ini").c_str());
+    ConfigFlushIni();
+    ConfigReloadIfChanged();
+    GfxRefreshIcons();
+    NativeUiRefreshLanguage();
+    Log("config: language set -> %ls (english=%d)", tag, g_cfg.english);
 }
 
 void ConfigReloadIfChanged()

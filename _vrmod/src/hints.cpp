@@ -32,20 +32,24 @@ void LogUnknown(const std::wstring& key)
 // Fast pre-filter (runs for every string Scaleform allocates)
 bool MaybeHint(const char* s, size_t len)
 {
-    if (len < 6 || len > 8192) return false;
+    if (len < 3 || len > 8192) return false;
     __try {
-        for (size_t i = 0; i + 6 <= len; i++) {
+        for (size_t i = 0; i < len; i++) {
             unsigned char c = (unsigned char)s[i];
-            if (c == '<' && i + 7 <= len && !memcmp(s + i, "</font>", 7)) return true;
-            if ((c == 'P' || c == 'p') && !memcmp(s + i + 1, "ress ", 5)) return true;
-            if ((c == 'H' || c == 'h') && !memcmp(s + i + 1, "old ", 4)) return true;
-            if ((c == 'T' || c == 't') && !memcmp(s + i + 1, "ap ", 3)) return true;
-            // UTF-8 Cyrillic verbs: "Нажм" / "нажм" (D0 9D / D0 BD), "Удерж" / "удерж" (D0 A3 / D1 83), "Жмит" (D0 96)
-            if (c == 0xD0 && i + 4 <= len) {
-                unsigned char n = (unsigned char)s[i + 1];
-                if (n == 0x9D || n == 0xBD || n == 0xA3 || n == 0x96) return true;
+            if (c == '{' && i + 2 < len) return true;
+            if (c == '<' && i + 5 <= len && (!memcmp(s + i, "<img ", 5) || !memcmp(s + i, "<IMG ", 5))) return true;
+            if (i + 6 <= len) {
+                if (c == '<' && i + 7 <= len && !memcmp(s + i, "</font>", 7)) return true;
+                if ((c == 'P' || c == 'p') && !memcmp(s + i + 1, "ress ", 5)) return true;
+                if ((c == 'H' || c == 'h') && !memcmp(s + i + 1, "old ", 4)) return true;
+                if ((c == 'T' || c == 't') && !memcmp(s + i + 1, "ap ", 3)) return true;
+                // UTF-8 Cyrillic verbs: "Нажм" / "нажм" (D0 9D / D0 BD), "Удерж" / "удерж" (D0 A3 / D1 83), "Жмит" (D0 96)
+                if (c == 0xD0 && i + 4 <= len) {
+                    unsigned char n = (unsigned char)s[i + 1];
+                    if (n == 0x9D || n == 0xBD || n == 0xA3 || n == 0x96) return true;
+                }
+                if (c == 0xD1 && i + 4 <= len && (unsigned char)s[i + 1] == 0x83) return true;
             }
-            if (c == 0xD1 && i + 4 <= len && (unsigned char)s[i + 1] == 0x83) return true;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -61,16 +65,16 @@ void* __fastcall HookCreateStringNode(void* mgr, void* edx, const char* s, size_
             MultiByteToWideChar(CP_UTF8, 0, s, (int)len, &w[0], n);
             VRIconKind ico = kVRIcoNone;
             if (vrprompt::RewritePromptW(w, r, ico, g_cfg.gripUse != 0, g_cfg.gripAbilities != 0,
-                                         IKPawnIsVehicle(), WeaponsOnTurret(), g_cfg.transformGesture != 0,
+                                         IKPawnIsVehicle(), IKVehicleIsJet(), WeaponsOnTurret(), g_cfg.transformGesture != 0,
                                          g_cfg.english != 0, LogUnknown)) {
                 if (ico != kVRIcoNone && CameraPlayerView()) {
                     g_lastIcon.store((int)ico, std::memory_order_relaxed);
                     g_lastIconAt.store(GetTickCount() | 1, std::memory_order_relaxed);
                 }
-                if (g_rewrites++ < 30 && g_cfg.logFps) Log("hints: '%ls' (ico=%d)", r.c_str(), (int)ico);
                 int m = WideCharToMultiByte(CP_UTF8, 0, r.c_str(), (int)r.size(), nullptr, 0, nullptr, nullptr);
                 std::string u(m, '\0');
                 WideCharToMultiByte(CP_UTF8, 0, r.c_str(), (int)r.size(), &u[0], m, nullptr, nullptr);
+                if (g_rewrites++ < 30 && g_cfg.logFps) Log("hints: '%.*s' -> '%s' (ico=%d)", (int)len, s, u.c_str(), (int)ico);
                 return g_origCreateStringNode(mgr, edx, u.c_str(), u.size());
             }
         }
@@ -94,7 +98,9 @@ void HintsDebugTest(const char* utf8Text)
             "Press <font color='#FF9333'>Q</font> to Melee Attack",
             "Press <font color='#FF9333'>F</font> to Transform",
             "Hold <font color='#FF9333'>E</font> to Activate",
-            "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 <font color='#FF9333'>Space</font> \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBF\xD1\x80\xD1\x8B\xD0\xB6\xD0\xBA\xD0\xB0"
+            "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 <font color='#FF9333'>Space</font> \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBF\xD1\x80\xD1\x8B\xD0\xB6\xD0\xBA\xD0\xB0",
+            "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 {ButtonR3} \xD0\xB8\xD0\xBB\xD0\xB8 {ButtonLB} / {ButtonRB}",
+            "Hold {ButtonY} to swap weapons or {ButtonB} for Grenade"
         };
         for (const char* sample : kSamples) HintsDebugTest(sample);
         return;
@@ -105,7 +111,7 @@ void HintsDebugTest(const char* utf8Text)
     MultiByteToWideChar(CP_UTF8, 0, utf8Text, -1, &w[0], n);
     VRIconKind ico = kVRIcoNone;
     bool ch = vrprompt::RewritePromptW(w, r, ico, g_cfg.gripUse != 0, g_cfg.gripAbilities != 0,
-                                       IKPawnIsVehicle(), WeaponsOnTurret(), g_cfg.transformGesture != 0,
+                                       IKPawnIsVehicle(), IKVehicleIsJet(), WeaponsOnTurret(), g_cfg.transformGesture != 0,
                                        g_cfg.english != 0, nullptr);
     if (ch && ico != kVRIcoNone) {
         g_lastIcon.store((int)ico, std::memory_order_relaxed);

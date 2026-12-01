@@ -506,6 +506,7 @@ const float kTurretRange = 800.0f;
 uint8_t* g_turrets[8];
 int g_turretCount;
 volatile bool g_onTurret;
+volatile bool g_carryingTurret;
 
 bool IsTurret(const wchar_t* n)
 {
@@ -630,6 +631,9 @@ void UpdateTurrets(uint8_t* pawn, DWORD now)
     if (close) awayAt = 0;
     if (on != g_onTurret) Log("weapons: %s a turret (%ls)", on ? "on" : "off", wn ? wn : L"-");
     g_onTurret = on;
+    bool carrying = !on && !IKPawnIsVehicle() && wn && IsTurret(wn);
+    if (carrying != g_carryingTurret) Log("weapons: %s ripped turret (%ls)", carrying ? "carrying" : "dropped", wn ? wn : L"-");
+    g_carryingTurret = carrying;
 }
 
 // Weapon firing detection for VR recoil haptics: watches APawn::FlashCount (+0x275), ATnWeapon clip ammo (+0x2A0),
@@ -797,7 +801,7 @@ void WeaponsUpdate(void* pawnPtr)
         }
         // the arm model on the empty right hand (ik.cpp; not while the right hand takes the melee weapon)
         IKArmModelUpdate(mesh && g_origDetach ? pawn : nullptr, g_meleeHand != 1);
-        if (!pawn || !mesh || !g_origDetach) { g_onTurret = false; return; }
+        if (!pawn || !mesh || !g_origDetach) { g_onTurret = false; g_carryingTurret = false; return; }
         UpdateTurrets(pawn, now);
         bool vehicle = IKPawnIsVehicle();
         if (vehicle) RedirectVehicleProjectiles(pawn, now);
@@ -812,6 +816,8 @@ void WeaponsUpdate(void* pawnPtr)
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_pawn = nullptr;
         g_mesh = nullptr;
+        g_onTurret = false;
+        g_carryingTurret = false;
         g_meleeState = kIdle;
         g_keptCount = 0;
         g_meleeHeld = -1;
@@ -1060,6 +1066,7 @@ void WeaponsStrike(int hand) { g_strikeHand = hand; g_strikeAt = GetTickCount();
 int WeaponsMeleeHeld() { return g_meleeHeld; }
 
 bool WeaponsOnTurret() { return g_onTurret; }
+bool WeaponsCarryingTurret() { return g_carryingTurret; }
 
 // The mountable turret the player is on: the nearest TnMountable (null: none)
 static uint8_t* MountedTurret()

@@ -1,5 +1,6 @@
 // Engine patches for the retail TWFC.exe build (PE timestamp 1274231782, base 0x10900000).
 #include "common.h"
+#include "net.h"
 #include "MinHook.h"
 #include <stdio.h>
 #include <intrin.h>
@@ -1002,6 +1003,7 @@ void GameEarlyPatches()
         }
     }
     DisablePhysXHardware(supported);
+    if (supported) NetEarlyPatches();
 }
 
 bool GameSingleThreadRender() { return g_cfg.vrEnabled && g_cfg.singleThreadRender && *(volatile int*)0x12B10C44 == 0; }

@@ -25,11 +25,11 @@ HOW TO PLAY
 1. Make sure Steam is open (if playing via Steam Spacewar P2P).
 2. Start "Launch Multiplayer.bat" from the game folder (or the Desktop shortcut
    "Transformers WFC Multiplayer").
-3. Press F9 at any time in the menu or in-game to open the Server Browser & Online menu:
-   - Join a Steam Spacewar / LAN / Saved IP server
-   - Host a match (Co-op Campaign / Escalation / PvP)
-   - Invite a Steam friend or Direct Connect by IP:Port
-   - Adjust Remote VR IK settings
+3. Use the game's built-in Multiplayer / Co-op Campaign / Escalation / Settings menus:
+   - Join a Steam Spacewar / LAN / Direct IP server via Find Game
+   - Host a match (Co-op Campaign / Escalation / PvP) via Create Match or Private Match
+   - Invite a Steam friend directly from the game lobby
+   - Switch Multiplayer UI language in the in-game Settings menu (if needed)
 4. Mouse, keyboard, and native monitor resolution work normally in flatscreen mode.
 
 UNINSTALLING & PROBLEMS

@@ -3,6 +3,7 @@
 // the requests are queued and run there each frame (GfxTick).
 #include "common.h"
 #include "net.h"
+#include "vrprompts.h"
 #include "MinHook.h"
 #include <string>
 #include <vector>
@@ -1047,6 +1048,240 @@ bool GfxOverlayMenuActive()
     return g_overlayMenuActive.load(std::memory_order_relaxed);
 }
 
+// ---- Dynamic context-aware VR Texture2D button icon patcher (UI_GFxGamepadButtons_p.*, UI_GFxButtonIcons_p.*) ----
+static bool ContainsCstrCI(const char* hay, const char* needle)
+{
+    if (!hay || !needle || !*needle) return false;
+    const size_t nl = strlen(needle);
+    for (const char* p = hay; *p; p++) {
+        size_t j = 0;
+        while (j < nl && p[j] && tolower((unsigned char)p[j]) == tolower((unsigned char)needle[j])) j++;
+        if (j == nl) return true;
+    }
+    return false;
+}
+
+struct CachedVRIconTex {
+    uintptr_t tex;
+    int w, h;
+    VRBtnSlot slot;
+    VRIconKind lastKind;
+    int lastEn;
+    bool patched;
+    char path[128];
+    std::vector<uint32_t> origRgba;
+};
+static CachedVRIconTex g_iconCache[96] = {};
+static int g_iconCacheN = 0;
+static int g_lastIconState = -1;
+static int g_lastIconEnglish = -1;
+static std::atomic<bool> g_forceIconRefresh{ false };
+
+static int PackIconStateKey(VRIconProfile prof)
+{
+    return (int)prof | ((g_cfg.gripUse ? 1 : 0) << 4) | ((g_cfg.gripAbilities ? 1 : 0) << 5) |
+           ((g_cfg.vrEnabled && g_cfg.vrControllers && g_cfg.buttonHints) ? (1 << 6) : 0);
+}
+
+static bool WriteCachedIcon(CachedVRIconTex& c, VRIconProfile prof, bool enableVR, bool en, bool logIt)
+{
+    if (!c.tex || c.slot == kSlotNone) return false;
+    if (!enableVR) {
+        if (!c.patched || c.origRgba.empty()) return false;
+        bool restored = GameTextureWriteRGBA(c.tex, c.origRgba.data(), c.w, c.h);
+        if (restored) {
+            c.patched = false;
+            c.lastKind = kVRIcoNone;
+        }
+        return restored;
+    }
+    const VRIconSpec sp = vrprompt::SpecForSlot(c.slot, prof, g_cfg.gripUse != 0, g_cfg.gripAbilities != 0, en);
+    if (!g_forceIconRefresh.load(std::memory_order_relaxed) && c.patched && c.lastKind == sp.kind && c.lastEn == (en ? 1 : 0))
+        return false;
+    std::vector<uint32_t> badge;
+    if (!vricon::RenderVRIconRGBA(c.w, c.h, sp.kind, sp.labelLarge, sp.labelSmall, badge)) return false;
+    bool wrote = GameTextureWriteRGBA(c.tex, badge.data(), c.w, c.h);
+    if (wrote) {
+        c.patched = true;
+        c.lastKind = sp.kind;
+        c.lastEn = en ? 1 : 0;
+    }
+    if (logIt)
+        Log("gfx: VR icon patched %s (%dx%d, kind=%d, prof=%d) -> %s", c.path, c.w, c.h, (int)sp.kind, (int)prof, wrote ? "ok" : "FAIL");
+    return wrote;
+}
+
+static void PatchButtonIconTextures()
+{
+    const bool enableVR = (g_cfg.vrEnabled && g_cfg.vrControllers && g_cfg.buttonHints);
+    static bool s_initialDone = false;
+    static bool s_scanning = false;
+    static uint32_t s_cursor = 0;
+    static DWORD lastScanAt = 0;
+    static uint32_t lastObjCount = 0;
+    static uintptr_t s_texClass = 0;
+    static DWORD s_texTryAt = 0;
+    static int s_unmatchedLogs = 0;
+
+    if (!enableVR && g_iconCacheN == 0) return;
+
+    const DWORD now = GetTickCount();
+    const uint32_t n = ObjCount();
+    if (!n) return;
+    if (!s_texClass) {
+        if (s_texTryAt && now - s_texTryAt < 5000) return;
+        s_texTryAt = now ? now : 1;
+        s_texClass = FindObject("Engine.Texture2D");
+        if (!s_texClass) return;
+    }
+
+    if (g_iconCacheN > 0) {
+        bool anyDead = false;
+        for (int i = 0; i < g_iconCacheN; i++) {
+            if (!IsLiveObject(g_iconCache[i].tex) || ObjClass(g_iconCache[i].tex) != s_texClass) {
+                anyDead = true;
+                break;
+            }
+        }
+        if (anyDead) {
+            g_iconCacheN = 0;
+            s_initialDone = false;
+            s_scanning = false;
+            g_lastIconState = -1;
+        }
+    }
+
+    if (GameAnyMoviePlaying() || (!CameraInGameplay() && n < 5000)) return;
+
+    const VRIconProfile curProf = vrprompt::ActiveVRIconProfile();
+    const int curState = PackIconStateKey(curProf);
+    const bool curEn = g_cfg.english != 0;
+
+    if (g_iconCacheN > 0 && (g_forceIconRefresh.load(std::memory_order_relaxed) || curState != g_lastIconState || (curEn ? 1 : 0) != g_lastIconEnglish)) {
+        int swapped = 0;
+        for (int i = 0; i < g_iconCacheN; i++) {
+            if (!IsLiveObject(g_iconCache[i].tex) || ObjClass(g_iconCache[i].tex) != s_texClass) continue;
+            if (WriteCachedIcon(g_iconCache[i], curProf, enableVR, curEn, false)) swapped++;
+        }
+        g_lastIconState = curState;
+        g_lastIconEnglish = curEn ? 1 : 0;
+        g_forceIconRefresh.store(false, std::memory_order_relaxed);
+        if (swapped > 0)
+            Log("gfx: VR icons %s %d/%d textures (prof=%d, en=%d)", enableVR ? "updated" : "restored", swapped, g_iconCacheN, (int)curProf, curEn ? 1 : 0);
+    }
+
+    if (!enableVR) return;
+
+    if (!s_scanning) {
+        if (s_initialDone && g_iconCacheN >= 16 && IsLiveObject(g_iconCache[0].tex) && ObjClass(g_iconCache[0].tex) == s_texClass) return;
+        const uint32_t diff = n > lastObjCount ? (n - lastObjCount) : (lastObjCount - n);
+        if (s_initialDone) {
+            if (diff <= 5000 || (now - lastScanAt < 15000)) return;
+        } else {
+            if (lastScanAt && (now - lastScanAt < 2500)) return;
+        }
+        lastScanAt = now;
+        lastObjCount = n;
+        s_cursor = 0;
+        s_scanning = true;
+    }
+
+    static LARGE_INTEGER freq;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    const LONGLONG budget = (freq.QuadPart * 8) / 10000;   // <= 0.8 ms per tick
+
+    std::vector<uint32_t> px;
+    static uintptr_t objs[512];
+    static uint16_t cids[512];
+    static uint16_t s_texCid = 0xFFFF;
+    if (s_texCid < 0x2000 && ClassById(s_texCid) != s_texClass) s_texCid = 0xFFFF;
+
+    while (s_cursor < n) {
+        const uint32_t got = ObjRun(s_cursor, std::min(512u, n - s_cursor), objs, cids);
+        if (!got) { s_cursor = n; break; }
+        for (uint32_t k = 0; k < got; k++) {
+            const uintptr_t o = objs[k];
+            if (!o) continue;
+            if (s_texCid != 0xFFFF) {
+                if (cids[k] != s_texCid) continue;
+            } else {
+                if (ClassById(cids[k]) != s_texClass) continue;
+                s_texCid = cids[k];
+            }
+            bool already = false;
+            for (int j = 0; j < g_iconCacheN; j++) if (g_iconCache[j].tex == o) { already = true; break; }
+            if (already) continue;
+            char nm[96] = {};
+            if (!ObjName(o, nm, sizeof nm)) continue;
+            if (!ContainsCstrCI(nm, "Gamepad") && !ContainsCstrCI(nm, "Xbox") && !ContainsCstrCI(nm, "Button") &&
+                !ContainsCstrCI(nm, "FaceButton") && !ContainsCstrCI(nm, "DPad"))
+                continue;
+            char path[256] = {};
+            ObjPath(o, path, sizeof path);
+            if (!ContainsCstrCI(path, "ButtonIcons") && !ContainsCstrCI(path, "GFxButton") &&
+                !ContainsCstrCI(path, "GFxGamepadButtons") &&
+                !(ContainsCstrCI(path, "UI_") && (ContainsCstrCI(path, "Gamepad") || ContainsCstrCI(path, "Xbox"))))
+                continue;
+            VRBtnSlot slot = vrprompt::SlotForTexturePath(path);
+            if (slot == kSlotNone) {
+                if (s_unmatchedLogs < 24) {
+                    s_unmatchedLogs++;
+                    Log("gfx: unmatched button texture path: %s", path);
+                }
+                continue;
+            }
+            int w = 0, h = 0;
+            if (!GameTexturePixels(o, px, w, h)) continue;
+            if (g_iconCacheN < (int)(sizeof g_iconCache / sizeof g_iconCache[0])) {
+                CachedVRIconTex& c = g_iconCache[g_iconCacheN++];
+                c.tex = o;
+                c.w = w;
+                c.h = h;
+                c.slot = slot;
+                c.lastKind = kVRIcoNone;
+                c.lastEn = -1;
+                c.patched = false;
+                c.origRgba.swap(px);
+                _snprintf_s(c.path, _TRUNCATE, "%s", path);
+                WriteCachedIcon(c, curProf, true, curEn, true);
+            }
+        }
+        s_cursor += got;
+        QueryPerformanceCounter(&t1);
+        if (t1.QuadPart - t0.QuadPart >= budget) return;
+    }
+    s_scanning = false;
+    s_initialDone = true;
+    g_lastIconState = curState;
+    g_lastIconEnglish = curEn ? 1 : 0;
+    Log("gfx: VR button texture scan complete (%d cached icons)", g_iconCacheN);
+}
+
+void GfxRefreshIcons()
+{
+    g_forceIconRefresh.store(true, std::memory_order_relaxed);
+}
+
+void GfxIconsCommand(const char* arg)
+{
+    while (arg && *arg == ' ') arg++;
+    if (!arg || !*arg) {
+        Log("gfx: gfxicons cached=%d prof=%d buttonHints=%d en=%d", g_iconCacheN,
+            (int)vrprompt::ActiveVRIconProfile(), g_cfg.buttonHints, g_cfg.english);
+        return;
+    }
+    if (!strncmp(arg, "refresh", 7)) {
+        GfxRefreshIcons();
+        Log("gfx: gfxicons refresh queued");
+    } else if (!strncmp(arg, "list", 4)) {
+        for (int i = 0; i < g_iconCacheN; i++)
+            Log("gfx:  [%d] %s (%dx%d slot=%d patched=%d)", i, g_iconCache[i].path,
+                g_iconCache[i].w, g_iconCache[i].h, (int)g_iconCache[i].slot, g_iconCache[i].patched ? 1 : 0);
+    }
+}
+
 void GfxTick()
 {
     {
@@ -1071,6 +1306,8 @@ void GfxTick()
     MenuMouseTick(ptr);
     DrainTravelQueue();
     VRUpdateGameIcons();
+    NativeUiSettingsTick();
+    PatchButtonIconTextures();
 }
 
 void GfxInstall()

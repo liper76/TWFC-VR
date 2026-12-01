@@ -31,7 +31,8 @@ Download the latest installers from [Releases](https://github.com/liper76/TWFC-V
 - Installs into an isolated `BinariesMP\` folder next to `Binaries\` (leaves both `Binaries\` and `BinariesVR\` untouched; works with Retail and Steam builds).
 - **No VR headset or OpenXR required.** Runs natively at your monitor resolution with normal mouse, keyboard, and Alt+Tab behavior (`Enabled=0`, `AlwaysFocused=0`, launched with `-flat`).
 - Enables flatscreen PC friends to:
-  - Join VR servers via **`F9`** (Server Browser, Direct IP, or LAN) or host any of the 10 WFC modes (Co-op Campaign, Escalation, PvP) via Steam Spacewar (`AppID 480`).
+  - Join VR servers via the native in-game **Multiplayer -> Find Game** menu (Steam, LAN, or Direct IP) or host any of the 10 WFC modes (**Host Game** / **Create**) over Steam Spacewar (`AppID 480`).
+  - Switch the mod interface language (`English` / `Russian`) directly in **Settings -> Audio -> Mod Language**.
   - See VR players' live head, arm, hand, finger, and weapon movements in third person (**Remote VR IK**).
 - Writes `Launch Multiplayer.bat` / `Запуск Мультиплеера.bat`, guides (`Multiplayer - instructions.txt` / `Мультиплеер — инструкция.txt`), and a Desktop shortcut (`Transformers WFC Multiplayer`).
 
@@ -94,7 +95,6 @@ Download the latest installers from [Releases](https://github.com/liper76/TWFC-V
 | Combo / Gesture | Action |
 |---|---|
 | **`Menu + A`** *(or hold `Menu` `1.5s`, hold `L3 + R3` `0.8s`, or `F2`)* | Open / close in-headset **VR Settings & Online Multiplayer** menu (`Esc` also closes) |
-| **`F9`** *(PC monitor / Flatscreen Companion)* | Open / close the **Server Browser & Host** overlay (`Esc` also closes) |
 | **Physical Melee Swing** | Swing empty hand **or** weapon hand briskly to strike enemies and smash crates |
 | **Left-Wrist Item & Grenade Dock** | Approach left wrist with right hand (auto-holsters gun), grab grenade/item with Right Grip, squeeze trigger to arm, and throw |
 | **Physical ADS (`PhysicalAim`)** | Hold a two-handed weapon with Left Grip on foregrip and raise to eye level to auto-zoom |

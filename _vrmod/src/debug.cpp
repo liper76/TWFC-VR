@@ -1066,6 +1066,8 @@ static void RunLine(const char* line)
         const char* p = line + 8;
         while (*p == ' ') p++;
         HintsDebugTest(*p ? p : nullptr);
+    } else if (!strncmp(line, "gfxicons", 8)) {
+        GfxIconsCommand(line + 8);
     } else if (!strncmp(line, "recoiltest", 10)) {
         float mul = 1.0f;
         sscanf_s(line + 10, "%f", &mul);

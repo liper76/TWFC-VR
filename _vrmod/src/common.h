@@ -14,6 +14,7 @@ void Log(const char* fmt, ...);
 std::wstring ModDir();
 void ConfigReloadIfChanged();   // re-reads twfcvr.ini when it was saved (tuning while playing)
 void ConfigFlushIni();          // flushes Windows private-profile INI cache to disk
+void ConfigSetLanguage(int mode);   // 0 = auto, 1 = en, 2 = ru (persists INI + refreshes icons & native UI)
 
 struct Config {
     float fpsLimit = 120.0f;        // 0 = leave game default
@@ -111,6 +112,7 @@ struct Config {
     float weaponScale = 0.65f;       // first person: size of the held weapon
     float muzzleFlashScale = 0.35f; // first person: size of the weapon's muzzle flash effects
     int   english = 1;              // the mod's own text: 1 English, 0 Russian ([General] Language=auto|en|ru)
+    int   languageMode = 0;         // [General] Language: 0 auto, 1 en, 2 ru (explicit ru overrides GLanguage=INT)
     int   bodyFollowHead = 1;       // first person: the body stays under the head when you walk around the room
     int   crouchLegs = 1;           // first person: full VRIK planted-foot legs, crouch bend & 3-bone spine
     int   tightWallApproach = 1;    // single-player robot: narrow collision capsule & telescopic crouch hitbox
@@ -131,7 +133,7 @@ struct Config {
     float boostSteerLead = 0.45f;   // yaw-rate anticipation (s) for left-controller vehicle steering
     int   boostCamFollow = 1;       // GTA-style delayed camera alignment toward vehicle heading while boosting
     float boostCamFollowDelay = 0.85f;   // seconds of boost before camera starts smoothly aligning behind travel direction
-    int   jetCameraLock = 1;        // flying jets: camera smoothly follows jet heading (cockpit & chase)
+    int   jetCameraLock = 0;        // flying jets: 0 = horizon-stabilized head-gaze flight (no feedback spin), 1 = cockpit heading lock (right-stick steer)
     int   immersiveVehicle = 1;     // 1 = camera smoothly tilts pitch & roll with vehicle slopes/dives/banks; 0 = level horizon
     int   immersiveHeadRot = 0;     // 1 = on-foot 3D head/transform tilt & flips; 0 = comfort level horizon
     float vehicleHeadLeash = 0.15f; // max flat head room drift from vehicle seat (m; <0 = off)
@@ -174,6 +176,7 @@ struct Config {
     int   alwaysFocused = 1;        // game keeps input/rendering when its window is not in front
     int   blockMouseKeyboard = 1;   // headset on: the game gets no mouse/keyboard
     int   buttonHints = 1;          // hints name the VR controller buttons instead of keyboard keys (hints.cpp)
+    int   controlHints = 1;         // contextual VR control tips & ripped-turret banner during gameplay
     int   promptIcons = 1;          // Stage 5.3: procedural SDF gesture icon badge on active prompts
     int   wristMenu = 1;            // Stage 5.1: Cybertronian forearm smartwatch (abilities + HP + cutscene status)
     int   holoWeaponSelect = 1;     // Stage 5.2: holographic fan-arc weapon selector (0 = classic ring)
@@ -330,6 +333,7 @@ void WeaponsSetVehicleShot(bool valid, const float origin[3], const float dir[3]
 void WeaponsAttachOriginal(void* mesh, void* comp, unsigned bone, const float* loc, const int* rot, const float* scale);
 void WeaponsDetachOriginal(void* mesh, void* comp);
 bool WeaponsOnTurret();                     // the player is on a mounted turret (its gun in hand)
+bool WeaponsCarryingTurret();               // carrying a ripped/detached turret away from its mount (disables double-jump/transform)
 float WeaponsTurretClearance(const float o[3], const float dir[3]);   // the aim ray's run through the turret
 void WeaponsTurretShotStart(const float start[3], const float dir[3]);   // the turret's shots start there (past it)
 bool WeaponsTurretLimits(float lim[4], int& basePitch, int& baseYaw);   // how far the turret's gun turns (degrees)
@@ -408,6 +412,7 @@ void RegistrySetHideXrImplicitLayers(bool on);   // scoped per-thread bypass for
 void D3D9ModesInstall();
 void D3D9Flush();                           // the game's D3D9 draws so far reach D3D11 now
 bool GameTexturePixels(uintptr_t tex2d, std::vector<uint32_t>& rgba, int& w, int& h);   // read UTexture2D mip 0 on game thread
+bool GameTextureWriteRGBA(uintptr_t tex2d, const uint32_t* rgba, int w, int h);        // write straight RGBA back to UTexture2D all mips
 
 // ---- focus.cpp / inputblock.cpp ----
 void FocusStart();
@@ -439,6 +444,10 @@ void GfxLogCursorCheck();
 void GfxLogMovies();
 void GfxQueueClientTravel(const char* url);
 void GfxQueueServerTravel(const char* url);
+void GfxRefreshIcons();                     // gfx.cpp: force re-patching UI button textures after settings/language change
+void GfxIconsCommand(const char* arg);      // gfx.cpp: debug "gfxicons ..."
+void NativeUiRefreshLanguage();             // netui.cpp: refresh native Scaleform localization when language changes
+void NativeUiSettingsTick();                // netui.cpp: per-frame hook to inject Mod Language in native SettingsMenu
 void VRUpdateGameIcons();                   // vr.cpp: game-thread UTexture2D icon sampler for wheel & wrist dock
 
 // ---- d3dtrace.cpp: HUD split ----

@@ -286,6 +286,215 @@ bool GameTexturePixels(uintptr_t tex2d, std::vector<uint32_t>& rgba, int& w, int
     return done;
 }
 
+static void EncodeDxtBlock(const uint32_t px[16], int fmt, uint8_t* out)
+{
+    auto pack565 = [](int r, int g, int b) -> uint16_t {
+        return (uint16_t)(((r * 31 + 127) / 255) << 11 | ((g * 63 + 127) / 255) << 5 | ((b * 31 + 127) / 255));
+    };
+    auto unpack = [](unsigned c, int o[3]) {
+        o[0] = (int)((c >> 11 & 31) * 255 / 31);
+        o[1] = (int)((c >> 5 & 63) * 255 / 63);
+        o[2] = (int)((c & 31) * 255 / 31);
+    };
+    if (fmt == 3) {
+        for (int i = 0; i < 8; i++) {
+            int a0 = (int)((px[i * 2] >> 24 & 255) * 15 + 127) / 255;
+            int a1 = (int)((px[i * 2 + 1] >> 24 & 255) * 15 + 127) / 255;
+            out[i] = (uint8_t)((a0 & 15) | ((a1 & 15) << 4));
+        }
+    } else if (fmt == 5) {
+        int aMin = 255, aMax = 0;
+        for (int i = 0; i < 16; i++) {
+            int a = (int)(px[i] >> 24 & 255);
+            if (a < aMin) aMin = a;
+            if (a > aMax) aMax = a;
+        }
+        out[0] = (uint8_t)aMax;
+        out[1] = (uint8_t)aMin;
+        int pal[8] = { aMax, aMin };
+        if (aMax > aMin) {
+            for (int k = 1; k < 7; k++) pal[k + 1] = ((7 - k) * aMax + k * aMin) / 7;
+        } else {
+            for (int k = 2; k < 8; k++) pal[k] = aMax;
+        }
+        uint64_t bits = 0;
+        if (aMax > aMin) {
+            for (int i = 0; i < 16; i++) {
+                int a = (int)(px[i] >> 24 & 255), best = 0, bestD = 9999;
+                for (int k = 0; k < 8; k++) {
+                    int d = abs(a - pal[k]);
+                    if (d < bestD) { bestD = d; best = k; }
+                }
+                bits |= (uint64_t)best << (3 * i);
+            }
+        }
+        for (int k = 0; k < 6; k++) out[2 + k] = (uint8_t)(bits >> (8 * k));
+    }
+
+    int mn[3] = { 255, 255, 255 }, mx[3] = { 0, 0, 0 };
+    bool anyVis = false, anyAlpha = false;
+    for (int i = 0; i < 16; i++) {
+        int a = (int)(px[i] >> 24 & 255);
+        if (fmt == 1 && a < 128) { anyAlpha = true; continue; }
+        if (fmt != 1 && a < 16) continue;
+        anyVis = true;
+        int c[3] = { (int)(px[i] & 255), (int)(px[i] >> 8 & 255), (int)(px[i] >> 16 & 255) };
+        for (int k = 0; k < 3; k++) { if (c[k] < mn[k]) mn[k] = c[k]; if (c[k] > mx[k]) mx[k] = c[k]; }
+    }
+    if (!anyVis) { mn[0] = mn[1] = mn[2] = mx[0] = mx[1] = mx[2] = 0; }
+    uint16_t c0 = pack565(mx[0], mx[1], mx[2]), c1 = pack565(mn[0], mn[1], mn[2]);
+    if (anyAlpha) {
+        if (c0 > c1) { uint16_t tmp = c0; c0 = c1; c1 = tmp; }
+    } else {
+        if (c0 < c1) { uint16_t tmp = c0; c0 = c1; c1 = tmp; }
+        else if (c0 == c1) c0 = (c0 < 0xFFFF) ? (uint16_t)(c0 + 1) : c0, c1 = (c0 == c1 && c1 > 0) ? (uint16_t)(c1 - 1) : c1;
+    }
+    int p[4][3];
+    unpack(c0, p[0]); unpack(c1, p[1]);
+    if (c0 > c1) {
+        for (int k = 0; k < 3; k++) { p[2][k] = (2 * p[0][k] + p[1][k]) / 3; p[3][k] = (p[0][k] + 2 * p[1][k]) / 3; }
+    } else {
+        for (int k = 0; k < 3; k++) { p[2][k] = (p[0][k] + p[1][k]) / 2; p[3][k] = 0; }
+    }
+    const int palN = (c0 <= c1) ? 3 : 4;
+    uint32_t idx = 0;
+    for (int i = 0; i < 16; i++) {
+        int a = (int)(px[i] >> 24 & 255);
+        if (anyAlpha && a < 128) { idx |= 3u << (2 * i); continue; }
+        int c[3] = { (int)(px[i] & 255), (int)(px[i] >> 8 & 255), (int)(px[i] >> 16 & 255) };
+        int best = 0, bestD = 0x7FFFFFFF;
+        for (int k = 0; k < palN; k++) {
+            int dr = c[0] - p[k][0], dg = c[1] - p[k][1], db = c[2] - p[k][2];
+            int d = dr * dr + dg * dg + db * db;
+            if (d < bestD) { bestD = d; best = k; }
+        }
+        idx |= (uint32_t)best << (2 * i);
+    }
+    uint8_t* cb = (fmt == 1) ? out : out + 8;
+    cb[0] = (uint8_t)(c0 & 255); cb[1] = (uint8_t)(c0 >> 8);
+    cb[2] = (uint8_t)(c1 & 255); cb[3] = (uint8_t)(c1 >> 8);
+    cb[4] = (uint8_t)(idx & 255); cb[5] = (uint8_t)(idx >> 8 & 255);
+    cb[6] = (uint8_t)(idx >> 16 & 255); cb[7] = (uint8_t)(idx >> 24 & 255);
+}
+
+static bool WriteTextureAllMips(IDirect3DTexture9* dst, int fmt, int levels, const uint32_t* rgba, int w, int h)
+{
+    std::vector<uint32_t> cur(rgba, rgba + (size_t)w * h), nxt;
+    int mw = w, mh = h;
+    for (int lvl = 0; lvl < levels; lvl++) {
+        D3DLOCKED_RECT lr = {};
+        if (FAILED(dst->LockRect((UINT)lvl, &lr, nullptr, 0))) return false;
+        uint8_t* pBits = (uint8_t*)lr.pBits;
+        if (fmt <= 5) {
+            const int bs = fmt == 1 ? 8 : 16;
+            const int bw = (mw + 3) / 4, bh = (mh + 3) / 4;
+            for (int by = 0; by < bh; by++) {
+                for (int bx = 0; bx < bw; bx++) {
+                    uint32_t px[16];
+                    for (int i = 0; i < 16; i++) {
+                        int sx = bx * 4 + (i % 4), sy = by * 4 + (i / 4);
+                        if (sx >= mw) sx = mw - 1;
+                        if (sy >= mh) sy = mh - 1;
+                        px[i] = cur[(size_t)sy * mw + sx];
+                    }
+                    EncodeDxtBlock(px, fmt, pBits + by * lr.Pitch + bx * bs);
+                }
+            }
+        } else {
+            for (int y = 0; y < mh; y++) {
+                uint32_t* row = (uint32_t*)(pBits + y * lr.Pitch);
+                for (int x = 0; x < mw; x++) {
+                    uint32_t c = cur[(size_t)y * mw + x];
+                    uint32_t R = c & 255, G = (c >> 8) & 255, B = (c >> 16) & 255, A = fmt == 32 ? (c >> 24 & 255) : 255;
+                    row[x] = B | (G << 8) | (R << 16) | (A << 24);
+                }
+            }
+        }
+        dst->UnlockRect((UINT)lvl);
+        if (lvl + 1 >= levels) break;
+        int nw = mw > 1 ? mw / 2 : 1, nh = mh > 1 ? mh / 2 : 1;
+        nxt.assign((size_t)nw * nh, 0);
+        for (int y = 0; y < nh; y++) {
+            int y0 = y * 2, y1 = (y0 + 1 < mh) ? y0 + 1 : y0;
+            for (int x = 0; x < nw; x++) {
+                int x0 = x * 2, x1 = (x0 + 1 < mw) ? x0 + 1 : x0;
+                uint32_t p00 = cur[(size_t)y0 * mw + x0], p10 = cur[(size_t)y0 * mw + x1];
+                uint32_t p01 = cur[(size_t)y1 * mw + x0], p11 = cur[(size_t)y1 * mw + x1];
+                uint32_t r = ((p00 & 255) + (p10 & 255) + (p01 & 255) + (p11 & 255) + 2) >> 2;
+                uint32_t g = (((p00 >> 8) & 255) + ((p10 >> 8) & 255) + ((p01 >> 8) & 255) + ((p11 >> 8) & 255) + 2) >> 2;
+                uint32_t b = (((p00 >> 16) & 255) + ((p10 >> 16) & 255) + ((p01 >> 16) & 255) + ((p11 >> 16) & 255) + 2) >> 2;
+                uint32_t a = (((p00 >> 24) & 255) + ((p10 >> 24) & 255) + ((p01 >> 24) & 255) + ((p11 >> 24) & 255) + 2) >> 2;
+                nxt[(size_t)y * nw + x] = r | (g << 8) | (b << 16) | (a << 24);
+            }
+        }
+        cur.swap(nxt);
+        mw = nw; mh = nh;
+    }
+    return true;
+}
+
+static bool SafeTexDescAndLevels(IDirect3DTexture9* t, D3DSURFACE_DESC& d, int& levels)
+{
+    __try {
+        if (FAILED(t->GetLevelDesc(0, &d))) return false;
+        levels = (int)t->GetLevelCount();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool SafeCreateAndUpdateSysTex(IDirect3DTexture9* t, const D3DSURFACE_DESC& d, int fmt, int levels,
+                                      const uint32_t* rgba, int w, int h)
+{
+    IDirect3DTexture9* sys = nullptr;
+    bool ok = false;
+    __try {
+        if (SUCCEEDED(g_dev->CreateTexture(d.Width, d.Height, (UINT)levels, 0, d.Format, D3DPOOL_SYSTEMMEM, &sys, nullptr)) && sys) {
+            if (WriteTextureAllMips(sys, fmt, levels, rgba, w, h) && SUCCEEDED(g_dev->UpdateTexture(sys, t)))
+                ok = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    if (sys) {
+        __try { sys->Release(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    return ok;
+}
+
+static void SafeReleaseTex9(IDirect3DTexture9* t)
+{
+    if (!t) return;
+    __try { t->Release(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+bool GameTextureWriteRGBA(uintptr_t tex2d, const uint32_t* rgba, int w, int h)
+{
+    if (!rgba || w <= 0 || h <= 0) return false;
+    IDirect3DTexture9* t = GameD3D9Texture(tex2d);
+    if (!t) return false;
+    D3DSURFACE_DESC d = {};
+    bool done = false;
+    int levels = 0;
+    if (SafeTexDescAndLevels(t, d, levels) && (int)d.Width == w && (int)d.Height == h) {
+        const int fmt = DxtFormatCode(d.Format);
+        if (fmt && levels > 0) {
+            if (d.Pool == D3DPOOL_MANAGED || d.Pool == D3DPOOL_SYSTEMMEM) {
+                __try {
+                    done = WriteTextureAllMips(t, fmt, levels, rgba, w, h);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    done = false;
+                }
+            } else {
+                done = SafeCreateAndUpdateSysTex(t, d, fmt, levels, rgba, w, h);
+            }
+        }
+    }
+    SafeReleaseTex9(t);
+    return done;
+}
+
 // DllMain: D3D9.dll (dgVoodoo) is a static import of the game, so it is already loaded.
 void D3D9ModesInstall()
 {

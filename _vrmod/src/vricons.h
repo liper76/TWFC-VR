@@ -6,6 +6,7 @@
 #include <math.h>
 #include <vector>
 #include <algorithm>
+#include <windows.h>
 
 enum VRIconKind {
     kVRIcoNone = -1,
@@ -23,6 +24,14 @@ enum VRIconKind {
     kVRIcoBeltGrenade,
     kVRIcoStickCrouch,
     kVRIcoTurretSteer,
+    kVRIcoWristWatch,
+    kVRIcoStickMove,
+    kVRIcoStickTurn,
+    kVRIcoTurretSteerL,
+    kVRIcoTurretSteerR,
+    kVRIcoMenuStart,
+    kVRIcoMenuBack,
+    kVRIcoLaserStore,
     kVRIcoCount
 };
 
@@ -209,6 +218,53 @@ inline void EvalIconSDF(VRIconKind kind, float u, float v, float& dMain, float& 
         dAccent = SdSeg(u, v, -0.52f, 0.0f, 0.52f, 0.0f, 0.065f);
         dAccent = fminf(dAccent, SdSeg(u, v, 0.0f, 0.0f, 0.0f, 0.52f, 0.065f));
         break;
+    case kVRIcoWristWatch:
+        dAccent = SdBox(u, v, 0.0f, 0.0f, 0.76f, 0.22f, 0.08f);
+        dMain = fabsf(SdCircle(u, v, 0.0f, 0.0f, 0.44f)) - 0.075f;
+        dMain = fminf(dMain, SdSeg(u, v, 0.0f, 0.0f, 0.0f, -0.26f, 0.055f));
+        dMain = fminf(dMain, SdSeg(u, v, 0.0f, 0.0f, 0.22f, 0.08f, 0.055f));
+        break;
+    case kVRIcoStickMove:
+        dMain = SdCircle(u, v, 0.0f, 0.0f, 0.26f);
+        dAccent = fabsf(SdCircle(u, v, 0.0f, 0.0f, 0.40f)) - 0.04f;
+        dMain = fminf(dMain, SdArrowHead(u, v,  0.0f, -0.78f,  0.0f, -1.0f, 0.22f, 0.18f));
+        dMain = fminf(dMain, SdArrowHead(u, v,  0.0f,  0.78f,  0.0f,  1.0f, 0.22f, 0.18f));
+        dMain = fminf(dMain, SdArrowHead(u, v, -0.78f,  0.0f, -1.0f,  0.0f, 0.22f, 0.18f));
+        dMain = fminf(dMain, SdArrowHead(u, v,  0.78f,  0.0f,  1.0f,  0.0f, 0.22f, 0.18f));
+        break;
+    case kVRIcoStickTurn:
+        dMain = SdCircle(u, v, 0.0f, 0.0f, 0.24f);
+        dMain = fminf(dMain, SdArrowHead(u, v, -0.78f, 0.0f, -1.0f, 0.0f, 0.28f, 0.22f));
+        dMain = fminf(dMain, SdArrowHead(u, v,  0.78f, 0.0f,  1.0f, 0.0f, 0.28f, 0.22f));
+        dAccent = SdArrowHead(u, v, 0.0f, 0.72f, 0.0f, 1.0f, 0.20f, 0.16f);
+        dAccent = fminf(dAccent, SdArrowHead(u, v, 0.0f, -0.72f, 0.0f, -1.0f, 0.20f, 0.16f));
+        break;
+    case kVRIcoTurretSteerL:
+        dMain = SdChevron(u, v, -0.62f, 0.0f, -1.0f, 0.0f, 0.42f, 0.095f);
+        dAccent = SdChevron(u, v, -0.14f, 0.0f, -1.0f, 0.0f, 0.40f, 0.08f);
+        dMain = fminf(dMain, SdCircle(u, v, 0.46f, 0.0f, 0.18f));
+        break;
+    case kVRIcoTurretSteerR:
+        dMain = SdChevron(u, v, 0.62f, 0.0f, 1.0f, 0.0f, 0.42f, 0.095f);
+        dAccent = SdChevron(u, v, 0.14f, 0.0f, 1.0f, 0.0f, 0.40f, 0.08f);
+        dMain = fminf(dMain, SdCircle(u, v, -0.46f, 0.0f, 0.18f));
+        break;
+    case kVRIcoMenuStart:
+        dMain = SdSeg(u, v, -0.46f, -0.34f, 0.46f, -0.34f, 0.085f);
+        dMain = fminf(dMain, SdSeg(u, v, -0.46f,  0.00f, 0.46f,  0.00f, 0.085f));
+        dMain = fminf(dMain, SdSeg(u, v, -0.46f,  0.34f, 0.46f,  0.34f, 0.085f));
+        break;
+    case kVRIcoMenuBack:
+        dMain = fabsf(SdCircle(u, v, 0.0f, 0.0f, 0.30f)) - 0.065f;
+        dAccent = SdCircle(u, v, 0.0f, 0.0f, 0.11f);
+        dAccent = fminf(dAccent, SdArc(u, v, 0.0f,  0.55f, 0.78f, -2.28f, -0.86f, 0.055f, 0.055f));
+        dAccent = fminf(dAccent, SdArc(u, v, 0.0f, -0.55f, 0.78f,  0.86f,  2.28f, 0.055f, 0.055f));
+        break;
+    case kVRIcoLaserStore:
+        dMain = SdBox(u, v, 0.24f, -0.18f, 0.36f, 0.24f, 0.07f);
+        dAccent = SdSeg(u, v, -0.74f, 0.64f, 0.18f, -0.14f, 0.055f);
+        dMain = fminf(dMain, SdCircle(u, v, 0.18f, -0.14f, 0.12f));
+        break;
     default:
         break;
     }
@@ -221,13 +277,191 @@ inline RGB AccentFor(VRIconKind kind) {
     case kVRIcoBeltGrenade:
     case kVRIcoTriggerFireRT:
         return { 1.0f, 0.62f, 0.16f };   // Energon amber/orange
+    case kVRIcoButtonA:
     case kVRIcoChestTransform:
     case kVRIcoDashSprint:
     case kVRIcoBoostSteerLT:
         return { 0.30f, 0.92f, 0.68f };  // Cybertronian emerald/mint
+    case kVRIcoMenuStart:
+    case kVRIcoMenuBack:
+        return { 0.86f, 0.94f, 1.0f };   // Cool white-cyan
     default:
         return { 0.24f, 0.84f, 1.0f };   // Cybertronian cyan
     }
+}
+
+// Render 2x2-supersampled SDF Cybertronian VR button texture into straight RGBA (R=low byte, A=high byte).
+// For h >= 48 (64x64): icon in upper 66% + crisp localized label in bottom 30%.
+// For h < 48 (32x32): full-bleed vector pictogram + compact badge (1-3 chars) with dark halo.
+inline bool RenderVRIconRGBA(int w, int h, VRIconKind kind, const wchar_t* labelLarge, const wchar_t* labelSmall,
+                             std::vector<uint32_t>& out) {
+    if (w < 16 || h < 16 || w > 512 || h > 512) return false;
+    out.assign((size_t)w * h, 0);
+    const RGB acc0 = AccentFor(kind);
+    const float ar0 = acc0.r * 255.0f, ag0 = acc0.g * 255.0f, ab0 = acc0.b * 255.0f;
+    const bool large = (h >= 48);
+    const wchar_t* txt = large ? labelLarge : labelSmall;
+    const bool hasTxt = txt && *txt;
+
+    const float fw = (float)w, fh = (float)h;
+    const float icoCy = (large && hasTxt) ? (fh * 0.39f) : (fh * 0.50f);
+    const float icoScale = (large && hasTxt) ? (fminf(fw, fh) * 0.30f) : (fminf(fw, fh) * 0.37f);
+
+    const float pad = fminf(fw, fh) * 0.055f;
+    const float bx = fw * 0.5f - pad, by = fh * 0.5f - pad;
+    const float rad = fminf(bx, by) * 0.34f;
+    const float rim = fmaxf(1.6f, fminf(fw, fh) * 0.048f);
+
+    static const float kOff[4][2] = { { 0.25f, 0.25f }, { 0.75f, 0.25f }, { 0.25f, 0.75f }, { 0.75f, 0.75f } };
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            float sr = 0.0f, sg = 0.0f, sb = 0.0f, sa = 0.0f, covSum = 0.0f;
+            for (int s = 0; s < 4; s++) {
+                const float px = (float)x + kOff[s][0];
+                const float py = (float)y + kOff[s][1];
+                float dx = fabsf(px - fw * 0.5f) - (bx - rad);
+                float dy = fabsf(py - fh * 0.5f) - (by - rad);
+                float qx = dx > 0.0f ? dx : 0.0f, qy = dy > 0.0f ? dy : 0.0f;
+                float dPlate = sqrtf(qx * qx + qy * qy) + fminf(fmaxf(dx, dy), 0.0f) - rad;
+                float plateCov = Clamp01(0.55f - dPlate);
+                if (plateCov <= 0.001f) continue;
+
+                float gy = Clamp01(py / fh);
+                float r = 10.0f + 10.0f * (1.0f - gy);
+                float g = 22.0f + 16.0f * (1.0f - gy);
+                float b = 38.0f + 22.0f * (1.0f - gy);
+                float a = 232.0f;
+
+                float edge = Clamp01(1.0f - fabsf(dPlate + rim * 0.55f) / (rim * 0.85f));
+                float innerGlow = Clamp01(1.0f + dPlate / (rim * 3.0f)) * 0.22f;
+                float rimMix = Clamp01(edge + innerGlow);
+                r += (ar0 - r) * rimMix;
+                g += (ag0 - g) * rimMix;
+                b += (ab0 - b) * rimMix;
+                a = fmaxf(a, 255.0f * edge);
+
+                float u = (px - fw * 0.5f) / icoScale;
+                float v = (py - icoCy) / icoScale;
+                float dMain = 10.0f, dAcc = 10.0f;
+                EvalIconSDF(kind, u, v, dMain, dAcc);
+                float pixUnit = 1.0f / icoScale;
+
+                float dMin = fminf(dMain, dAcc);
+                if (dMin < 0.35f) {
+                    float glow = expf(-fmaxf(dMin, 0.0f) * 6.5f) * 0.42f;
+                    r = fminf(255.0f, r + ar0 * glow);
+                    g = fminf(255.0f, g + ag0 * glow);
+                    b = fminf(255.0f, b + ab0 * glow);
+                }
+
+                float accCov = Clamp01((0.55f * pixUnit - dAcc) / (1.1f * pixUnit));
+                if (accCov > 0.0f) {
+                    float ar = ar0 * 0.88f + 30.0f, ag = ag0 * 0.88f + 30.0f, ab = ab0 * 0.88f + 30.0f;
+                    r = r * (1.0f - accCov) + fminf(255.0f, ar) * accCov;
+                    g = g * (1.0f - accCov) + fminf(255.0f, ag) * accCov;
+                    b = b * (1.0f - accCov) + fminf(255.0f, ab) * accCov;
+                    a = fmaxf(a, 255.0f * accCov);
+                }
+
+                float mainCov = Clamp01((0.55f * pixUnit - dMain) / (1.1f * pixUnit));
+                if (mainCov > 0.0f) {
+                    float mr = 236.0f + ar0 * 0.07f, mg = 244.0f + ag0 * 0.04f, mb = 250.0f + ab0 * 0.02f;
+                    r = r * (1.0f - mainCov) + fminf(255.0f, mr) * mainCov;
+                    g = g * (1.0f - mainCov) + fminf(255.0f, mg) * mainCov;
+                    b = b * (1.0f - mainCov) + fminf(255.0f, mb) * mainCov;
+                    a = fmaxf(a, 255.0f * mainCov);
+                }
+
+                sr += r * plateCov;
+                sg += g * plateCov;
+                sb += b * plateCov;
+                sa += a * plateCov;
+                covSum += plateCov;
+            }
+            if (covSum > 0.004f) {
+                int ri = (int)fminf(255.0f, fmaxf(0.0f, sr / covSum));
+                int gi = (int)fminf(255.0f, fmaxf(0.0f, sg / covSum));
+                int bi = (int)fminf(255.0f, fmaxf(0.0f, sb / covSum));
+                int ai = (int)fminf(255.0f, fmaxf(0.0f, sa * 0.25f));
+                out[(size_t)y * w + x] = (uint32_t)ri | ((uint32_t)gi << 8) | ((uint32_t)bi << 16) | ((uint32_t)ai << 24);
+            }
+        }
+    }
+
+    if (hasTxt) {
+        BITMAPINFO bi = {};
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HDC hdc = CreateCompatibleDC(nullptr);
+        HBITMAP bmp = hdc ? CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+        if (bmp && bits) {
+            HGDIOBJ oldB = SelectObject(hdc, bmp);
+            memset(bits, 0, (size_t)w * h * 4);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, RGB(255, 255, 255));
+            const int len = (int)wcslen(txt);
+            int fontPx = large ? (len <= 3 ? (int)(fh * 0.26f) : len <= 4 ? (int)(fh * 0.23f) : len <= 5 ? (int)(fh * 0.20f) : len <= 6 ? (int)(fh * 0.18f) : len <= 7 ? (int)(fh * 0.16f) : (int)(fh * 0.145f))
+                               : (len <= 2 ? (int)(fh * 0.40f) : (int)(fh * 0.31f));
+            int weight = (large && len >= 6) ? FW_BOLD : FW_HEAVY;
+            HFONT fnt = CreateFontW(-fontPx, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                    DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            HGDIOBJ oldF = fnt ? SelectObject(hdc, fnt) : nullptr;
+            RECT rc = large ? RECT{ 4, (int)(fh * 0.65f), w - 4, (int)(fh * 0.93f) }
+                            : RECT{ 1, (int)(fh * 0.50f), w - 1, h - 1 };
+            DrawTextW(hdc, txt, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            if (oldF) SelectObject(hdc, oldF);
+            if (fnt) DeleteObject(fnt);
+            GdiFlush();
+            const uint32_t* mask = (const uint32_t*)bits;
+            if (!large) {
+                for (int y = rc.top; y < h; y++) {
+                    for (int x = 0; x < w; x++) {
+                        int maxN = 0;
+                        for (int oy = -1; oy <= 1; oy++) {
+                            int ny = y + oy; if (ny < 0 || ny >= h) continue;
+                            for (int ox = -1; ox <= 1; ox++) {
+                                int nx = x + ox; if (nx < 0 || nx >= w) continue;
+                                int l = (int)(mask[ny * w + nx] & 255);
+                                if (l > maxN) maxN = l;
+                            }
+                        }
+                        if (maxN > 24) {
+                            float dk = ((float)maxN / 255.0f) * 0.78f;
+                            uint32_t dst = out[(size_t)y * w + x];
+                            int r = (int)((dst & 255) * (1.0f - dk) + 6.0f * dk);
+                            int g = (int)(((dst >> 8) & 255) * (1.0f - dk) + 12.0f * dk);
+                            int b = (int)(((dst >> 16) & 255) * (1.0f - dk) + 22.0f * dk);
+                            int a = (int)fmaxf((float)((dst >> 24) & 255), 240.0f * dk);
+                            out[(size_t)y * w + x] = (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | ((uint32_t)a << 24);
+                        }
+                    }
+                }
+            }
+            for (int i = 0; i < w * h; i++) {
+                uint32_t m = mask[i];
+                int lum = (int)fmaxf((float)(m & 255), fmaxf((float)((m >> 8) & 255), (float)((m >> 16) & 255)));
+                if (lum > 10) {
+                    float k = (float)lum / 255.0f;
+                    uint32_t dst = out[i];
+                    int r = (int)((dst & 255) * (1.0f - k) + 250.0f * k);
+                    int g = (int)(((dst >> 8) & 255) * (1.0f - k) + 253.0f * k);
+                    int b = (int)(((dst >> 16) & 255) * (1.0f - k) + 255.0f * k);
+                    int a = (int)fmaxf((float)((dst >> 24) & 255), 255.0f * k);
+                    out[i] = (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | ((uint32_t)a << 24);
+                }
+            }
+            SelectObject(hdc, oldB);
+            DeleteObject(bmp);
+        }
+        if (hdc) DeleteDC(hdc);
+    }
+    return true;
 }
 
 // Renders a crisp hexagonal Cybertronian gesture badge (S x S premultiplied RGBA/BGRA)

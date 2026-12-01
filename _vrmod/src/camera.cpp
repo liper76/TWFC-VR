@@ -2424,35 +2424,35 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
         if (ownTurn) {
             if (!g_bodyInit) { g_bodyYaw = (float)pov->yaw; g_bodyInit = true; }
             float x = g_turnInput;
-            if (g_cfg.snapTurnDeg > 0) {
-                if (fabsf(x) > 0.7f && !g_snapLatched) {
-                    CameraSnapTurn((int)(g_cfg.snapTurnDeg * 65536.0f / 360.0f) * (x > 0 ? 1 : -1));
-                    g_snapLatched = true;
-                } else if (fabsf(x) < 0.3f) {
-                    g_snapLatched = false;
+            const bool jetCockpitLock = curIsJet && g_cfg.jetCameraLock && gotJetRot;
+            if (!jetCockpitLock) {
+                if (g_cfg.snapTurnDeg > 0) {
+                    if (fabsf(x) > 0.7f && !g_snapLatched) {
+                        CameraSnapTurn((int)(g_cfg.snapTurnDeg * 65536.0f / 360.0f) * (x > 0 ? 1 : -1));
+                        g_snapLatched = true;
+                    } else if (fabsf(x) < 0.3f) {
+                        g_snapLatched = false;
+                    }
+                } else {
+                    // smooth turn; dt covers one eye frame, the pair spans two (unless the left-eye frame already
+                    // carries the whole pair's time, see GameTimeFrozenForRightEye)
+                    g_bodyYaw = fmodf(g_bodyYaw + x * g_cfg.smoothTurnDegPerSec * 65536.0f / 360.0f * pairDtCur + 65536.0f, 65536.0f);
                 }
-            } else {
-                // smooth turn; dt covers one eye frame, the pair spans two (unless the left-eye frame already
-                // carries the whole pair's time, see GameTimeFrozenForRightEye)
-                g_bodyYaw = fmodf(g_bodyYaw + x * g_cfg.smoothTurnDegPerSec * 65536.0f / 360.0f * pairDtCur + 65536.0f, 65536.0f);
             }
-            // Jet Camera Lock: smoothly follow the flying jet's hull heading so banking/turning carries the cockpit/chase view
-            if (curIsJet && g_cfg.jetCameraLock && gotJetRot) {
+            // Jet Camera Lock: cockpit follows jet hull yaw without reading head-look back into flight steering (no spin loop).
+            if (jetCockpitLock) {
                 int jYaw = jetRot[1] & 0xFFFF;
                 if (!s_wasJet) {
                     s_wasJet = true;
                     s_prevJetYaw = jYaw;
-                    Log("camera: jet camera lock engaged (hull yaw %.0f deg)", jYaw * 360.0f / 65536.0f);
+                    Log("camera: jet cockpit lock engaged (hull yaw %.0f deg)", jYaw * 360.0f / 65536.0f);
                 } else {
                     float dHull = (float)(short)(uint16_t)((jYaw - s_prevJetYaw) & 0xFFFF);
                     s_prevJetYaw = jYaw;
                     g_bodyYaw = fmodf(g_bodyYaw + dHull + 65536.0f, 65536.0f);
-                    // Gentle centering pull toward jet nose when right stick is idle so camera stays aligned with flight axis
-                    if (fabsf(x) < 0.15f) {
-                        float err = (float)(short)(uint16_t)((jYaw - (int)g_bodyYaw) & 0xFFFF);
-                        float kLock = 1.0f - expf(-fminf(fmaxf(pairDtCur, 0.001f), 0.08f) / 0.28f);
-                        g_bodyYaw = fmodf(g_bodyYaw + err * kLock + 65536.0f, 65536.0f);
-                    }
+                    float err = (float)(short)(uint16_t)((jYaw - (int)g_bodyYaw) & 0xFFFF);
+                    float kLock = 1.0f - expf(-fminf(fmaxf(pairDtCur, 0.001f), 0.08f) / 0.28f);
+                    g_bodyYaw = fmodf(g_bodyYaw + err * kLock + 65536.0f, 65536.0f);
                 }
             } else {
                 s_wasJet = false;
@@ -2861,11 +2861,12 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
         const bool isTank = IKVehicleIsTank();
         const bool isJet  = IKVehicleIsJet();
         const bool boostSteer = !isTank && g_cfg.vehicleLeftSteer && VRVehicleBoostSteering() && eye.aim[0].valid;
-        const bool headSteer  = !isTank && !boostSteer;
+        const bool jetCockpitSteer = isJet && g_cfg.jetCameraLock != 0 && !boostSteer;
+        const bool headSteer  = !isTank && !boostSteer && !jetCockpitSteer;
         const bool tankGaze   = isTank && (g_cfg.vehicleHeadAim != 0 || !eye.aim[1].valid);
         if (tankGaze) g_vehicleAimTick = GetTickCount();
 
-        // 1) Steering direction: LEFT controller while boosting (LT), HEAD gaze outside boost, or right/gaze for tanks
+        // 1) Steering direction: LEFT controller while boosting (LT), HEAD gaze outside boost (unless cockpit-locked jet), or right/gaze for tanks
         Vec3 steerRayO, steerDir;
         if (boostSteer) {
             const auto& aL = eye.aim[0];
@@ -2873,6 +2874,12 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
             Vec3 hw = Mul(body, Vec3{ h.x * s, h.y * s, h.z * s });
             steerRayO = { g_latchBase.x + hw.x, g_latchBase.y + hw.y, g_latchBase.z + hw.z };
             steerDir = Mul(body, XrRotToUE(QuatToMat(aL.qx, aL.qy, aL.qz, aL.qw))).col(0);
+        } else if (jetCockpitSteer) {
+            int jRot[3] = {};
+            int jYaw = ReadActorRotation(viewTarget, jRot) ? (jRot[1] & 0xFFFF) : (int)g_latchYaw;
+            int stickSteer = (int)(g_turnInput * (50.0f * 65536.0f / 360.0f));
+            steerRayO = { viewPos[0], viewPos[1], viewPos[2] };
+            steerDir = RotatorToMat(headPitch, (jYaw + stickSteer) & 0xFFFF, 0).col(0);
         } else if (headSteer || tankGaze) {
             steerRayO = { viewPos[0], viewPos[1], viewPos[2] };
             steerDir = RotatorToMat(headPitch, headYaw, 0).col(0);

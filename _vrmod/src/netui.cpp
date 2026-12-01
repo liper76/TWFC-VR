@@ -798,11 +798,14 @@ uint32_t ExeTimestamp(uintptr_t base)
     return nt->Signature == IMAGE_NT_SIGNATURE ? nt->FileHeader.TimeDateStamp : 0;
 }
 
-// English (int) Scaleform SWF fonts lack Cyrillic glyphs, so force English whenever g_cfg.english != 0 or the
-// running game language (GLanguage @ exe+0x21051F0) is anything other than RUS.
+// Language selection:
+// - languageMode == 1 ("Language=en" in ini): always English (safe on INT builds whose SWF fonts lack Cyrillic).
+// - languageMode == 2 ("Language=ru" in ini): force Russian even if Russian localization files were renamed to .int.
+// - languageMode == 0 ("auto"): match GLanguage @ exe+0x21051F0 (RUS -> ru, otherwise -> en).
 bool NetUiUseEnglish()
 {
-    if (g_cfg.english != 0) return true;
+    if (g_cfg.languageMode == 1) return true;
+    if (g_cfg.languageMode == 2) return false;
     static bool s_logged = false;
     const uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
     if (!base || ExeTimestamp(base) != kExpectedTimestamp) return true;
@@ -1788,9 +1791,21 @@ int LeadingNumber(const std::wstring& s)
     return 0;
 }
 
+const char* const kLangDs = "<TWFCVR:ModLanguage>";
+void SlSyncLive();
+
 bool OnWriteValue(void* parms)
 {
     const std::string m = StrArg(kFnWriteValue, parms);
+    if (!_stricmp(m.c_str(), kLangDs)) {
+        const Parm* ap = WriteValueArg();
+        if (!ap) return true;
+        const std::wstring raw = ArgStrW(parms, ap);
+        ConfigSetLanguage(!_wcsicmp(raw.c_str(), L"en") ? 1 : 2);
+        SlSyncLive();
+        Log("netui: native settings language -> %s", g_cfg.english ? "en" : "ru");
+        return true;
+    }
     if (g_hostMode < 0) return false;
     const Parm* ap = WriteValueArg();
     if (!ap) return false;
@@ -2269,6 +2284,47 @@ bool g_pmOn = true;            // "vrsrv pm 0|1": our row in the pause menu (tes
 int g_pmTrace = 0;             // the steps of putting it in, logged (tests)
 #define PMSTEP(x) do { if (g_pmTrace) Log("netui: pause menu step: %s", x); } while (0)
 
+void* FindSettledMovie(const char* gfxName, void*& seen, DWORD& seenAt, const char* checkNumPath, double minVal)
+{
+    for (const MovieRef& m : Movies()) {
+        if (!m.view || !Live(m.obj)) continue;
+        const uintptr_t info = Live(ReadU32(m.obj + 0x30));
+        char nm[96] = "";
+        if (!info || !ObjName(info, nm, sizeof nm) || _stricmp(nm, gfxName)) continue;
+        if (m.view != seen) {
+            seen = m.view;
+            seenAt = GetTickCount();
+        }
+        if (GetTickCount() - seenAt < 500) return nullptr;
+        double n = 0;
+        return (!checkNumPath || (GxReadNum(m.view, checkNumPath, &n) && n >= minVal)) ? m.view : nullptr;
+    }
+    return nullptr;
+}
+
+bool EnsureArrayWatch(void* view, const char* watchName)
+{
+    GxVal arr;
+    if (!GxGet(view, "_global.Array", &arr) || !GxIsRef(arr)) return false;
+    GxArg a[2] = {};
+    a[0].type = 4;
+    a[0].s = watchName;
+    a[1] = GxRefArg(arr);
+    GxVal r;
+    return GxInvoke(view, "_root.watch", &r, a, 2);
+}
+
+std::string AllocAsArray(void* view, const char* watchName, const std::string& dstPath)
+{
+    const std::string wp = std::string("_root.") + watchName;
+    double len = 0;
+    if (!GxSetNum(view, wp.c_str(), 0) || !GxReadNum(view, wp + ".length", &len) || len < 3)
+        return std::string();
+    if (!GxCopyRef(view, wp, dstPath) || !GxSetNum(view, dstPath + ".length", 0))
+        return std::string();
+    return dstPath;
+}
+
 // the pause menu: the movie of PauseMenu_GFX (its GFxMovieInfo), with a list at kPmArr. Only that one is asked
 // (a GetVariable on another movie, the HUD's while it loads, can break it), and only 0.5 s after it's there (one
 // asked before its first frames crashes the game: its root not made yet)
@@ -2276,48 +2332,24 @@ void* PmFindView()
 {
     static void* s_seen = nullptr;
     static DWORD s_seenAt = 0;
-    for (const MovieRef& m : Movies()) {
-        if (!m.view || !Live(m.obj)) continue;
-        const uintptr_t info = Live(ReadU32(m.obj + 0x30));
-        char nm[96] = "";
-        if (!info || !ObjName(info, nm, sizeof nm) || _stricmp(nm, "PauseMenu_GFX")) continue;
-        if (m.view != s_seen) {
-            s_seen = m.view;
-            s_seenAt = GetTickCount();
-        }
-        if (GetTickCount() - s_seenAt < 500) return nullptr;
-        double n = 0;
-        if (m.view != g_pmView) PMSTEP("its list's length");
-        return GxReadNum(m.view, std::string(kPmArr) + ".length", &n) ? m.view : nullptr;
-    }
-    return nullptr;
+    void* view = FindSettledMovie("PauseMenu_GFX", s_seen, s_seenAt, (std::string(kPmArr) + ".length").c_str(), 0.0);
+    if (view && view != g_pmView) PMSTEP("its list's length");
+    return view;
 }
 
 // new arrays: an Invoke's result is a temporary (all share one object, gone on return: one kept crashes the game), so
 // _root.vrpmNew is watched with Array, and each value set on it is made a new Array (its watch call's arguments)
 bool PmSetup(void* view)
 {
-    GxVal arr;
-    if (!GxGet(view, "_global.Array", &arr) || !GxIsRef(arr)) { Log("netui: pause menu: no _global.Array"); return false; }
-    GxArg a[2] = {};
-    a[0].type = 4;
-    a[0].s = "vrpmNew";
-    a[1] = GxRefArg(arr);
-    GxVal r;
-    if (!GxInvoke(view, "_root.watch", &r, a, 2)) { Log("netui: pause menu: _root.watch failed"); return false; }
+    if (!EnsureArrayWatch(view, "vrpmNew")) { Log("netui: pause menu: _root.watch failed"); return false; }
     return true;
 }
 
 // a new empty array kept at _root.vrpm<n>; its path ("" failed)
 std::string PmNewArr(void* view)
 {
-    double len = 0;
-    if (!GxSetNum(view, "_root.vrpmNew", 0) || !GxReadNum(view, "_root.vrpmNew.length", &len) || len < 3) {
-        Log("netui: pause menu: no new array (%g)", len);
-        return std::string();
-    }
-    const std::string p = "_root.vrpm" + std::to_string(++g_pmSeq);
-    if (!GxCopyRef(view, "_root.vrpmNew", p) || !GxSetNum(view, p + ".length", 0)) return std::string();
+    const std::string p = AllocAsArray(view, "vrpmNew", "_root.vrpm" + std::to_string(++g_pmSeq));
+    if (p.empty()) Log("netui: pause menu: no new array");
     return p;
 }
 
@@ -2475,6 +2507,155 @@ void PmTick(uintptr_t pc, int nm)
         }
     }
     if (g_pmClick) PmClick(view, pc, nm);
+}
+
+// ---- native SettingsMenu_GFX Mod Language switcher (Settings -> Audio -> Mod Language) ----
+const char* const kSlRoots[] = {
+    "_root.rootMenu_mc",
+    "_root.settingsMenuLoader_mc.settingsMenu_mc.rootMenu_mc",
+    "_root.pauseShell_mc.settingsMenuLoader_mc.settingsMenu_mc.rootMenu_mc",
+    "_root.pauseShell_mc.mainMenu_mc.settingsMenuLoader_mc.settingsMenu_mc.rootMenu_mc",
+    "_root.mainMenu_mc.settingsMenuLoader_mc.settingsMenu_mc.rootMenu_mc",
+    "_root.settingsMenu_mc.rootMenu_mc",
+};
+void* g_slView = nullptr;
+std::string g_slRoot;
+void* g_slFailView = nullptr;
+DWORD g_slFailAt = 0;
+DWORD g_slNext = 0;
+int g_slIdx = -1;
+std::atomic<int> g_slLang{ -1 };
+
+std::wstring SlTitle() { return NuTr(L"\u042F\u0437\u044B\u043A \u043C\u043E\u0434\u0430", L"Mod Language"); }
+std::wstring SlHint()
+{
+    return NuTr(L"\u042F\u0437\u044B\u043A \u0438\u043D\u0442\u0435\u0440\u0444\u0435\u0439\u0441\u0430 VR-\u043C\u043E\u0434\u0430, \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043E\u043A \u0438 \u043C\u0435\u043D\u044E \u0441\u0435\u0442\u0438",
+                L"Language for VR mod UI, prompts & multiplayer menus");
+}
+
+void SlSyncLabels(void* view)
+{
+    if (!view || g_slRoot.empty() || g_slIdx < 0) return;
+    const std::string si = std::to_string(g_slIdx);
+    const std::string arr = g_slRoot + ".audioMenuArray";
+    const std::string title = U8(SlTitle()), hint = U8(SlHint());
+    GxSetStr(view, arr + "." + si + ".text", title);
+    GxSetStr(view, arr + "." + si + ".hintText", hint);
+    const std::string sub = g_slRoot + ".subMenu_mc";
+    if (GxReadStr(view, sub + ".buildArray." + si + ".dataStore") == kLangDs) {
+        const std::string item = sub + ".itemArray." + si;
+        GxSetStr(view, item + ".text", title);
+        GxSetStr(view, item + ".hintText", hint);
+        if (GxReadStr(view, sub + ".currentFocus._name") == ("listItem" + si + "_mc"))
+            GxSetStr(view, sub + ".subTitle_mc.HintText", hint);
+    }
+    g_slLang.store(NetUiUseEnglish() ? 1 : 0, std::memory_order_relaxed);
+}
+
+void SlSyncLive() { SlSyncLabels(g_slView); }
+
+bool SlInsert(void* view, const std::string& root)
+{
+    const std::string arr = root + ".audioMenuArray";
+    double len = 0;
+    if (!GxReadNum(view, arr + ".length", &len) || len < 1) return false;
+    if (!EnsureArrayWatch(view, "vrslNew")) {
+        Log("netui: settings menu: _root.watch failed (%s)", root.c_str());
+        return false;
+    }
+    const std::string ch = AllocAsArray(view, "vrslNew", "_root.vrslChoices");
+    const std::string c0 = ch.empty() ? std::string() : AllocAsArray(view, "vrslNew", "_root.vrslC0");
+    const std::string c1 = c0.empty() ? std::string() : AllocAsArray(view, "vrslNew", "_root.vrslC1");
+    const std::string it = c1.empty() ? std::string() : AllocAsArray(view, "vrslNew", "_root.vrslItem");
+    if (it.empty()) return false;
+    GxSetStr(view, c0 + ".FriendlyName", U8(L"\u0420\u0443\u0441\u0441\u043A\u0438\u0439 (RU)"));
+    GxSetStr(view, c0 + ".Value", "ru");
+    GxSetStr(view, c1 + ".FriendlyName", "English");
+    GxSetStr(view, c1 + ".Value", "en");
+    if (!PmPush(view, ch, c0) || !PmPush(view, ch, c1)) return false;
+    GxSetStr(view, it + ".text", U8(SlTitle()));
+    GxSetNum(view, it + ".panelWidth", 413);
+    GxSetStr(view, it + ".hintText", U8(SlHint()));
+    GxSetStr(view, it + ".dataStore", kLangDs);
+    if (!GxCopyRef(view, ch, it + ".choiceArray") || !PmPush(view, arr, it)) return false;
+    GxSetNum(view, arr + ".vrsl", 1);
+    g_slRoot = root;
+    g_slIdx = (int)len;
+    g_slLang.store(NetUiUseEnglish() ? 1 : 0, std::memory_order_relaxed);
+    Log("netui: settings menu: Mod Language item added at %s (idx %d, en=%d)", root.c_str(), g_slIdx, g_slLang.load());
+    return true;
+}
+
+void* SlFindView(std::string& rootOut)
+{
+    rootOut.clear();
+    static struct { void* v; DWORD at; } s_seen[8] = {};
+    const DWORD now = GetTickCount();
+    for (const MovieRef& m : Movies()) {
+        if (!m.view || !Live(m.obj)) continue;
+        const uintptr_t info = Live(ReadU32(m.obj + 0x30));
+        char nm[96] = "";
+        if (info) ObjName(info, nm, sizeof nm);
+        if (!_stricmp(nm, "Hud_GFX") || !_stricmp(nm, "LoadScreen_GFX") || !_stricmp(nm, "SavingContent_GFX"))
+            continue;
+        DWORD firstAt = 0;
+        int freeSlot = -1;
+        for (int i = 0; i < 8; i++) {
+            if (s_seen[i].v == m.view) { firstAt = s_seen[i].at; break; }
+            if (freeSlot < 0 && !s_seen[i].v) freeSlot = i;
+        }
+        if (!firstAt) {
+            int slot = freeSlot >= 0 ? freeSlot : 0;
+            s_seen[slot].v = m.view;
+            s_seen[slot].at = now ? now : 1;
+            continue;
+        }
+        if (now - firstAt < 500) continue;
+        for (const char* r : kSlRoots) {
+            double n = 0;
+            if (GxReadNum(m.view, std::string(r) + ".audioMenuArray.length", &n) && n >= 1.0) {
+                rootOut = r;
+                return m.view;
+            }
+        }
+    }
+    return nullptr;
+}
+
+void SlTick()
+{
+    if (GetCurrentThreadId() != g_gameTid) return;
+    if (g_cmdPending && GetTickCount() - g_cmdSince > 300) DrainQueue();
+    const DWORD now = GetTickCount();
+    if ((int)(now - g_slNext) < 0) return;
+    g_slNext = now + 250;
+    std::string root;
+    void* view = SlFindView(root);
+    if (view != g_slView || root != g_slRoot) {
+        g_slView = view;
+        g_slRoot = root;
+        g_slIdx = -1;
+        g_slLang.store(-1, std::memory_order_relaxed);
+    }
+    if (!view || root.empty()) return;
+    double mark = 0;
+    const std::string arr = root + ".audioMenuArray";
+    if (!GxReadNum(view, arr + ".vrsl", &mark) && (view != g_slFailView || (int)(now - g_slFailAt) > 5000)) {
+        if (!SlInsert(view, root)) {
+            g_slFailView = view;
+            g_slFailAt = now;
+        }
+    } else if (g_slIdx >= 0 && g_slLang.load(std::memory_order_relaxed) != (NetUiUseEnglish() ? 1 : 0)) {
+        SlSyncLabels(view);
+    }
+}
+
+bool OnLangReadValue(void* parms)
+{
+    const Parm* ret = FnRet(kFnReadValue);
+    if (!ret || _stricmp(StrArg(kFnReadValue, parms).c_str(), kLangDs)) return false;
+    SetRetStr(parms, ret, NetUiUseEnglish() ? L"en" : L"ru");
+    return true;
 }
 
 // a "srv" command, on the game thread; false: not now (the actor being processed is the one it'd kick)
@@ -2657,6 +2838,7 @@ void SrvTick(uintptr_t cur)
         NetMigrTick();   // host migration: the host's readiness / Steam tag, a client's plan and seek
     }
     PmTick(pc, nm);
+    SlTick();
 }
 
 // ---- the game lobby: Host Game's Create for a versus mode opens the game's own game lobby (UI_Lobby_m with
@@ -2973,8 +3155,8 @@ bool NativeMenuCall(int fn, uintptr_t func, uintptr_t obj, void* parms)
         return OnGlReadColl(obj, func, parms) || OnOptReadColl(obj, func, parms) || OnMapReadColl(obj, func, parms) ||
                OnReadColl(obj, func, parms);
     case kFnReadValue:
-        return OnGlReadValue(obj, func, parms) || OnOptReadValue(obj, func, parms) || OnMapReadValue(obj, func, parms) ||
-               OnReadValue(obj, func, parms);
+        return OnLangReadValue(parms) || OnGlReadValue(obj, func, parms) || OnOptReadValue(obj, func, parms) ||
+               OnMapReadValue(obj, func, parms) || OnReadValue(obj, func, parms);
     case kFnStoreFields: return OnStoreFields(obj, func, parms);
     case kFnColHeader: return OnColHeader(obj, func, parms);
     case kFnColTag: return OnColTag(obj, func, parms);
@@ -3074,6 +3256,14 @@ bool InstallPeHook()
 }
 
 } // namespace
+
+void NativeUiRefreshLanguage()
+{
+    ForceFindGameRedraw();
+    g_slLang.store(-1, std::memory_order_relaxed);
+}
+
+void NativeUiSettingsTick() { SlTick(); }
 
 void NativeUiNoteJoin()
 {

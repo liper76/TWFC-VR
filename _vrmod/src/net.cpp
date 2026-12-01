@@ -34,6 +34,8 @@ namespace {
 // - Push operand at RVA 0xD8D01C (0x1168D01C, UGameEngine::CreateNamedNetDriver, opcode 0x68 at -1)
 // - CheckCustomCharacterDataLoaded at RVA 0x2EBF47 (0x10BEBF47: 75 05 -> EB 05 skips offline TnLoadCustomCharactersStatusMessageBox)
 // - DisconnectLocalToFrontEnd at RVA 0x198B40 (0x10A98B40: "disconnect local" + UI_FrontEnd_m)
+// - OfflineLoginKick at RVA 0x21E6E0 (0x10B1E6E0: LTCG EDI=this; executes "disconnect local", pops "must be signed in", calls DisconnectFront)
+// - Demonware bdNet port load at RVA 0xE36605 (0x11736605: mov ax,[esp+1Ch] reads URL.Port=7777 before TcpNetDriver listens)
 constexpr uint32_t kExpectedTimestamp  = 1274231782u;
 constexpr uint32_t kRvaOrigNetDevStr   = 0x2039698u;
 constexpr uint32_t kRvaPushListen      = 0x0C920A3u;
@@ -41,7 +43,9 @@ constexpr uint32_t kRvaPushPending     = 0x0D40E03u;
 constexpr uint32_t kRvaPushNamed       = 0x0D8D01Cu;
 constexpr uint32_t kRvaCharLoadJne     = 0x02EBF47u;
 constexpr uint32_t kRvaDisconnectFront = 0x0198B40u;
+constexpr uint32_t kRvaOfflineLoginKick = 0x021E6E0u;
 constexpr uint32_t kRvaQuitMsgBoxTick  = 0x023AD90u;
+constexpr uint32_t kRvaDwPortLoad      = 0x0E36605u;
 
 static const wchar_t kTcpNetDriverW[] = L"IpDrv.TcpNetDriver";
 
@@ -334,6 +338,7 @@ void MigrHostLeaving(uint8_t flag)
 
 typedef void(__cdecl* DisconnectFrontFn_t)(void);
 DisconnectFrontFn_t g_origDisconnectFront = nullptr;
+uintptr_t g_origOfflineLoginKick = 0;
 typedef void(__fastcall* QuitMsgBoxTickFn_t)(void* self, void* edx, uint32_t arg1);
 QuitMsgBoxTickFn_t g_origQuitMsgBoxTick = nullptr;
 bool g_disconnectHookInstalled = false;
@@ -401,6 +406,43 @@ void __fastcall HookQuitMsgBoxTick(void* self, void* edx, uint32_t arg1)
     g_origQuitMsgBoxTick(self, edx, arg1);
 }
 
+bool __cdecl ShouldSuppressOfflineLoginKick()
+{
+    const DWORD now = GetTickCount();
+    const bool entering = (g_lobbyEntryUntil != 0 && (int)(g_lobbyEntryUntil - now) > 0);
+    const bool voluntary = !entering && (g_voluntaryLeaveUntil != 0 && (int)(g_voluntaryLeaveUntil - now) > 0);
+    const int nm = LiveGameNetMode();
+    if (g_tcpPatched && !voluntary && (nm >= 2 || entering)) {
+        static DWORD lastLog = 0;
+        if (now - lastLog > 2000) {
+            lastLog = now;
+            Log("net: suppressed offline Demonware login-kick (RVA +0x%X, netMode=%d, entering=%d)",
+                kRvaOfflineLoginKick, nm, entering ? 1 : 0);
+        }
+        return true;
+    }
+    Log("net: OfflineLoginKick pass-through (voluntary=%d, netMode=%d)", voluntary ? 1 : 0, nm);
+    return false;
+}
+
+void __declspec(naked) HookOfflineLoginKickStub()
+{
+    __asm {
+        pushad
+        pushfd
+        call ShouldSuppressOfflineLoginKick
+        test al, al
+        jz pass_through
+        popfd
+        popad
+        ret
+    pass_through:
+        popfd
+        popad
+        jmp dword ptr [g_origOfflineLoginKick]
+    }
+}
+
 void InstallDisconnectHook()
 {
     if (g_disconnectHookInstalled) return;
@@ -421,6 +463,17 @@ void InstallDisconnectHook()
     } else {
         Log("net: QuitMsgBoxTick hook skipped (unexpected bytes %02X %02X %02X %02X %02X at RVA +0x%X)",
             qp[0], qp[1], qp[2], qp[3], qp[4], kRvaQuitMsgBoxTick);
+    }
+
+    uint8_t* kp = base + kRvaOfflineLoginKick;
+    static const uint8_t kWantKick[6] = { 0x8B, 0x87, 0x88, 0x00, 0x00, 0x00 };
+    if (!memcmp(kp, kWantKick, sizeof kWantKick)) {
+        MH_STATUS ks = MH_CreateHook(kp, (void*)HookOfflineLoginKickStub, (void**)&g_origOfflineLoginKick);
+        if (ks == MH_OK) ks = MH_EnableHook(kp);
+        Log("net: OfflineLoginKick hook=%s (RVA +0x%X)", ks == MH_OK ? "ok" : "fail", kRvaOfflineLoginKick);
+    } else {
+        Log("net: OfflineLoginKick hook skipped (unexpected bytes %02X %02X %02X %02X %02X %02X at RVA +0x%X)",
+            kp[0], kp[1], kp[2], kp[3], kp[4], kp[5], kRvaOfflineLoginKick);
     }
 }
 
@@ -1782,6 +1835,39 @@ void NetProtectLobbyEntry(uint32_t durationMs)
 
 bool NetTcpDriverEnabled() { return g_tcpPatched; }
 
+// Redirects Demonware's startup bdNet UDP socket from URL.Port (7777) to Demonware's default 3074 so UDP 7777
+// stays free for IpDrv.TcpNetDriver when hosting (must run before OnlineSubsystemDemonware initializes at boot).
+static void PatchDemonwarePort(bool useAltPort)
+{
+    uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
+    if (!base) return;
+    auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    if (nt->FileHeader.TimeDateStamp != kExpectedTimestamp) return;
+    uint8_t* p = base + kRvaDwPortLoad;
+    static const uint8_t kOrig[5] = { 0x66, 0x8B, 0x44, 0x24, 0x1C }; // mov ax, word ptr [esp+1Ch]
+    static const uint8_t kAlt[5]  = { 0x66, 0xB8, 0x02, 0x0C, 0x90 }; // mov ax, 3074; nop
+    const uint8_t* want = useAltPort ? kAlt : kOrig;
+    const uint8_t* other = useAltPort ? kOrig : kAlt;
+    if (!memcmp(p, want, 5)) return;
+    if (memcmp(p, other, 5)) {
+        Log("net: Demonware port patch skipped (unexpected bytes %02X %02X %02X %02X %02X at RVA +0x%X)",
+            p[0], p[1], p[2], p[3], p[4], kRvaDwPortLoad);
+        return;
+    }
+    DWORD old = 0;
+    if (!VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old)) return;
+    memcpy(p, want, 5);
+    VirtualProtect(p, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, 5);
+    Log("net: Demonware bdNet port %s",
+        useAltPort ? "redirected 7777 -> 3074 (frees UDP 7777 for TcpNetDriver)" : "restored to URL.Port");
+}
+
+void NetEarlyPatches()
+{
+    if (g_cfg.netUseTcpDriver) PatchDemonwarePort(true);
+}
+
 bool NetSetTcpDriver(bool enable)
 {
     uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
@@ -1832,6 +1918,7 @@ bool NetSetTcpDriver(bool enable)
         FlushInstructionCache(GetCurrentProcess(), pCharLoad, 2);
     }
     g_tcpPatched = enable;
+    PatchDemonwarePort(enable);
     if (enable) EngineDisableNetDownloads();
     Log("net: NetworkDevice switched to %s (Listen+Pending+Named+CharLoad patched)",
         enable ? "IpDrv.TcpNetDriver (UDP 7777)" : "engine-ini Demonware");

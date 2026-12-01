@@ -58,6 +58,7 @@ struct NetUiState {
     uint32_t version = 0;
 };
 
+void NetEarlyPatches();
 void NetStart();
 void NetShutdown();
 bool NetTcpDriverEnabled();
