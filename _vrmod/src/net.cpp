@@ -235,6 +235,18 @@ volatile DWORD g_allowLoopbackUntil = 0;
 uint64_t g_poseTxCount = 0, g_poseRxCount = 0;
 HANDLE g_poseThread = nullptr;
 
+std::mutex g_propMu;
+struct LocalPropOut {
+    VrNetPropPkt pkt = {};
+    DWORD lastSendTick = 0;
+    int urgentRepeats = 0;
+    bool dirty = false;
+};
+std::unordered_map<uint32_t, LocalPropOut> g_localProps;
+std::vector<NetRemoteProp> g_remoteProps;
+volatile long g_remotePropCount = 0;
+uint64_t g_propTxCount = 0, g_propRxCount = 0;
+
 // Host migration (net.h): the host's plan to its clients each second (the successor it picked at random among the
 // players whose game sends heartbeats, mode, map, options, the server's token); a client keeps the last plan and acts
 // on it when the host leaves (the plan's kMigrNow) or goes silent: the successor hosts the server, the others seek it.
@@ -882,6 +894,31 @@ void QueueBridgeReq(const std::string& req)
     if (g_wakeEv) SetEvent(g_wakeEv);
 }
 
+static const char* GameRulesForModeTag(const char* tag)
+{
+    if (!tag) return "";
+    // Exact GameRules arrays from TransGame.xxx Default__TnOnlineGameSettings*
+    if (!_stricmp(tag, "TDM"))
+        return "TransGame.TnGameRules_ScoreKillsTDM,TransGame.TnGameRules_TrackKillsMP,TransGame.TnGameRules_ReportGameProgressTime,TransGame.TnGameRules_ReportGameProgressKills";
+    if (!_stricmp(tag, "DM"))
+        return "TransGame.TnGameRules_ScoreKillsDM,TransGame.TnGameRules_TrackKillsMP,TransGame.TnGameRules_ReportGameProgressTime,TransGame.TnGameRules_ReportGameProgressKills";
+    if (!_stricmp(tag, "DOM"))
+        return "TransGame.TnGameRules_ScoreKillsMP,TransGame.TnGameRules_ScoreDomination,TransGame.TnGameRules_TrackKillsMP,TransGame.TnGameRules_ReportGameProgressTime,TransGame.TnGameRules_ReportGameProgressPoints";
+    if (!_stricmp(tag, "CTF"))
+        return "TransGame.TnGameRules_ScoreKillsMP,TransGame.TnGameRules_SingleFlagCTF,TransGame.TnGameRules_ScoreFlags,TransGame.TnGameRules_TrackKillsMP,TransGame.TnGameRules_ReportGameProgressTimeCTF";
+    if (!_stricmp(tag, "EXT"))
+        return "TransGame.TnGameRules_ScoreKillsMP,TransGame.TnGameRules_ScoreBombingRun,TransGame.TnGameRules_TrackKillsMP,TransGame.TnGameRules_ReportGameProgressTime";
+    if (!_stricmp(tag, "KOTH"))
+        return "TransGame.TnGameRules_ScoreKillsMP,TransGame.TnGameRules_ScoreKingOfTheHill,TransGame.TnGameRules_TrackKillsMP,TransGame.TnGameRules_ReportGameProgressTime,TransGame.TnGameRules_ReportGameProgressPoints";
+    if (!_stricmp(tag, "SV"))
+        return "TransGame.TnGameRules_CompetitiveScoring,TransGame.TnGameRules_TrackKills";
+    if (!_stricmp(tag, "CP"))
+        return "TransGame.TnGameRules_ScoreKills,TransGame.TnGameRules_TrackKills";
+    if (!_stricmp(tag, "CCP"))
+        return "TransGame.TnGameRules_TrackKills,TransGame.TnGameRules_CompetitiveScoring";
+    return "";
+}
+
 std::string BuildTravelUrl(int modeIdx, int mapIdx)
 {
     int m = std::max(0, std::min(modeIdx, kModeCount - 1));
@@ -889,13 +926,18 @@ std::string BuildTravelUrl(int modeIdx, int mapIdx)
     const MapDef* maps = MapListForMode(m, cnt);
     int mi = std::max(0, std::min(mapIdx, cnt - 1));
     const NetHostOptions o = HostOptions();
-    // the host settings' time limit and score (the game's own rows; the versus modes read ?TimeLimit / ?PointsToWin)
+    // Stock BuildURL passes GameRules + TimeLimit in seconds (GRI.RemainingTime ticks 1/s); InitGame parses ?TimeLimit / ?PointsToWin / ?GameRules.
     std::string rules;
+    const char* gameRules = GameRulesForModeTag(kModes[m].tag);
+    if (gameRules[0]) {
+        rules += "?GameRules=";
+        rules += gameRules;
+    }
     if (kModes[m].group == kMapPvp) {
-        if (o.timeLimit > 0) rules += "?TimeLimit=" + std::to_string(o.timeLimit);
+        if (o.timeLimit > 0) rules += "?TimeLimit=" + std::to_string(o.timeLimit * 60);
         if (o.pointsToWin > 0) rules += "?PointsToWin=" + std::to_string(o.pointsToWin);
     }
-    char buf[400];
+    char buf[1024];
     _snprintf_s(buf, _TRUNCATE, "%s?Game=%s?GameModeTag=%s?GameTeamStatus=%d?MaxPlayers=%d%s%s%s",
                 maps[mi].pkg, kModes[m].gameClass, kModes[m].tag, kModes[m].teamStatus,
                 EffectiveMaxPlayers(m, o), rules.c_str(), TeamUrlOption(kModes[m].tag).c_str(),
@@ -1620,6 +1662,19 @@ bool ValidateAndSanitizePosePkt(VrNetPosePkt& p)
     return true;
 }
 
+bool ValidateAndSanitizePropPkt(VrNetPropPkt& p)
+{
+    if (p.magic != kVrPropMagic || p.version != 1) return false;
+    if (p.state < kVrPropFly || p.state > kVrPropReset || !p.propId) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (!isfinite(p.home[i]) || !isfinite(p.pos[i]) || !isfinite(p.vel[i])) return false;
+        if (fabsf(p.home[i]) > 500000.0f || fabsf(p.pos[i]) > 500000.0f) return false;
+        p.vel[i] = std::min(std::max(p.vel[i], -5000.0f), 5000.0f);
+    }
+    p.flags &= 0x07u;
+    return true;
+}
+
 DWORD WINAPI NetPoseThread(LPVOID)
 {
     WSADATA wsa = {};
@@ -1628,12 +1683,13 @@ DWORD WINAPI NetPoseThread(LPVOID)
     bool sockIsHost = false;
     std::unordered_map<uint64_t, LanPosePeer> lanPeers;
     DWORD lastSendTick = 0, lastPruneTick = 0;
-    uint16_t txSeq = 0;
+    uint16_t txSeq = 0, propTxSeq = 0;
     // host migration: the host's candidates (the players whose game sends the heartbeat), by sender id
     struct MigrPeer { sockaddr_in addr; DWORD lastTick; bool steam; };
     std::unordered_map<uint64_t, MigrPeer> migPeers;
     DWORD lastPlanTick = 0, lastBeatTick = 0;
     uint16_t migSeq = 0;
+    bool loggedPoseTx = false, loggedPoseRx = false, loggedPropTx = false, loggedPropRx = false;
 
     auto reopenSocket = [&](bool asHost) {
         if (ps != INVALID_SOCKET) { closesocket(ps); ps = INVALID_SOCKET; }
@@ -1657,6 +1713,8 @@ DWORD WINAPI NetPoseThread(LPVOID)
         ps = s;
         sockIsHost = asHost;
         migPeers.clear();
+        lanPeers.clear();
+        lastBeatTick = 0;
     };
 
     while (!g_stop) {
@@ -1691,8 +1749,75 @@ DWORD WINAPI NetPoseThread(LPVOID)
         }
         DWORD now = GetTickCount();
 
+        // Send a channel-2 packet to all known LAN/Direct-IP peers (both pose-sending VR clients and beat-only -flat clients).
+        auto sendToLanPeers = [&](const void* data, int len, bool hasSkip, uint64_t skipKey) -> bool {
+            bool any = false;
+            for (const auto& kv : lanPeers) {
+                if (hasSkip && kv.first == skipKey) continue;
+                sendto(ps, (const char*)data, len, 0, (const sockaddr*)&kv.second.addr, sizeof(kv.second.addr));
+                any = true;
+            }
+            for (const auto& kv : migPeers) {
+                if (kv.second.steam || now - kv.second.lastTick > 10000) continue;
+                const uint64_t mk = ((uint64_t)kv.second.addr.sin_addr.s_addr << 16) | (uint64_t)kv.second.addr.sin_port;
+                if ((hasSkip && mk == skipKey) || lanPeers.find(mk) != lanPeers.end()) continue;
+                sendto(ps, (const char*)data, len, 0, (const sockaddr*)&kv.second.addr, sizeof(kv.second.addr));
+                any = true;
+            }
+            return any;
+        };
+
+        auto sendToBridgePose = [&](const void* data, int len) -> bool {
+            if (!bridgeOnline || role.empty() || role == "IDLE") return false;
+            sockaddr_in bdst = {};
+            bdst.sin_family = AF_INET;
+            bdst.sin_port = htons((uint16_t)g_cfg.netBridgePosePort);
+            inet_pton(AF_INET, "127.0.0.1", &bdst.sin_addr);
+            sendto(ps, (const char*)data, len, 0, (const sockaddr*)&bdst, sizeof(bdst));
+            return true;
+        };
+
+        auto dispatchLocalCh2 = [&](const void* data, int len) -> bool {
+            bool any = sendToBridgePose(data, len);
+            if (hostActive) {
+                if (sendToLanPeers(data, len, false, 0)) any = true;
+            } else if (!curSrvIp.empty()) {
+                in_addr ip = {};
+                if (inet_pton(AF_INET, curSrvIp.c_str(), &ip) == 1) {
+                    sockaddr_in dst = {};
+                    dst.sin_family = AF_INET;
+                    dst.sin_port = htons((uint16_t)g_cfg.netPosePort);
+                    dst.sin_addr = ip;
+                    sendto(ps, (const char*)data, len, 0, (const sockaddr*)&dst, sizeof(dst));
+                    any = true;
+                }
+            }
+            return any;
+        };
+
+        auto acceptClientSrc = [&](const sockaddr_in& from, bool fromBridge) -> bool {
+            if (hostActive || fromBridge) return true;
+            in_addr srvIn = {};
+            return !curSrvIp.empty() && inet_pton(AF_INET, curSrvIp.c_str(), &srvIn) == 1 &&
+                   from.sin_addr.s_addr == srvIn.s_addr && ntohs(from.sin_port) == (uint16_t)g_cfg.netPosePort;
+        };
+
+        auto registerLanPeer = [&](uint64_t pKey, const sockaddr_in& from, uint64_t senderId, bool checkRate) -> bool {
+            auto pit = lanPeers.find(pKey);
+            if (pit == lanPeers.end()) {
+                if (lanPeers.size() >= 16) return false;
+                for (const auto& kv : lanPeers) if (kv.second.boundSenderId == senderId) return false;
+                lanPeers.emplace(pKey, LanPosePeer{ from, now, senderId });
+                return true;
+            }
+            if (checkRate && now - pit->second.lastTick < 15) return false;
+            if (pit->second.boundSenderId != senderId) return false;
+            pit->second.lastTick = now;
+            return true;
+        };
+
         if (ps != INVALID_SOCKET) {
-            for (int r = 0; r < 32; ++r) {
+            for (int r = 0; r < 48; ++r) {
                 char rbuf[512];
                 sockaddr_in from = {}; int flen = sizeof(from);
                 int got = recvfrom(ps, rbuf, sizeof(rbuf), 0, (sockaddr*)&from, &flen);
@@ -1766,6 +1891,49 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     continue;
                 }
 
+                if (got == (int)sizeof(VrNetPropPkt) && *(const uint32_t*)rbuf == kVrPropMagic) {
+                    VrNetPropPkt pkt;
+                    memcpy(&pkt, rbuf, sizeof(pkt));
+                    if (!ValidateAndSanitizePropPkt(pkt) || pkt.senderId == myId) continue;
+                    if (!acceptClientSrc(from, fromBridge)) continue;
+                    const uint64_t pKey = ((uint64_t)from.sin_addr.s_addr << 16) | (uint64_t)from.sin_port;
+                    if (hostActive && !fromBridge && !registerLanPeer(pKey, from, pkt.senderId, false)) continue;
+                    memcpy(rbuf, &pkt, sizeof(pkt));
+
+                    {
+                        std::lock_guard<std::mutex> lk(g_propMu);
+                        bool updated = false;
+                        for (auto& ent : g_remoteProps) {
+                            if (ent.curr.senderId == pkt.senderId && ent.curr.propId == pkt.propId) {
+                                ent.prev = ent.curr;
+                                ent.prevTick = ent.currTick;
+                                ent.curr = pkt;
+                                ent.currTick = now;
+                                updated = true;
+                                break;
+                            }
+                        }
+                        if (!updated && g_remoteProps.size() < 64) {
+                            NetRemoteProp ent;
+                            ent.prev = pkt; ent.curr = pkt;
+                            ent.prevTick = now; ent.currTick = now;
+                            g_remoteProps.push_back(ent);
+                        }
+                        ++g_propRxCount;
+                        InterlockedExchange(&g_remotePropCount, (long)g_remoteProps.size());
+                    }
+                    if (!loggedPropRx) {
+                        loggedPropRx = true;
+                        Log("net: prop RX active (%s, sender=%llu id=%08X state=%u)",
+                            fromBridge ? "Steam" : "LAN", (unsigned long long)pkt.senderId, pkt.propId, pkt.state);
+                    }
+                    if (hostActive) {
+                        sendToLanPeers(rbuf, got, !fromBridge, pKey);
+                        if (!fromBridge && role == "HOST") sendToBridgePose(rbuf, got);
+                    }
+                    continue;
+                }
+
                 if (got != (int)sizeof(VrNetPosePkt)) continue;
                 const bool loopOk = (g_allowLoopbackUntil && (int)(g_allowLoopbackUntil - now) > 0);
 
@@ -1774,27 +1942,10 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 if (!ValidateAndSanitizePosePkt(pkt)) continue;
                 if (pkt.senderId == myId && !loopOk) continue;
 
-                if (!hostActive && !fromBridge && !loopOk) {
-                    in_addr srvIn = {};
-                    if (curSrvIp.empty() || inet_pton(AF_INET, curSrvIp.c_str(), &srvIn) != 1 ||
-                        from.sin_addr.s_addr != srvIn.s_addr || ntohs(from.sin_port) != (uint16_t)g_cfg.netPosePort) {
-                        continue;
-                    }
-                }
+                if (!loopOk && !acceptClientSrc(from, fromBridge)) continue;
                 const uint64_t pKey = ((uint64_t)from.sin_addr.s_addr << 16) | (uint64_t)from.sin_port;
                 if (hostActive && !fromBridge && !(loopOk && pkt.senderId == myId)) {
-                    auto pit = lanPeers.find(pKey);
-                    if (pit == lanPeers.end()) {
-                        if (lanPeers.size() >= 16) continue;
-                        bool dupSender = false;
-                        for (const auto& kv : lanPeers) if (kv.second.boundSenderId == pkt.senderId) { dupSender = true; break; }
-                        if (dupSender) continue;
-                        lanPeers.emplace(pKey, LanPosePeer{ from, now, pkt.senderId });
-                    } else {
-                        if (now - pit->second.lastTick < 15) continue;
-                        if (pit->second.boundSenderId != pkt.senderId) continue;
-                        pit->second.lastTick = now;
-                    }
+                    if (!registerLanPeer(pKey, from, pkt.senderId, true)) continue;
                 }
                 memcpy(rbuf, &pkt, sizeof(pkt));
 
@@ -1815,6 +1966,11 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     ++g_poseRxCount;
                     InterlockedExchange(&g_remotePoseCount, (long)g_remotePoses.size());
                 }
+                if (!loggedPoseRx && !loopOk) {
+                    loggedPoseRx = true;
+                    Log("net: pose RX active (%s, sender=%llu flags=0x%02X crouch=%.2f)",
+                        fromBridge ? "Steam" : "LAN", (unsigned long long)pkt.senderId, pkt.flags, pkt.crouchFrac);
+                }
 
                 if (loopOk) {
                     static DWORD lastLoopLog = 0;
@@ -1826,66 +1982,77 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 }
 
                 if (hostActive && !(loopOk && pkt.senderId == myId)) {
-                    for (const auto& kv : lanPeers) {
-                        if (!fromBridge && kv.first == pKey) continue;
-                        sendto(ps, rbuf, got, 0, (const sockaddr*)&kv.second.addr, sizeof(kv.second.addr));
-                    }
-                    if (!fromBridge && bridgeOnline && role == "HOST") {
-                        sockaddr_in bdst = {};
-                        bdst.sin_family = AF_INET;
-                        bdst.sin_port = htons((uint16_t)g_cfg.netBridgePosePort);
-                        inet_pton(AF_INET, "127.0.0.1", &bdst.sin_addr);
-                        sendto(ps, rbuf, got, 0, (const sockaddr*)&bdst, sizeof(bdst));
-                    }
+                    sendToLanPeers(rbuf, got, !fromBridge, pKey);
+                    if (!fromBridge && role == "HOST") sendToBridgePose(rbuf, got);
                 }
             }
 
-            if (now - lastSendTick >= 40) {
+            if (now - lastSendTick >= 16) {
                 lastSendTick = now;
                 VrNetPosePkt sendPkt;
                 bool doSend = false;
-                std::string srvIp;
                 {
                     std::lock_guard<std::mutex> lk(g_poseMu);
                     if (g_localPoseFresh && (now - g_localPoseTick) < 250) {
                         sendPkt = g_localPose;
                         doSend = true;
                     }
-                    srvIp = g_connectedServerIp;
                 }
                 if (doSend) {
                     sendPkt.magic = kVrPoseMagic;
                     sendPkt.version = 1;
                     sendPkt.seq = ++txSeq;
                     sendPkt.senderId = myId;
-                    bool sentAny = false;
-                    if (bridgeOnline && !role.empty() && role != "IDLE") {
-                        sockaddr_in bdst = {};
-                        bdst.sin_family = AF_INET;
-                        bdst.sin_port = htons((uint16_t)g_cfg.netBridgePosePort);
-                        inet_pton(AF_INET, "127.0.0.1", &bdst.sin_addr);
-                        sendto(ps, (const char*)&sendPkt, sizeof(sendPkt), 0, (const sockaddr*)&bdst, sizeof(bdst));
-                        sentAny = true;
-                    }
-                    if (hostActive) {
-                        for (const auto& kv : lanPeers) {
-                            sendto(ps, (const char*)&sendPkt, sizeof(sendPkt), 0, (const sockaddr*)&kv.second.addr, sizeof(kv.second.addr));
-                            sentAny = true;
+                    if (dispatchLocalCh2(&sendPkt, sizeof(sendPkt))) {
+                        {
+                            std::lock_guard<std::mutex> lk(g_poseMu);
+                            ++g_poseTxCount;
                         }
-                    } else if (!srvIp.empty()) {
-                        in_addr ip = {};
-                        if (inet_pton(AF_INET, srvIp.c_str(), &ip) == 1) {
-                            sockaddr_in dst = {};
-                            dst.sin_family = AF_INET;
-                            dst.sin_port = htons((uint16_t)g_cfg.netPosePort);
-                            dst.sin_addr = ip;
-                            sendto(ps, (const char*)&sendPkt, sizeof(sendPkt), 0, (const sockaddr*)&dst, sizeof(dst));
-                            sentAny = true;
+                        if (!loggedPoseTx) {
+                            loggedPoseTx = true;
+                            Log("net: pose TX active (sender=%llu flags=0x%02X)", (unsigned long long)myId, sendPkt.flags);
                         }
                     }
-                    if (sentAny) {
-                        std::lock_guard<std::mutex> lk(g_poseMu);
-                        ++g_poseTxCount;
+                }
+            }
+
+            // Outbound pulled/thrown prop state packets (urgent immediate/repeat for throw/settle/reset, 16 ms throttle for motion)
+            {
+                std::vector<VrNetPropPkt> toSend;
+                {
+                    std::lock_guard<std::mutex> lk(g_propMu);
+                    for (auto it = g_localProps.begin(); it != g_localProps.end(); ) {
+                        LocalPropOut& o = it->second;
+                        bool want = (o.urgentRepeats > 0 && (o.lastSendTick == 0 || now - o.lastSendTick >= 40)) ||
+                                    (o.dirty && (o.lastSendTick == 0 || now - o.lastSendTick >= 16));
+                        if (want) {
+                            o.pkt.magic = kVrPropMagic;
+                            o.pkt.version = 1;
+                            o.pkt.seq = ++propTxSeq;
+                            o.pkt.senderId = myId;
+                            toSend.push_back(o.pkt);
+                            o.lastSendTick = now;
+                            o.dirty = false;
+                            if (o.urgentRepeats > 0) --o.urgentRepeats;
+                        }
+                        if (o.urgentRepeats == 0 && !o.dirty && o.pkt.state == kVrPropReset && now - o.lastSendTick > 1000) {
+                            it = g_localProps.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
+                for (const VrNetPropPkt& pkt : toSend) {
+                    if (dispatchLocalCh2(&pkt, sizeof(pkt))) {
+                        {
+                            std::lock_guard<std::mutex> lk(g_propMu);
+                            ++g_propTxCount;
+                        }
+                        if (!loggedPropTx) {
+                            loggedPropTx = true;
+                            Log("net: prop TX active (sender=%llu id=%08X state=%u)",
+                                (unsigned long long)myId, pkt.propId, pkt.state);
+                        }
                     }
                 }
             }
@@ -1946,7 +2113,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     sendto(ps, (const char*)&mp, sizeof(mp), 0, (const sockaddr*)&bdst, sizeof(bdst));
                 if (leaving) InterlockedIncrement(&g_migLeaveSent);
             }
-            if (!hostActive && now - lastBeatTick >= 1000 && g_migInMatchTick && now - g_migInMatchTick < 3000) {
+            if (!hostActive && (lastBeatTick == 0 || now - lastBeatTick >= 1000) && g_migInMatchTick && now - g_migInMatchTick < 3000) {
                 lastBeatTick = now;
                 VrNetMigrPkt mp = {};
                 mp.magic = kVrMigrMagic;
@@ -1977,14 +2144,28 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 if (now - it->second.lastTick > 10000) it = lanPeers.erase(it);
                 else ++it;
             }
-            std::lock_guard<std::mutex> lk(g_poseMu);
-            for (auto it = g_remotePoses.begin(); it != g_remotePoses.end();) {
-                if (now - it->second.currTick > 2500) it = g_remotePoses.erase(it);
-                else ++it;
+            {
+                std::lock_guard<std::mutex> lk(g_poseMu);
+                for (auto it = g_remotePoses.begin(); it != g_remotePoses.end();) {
+                    if (now - it->second.currTick > 2500) it = g_remotePoses.erase(it);
+                    else ++it;
+                }
+                InterlockedExchange(&g_remotePoseCount, (long)g_remotePoses.size());
             }
-            InterlockedExchange(&g_remotePoseCount, (long)g_remotePoses.size());
+            {
+                std::lock_guard<std::mutex> lk(g_propMu);
+                for (auto it = g_remoteProps.begin(); it != g_remoteProps.end();) {
+                    const uint32_t age = now - it->currTick;
+                    const bool drop = (it->curr.state == kVrPropReset && age > 4000) ||
+                                      (it->curr.state != kVrPropSettled && it->curr.state != kVrPropReset && age > 5000) ||
+                                      (age > 120000);
+                    if (drop) it = g_remoteProps.erase(it);
+                    else ++it;
+                }
+                InterlockedExchange(&g_remotePropCount, (long)g_remoteProps.size());
+            }
         }
-        Sleep(10);
+        Sleep((hostActive || !curSrvIp.empty() || bridgeOnline) ? 4 : 15);
     }
 
     if (ps != INVALID_SOCKET) closesocket(ps);
@@ -2252,6 +2433,7 @@ void NetUiHost()
             return;
         }
     }
+    NetClearRemoteProps();
     MigrForget();   // a client's old plan is void once it hosts
     std::string url;
     {
@@ -2430,6 +2612,7 @@ static bool ConnectServerEntry(const NetServerEntry& srv)
         Log("net: blocked join to %s - missing map file %s.xxx", srv.id.c_str(), srv.map.c_str());
         return false;
     }
+    NetClearRemoteProps();
     if (srv.source == kSrvSteam) {
         const uint64_t lid = srv.lobbyId;
         {
@@ -2631,6 +2814,7 @@ void NetJoinFailed()
 
 void NetUiLeave()
 {
+    NetClearRemoteProps();
     MigrHostLeaving(kMigrNow);   // the host leaves: a random player takes the server over (NetUiStopServer: no)
     MigrForget();
     g_lobbyEntryUntil = 0;
@@ -3098,6 +3282,54 @@ int NetGetRemotePoses(NetRemotePose* out, int maxCount)
 
 int NetRemoteIkSimMode() { return (int)InterlockedCompareExchange(&g_ikSimMode, 0, 0); }
 
+void NetPublishLocalProp(const VrNetPropPkt& pkt, bool important)
+{
+    if (!pkt.propId) return;
+    std::lock_guard<std::mutex> lk(g_propMu);
+    auto& o = g_localProps[pkt.propId];
+    const uint8_t prevState = o.pkt.state;
+    const DWORD lastTick = o.lastSendTick;
+    o.pkt = pkt;
+    o.lastSendTick = lastTick;
+    if (important || prevState != pkt.state) {
+        o.urgentRepeats = important ? 2 : 1;
+        o.dirty = true;
+    } else {
+        o.dirty = true;
+    }
+}
+
+bool NetHasRemoteProps() { return InterlockedCompareExchange(&g_remotePropCount, 0, 0) > 0; }
+
+int NetGetRemoteProps(NetRemoteProp* out, int maxCount)
+{
+    if (!out || maxCount <= 0) return 0;
+    DWORD now = GetTickCount();
+    std::lock_guard<std::mutex> lk(g_propMu);
+    int n = 0;
+    for (const auto& ent : g_remoteProps) {
+        if (now - ent.currTick > 120000) continue;
+        if (n >= maxCount) break;
+        out[n++] = ent;
+    }
+    return n;
+}
+
+void NetClearRemoteProps()
+{
+    {
+        std::lock_guard<std::mutex> lk(g_propMu);
+        g_localProps.clear();
+        g_remoteProps.clear();
+        InterlockedExchange(&g_remotePropCount, 0);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_poseMu);
+        g_remotePoses.clear();
+        InterlockedExchange(&g_remotePoseCount, 0);
+    }
+}
+
 void NetHandleCommand(const char* args)
 {
     while (args && (*args == ' ' || *args == '\t')) args++;
@@ -3187,15 +3419,28 @@ void NetHandleCommand(const char* args)
     }
     if (!_stricmp(args, "ikstatus")) {
         DWORD now = GetTickCount();
-        std::lock_guard<std::mutex> lk(g_poseMu);
-        Log("net: ikstatus senderId=%llu tx=%llu rx=%llu remotes=%d sim=%ld",
-            (unsigned long long)g_myPoseSenderId, (unsigned long long)g_poseTxCount,
-            (unsigned long long)g_poseRxCount, (int)g_remotePoses.size(), g_ikSimMode);
-        for (const auto& kv : g_remotePoses) {
-            const auto& p = kv.second.curr;
-            Log("net:   remote %llu seq=%u age=%lums name=%08X eye=%.2f crouch=%.2f",
-                (unsigned long long)p.senderId, p.seq, now - kv.second.currTick,
-                p.nameHash, p.standEyeM, p.crouchFrac);
+        {
+            std::lock_guard<std::mutex> lk(g_poseMu);
+            Log("net: ikstatus senderId=%llu tx=%llu rx=%llu remotes=%d sim=%ld",
+                (unsigned long long)g_myPoseSenderId, (unsigned long long)g_poseTxCount,
+                (unsigned long long)g_poseRxCount, (int)g_remotePoses.size(), g_ikSimMode);
+            for (const auto& kv : g_remotePoses) {
+                const auto& p = kv.second.curr;
+                Log("net:   remote %llu seq=%u age=%lums name=%08X eye=%.2f crouch=%.2f",
+                    (unsigned long long)p.senderId, p.seq, now - kv.second.currTick,
+                    p.nameHash, p.standEyeM, p.crouchFrac);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_propMu);
+            Log("net: propstatus propTx=%llu propRx=%llu localProps=%d remoteProps=%d",
+                (unsigned long long)g_propTxCount, (unsigned long long)g_propRxCount,
+                (int)g_localProps.size(), (int)g_remoteProps.size());
+            for (const auto& rp : g_remoteProps) {
+                const auto& c = rp.curr;
+                Log("net:   prop id=%08X cls=%08X state=%u age=%lums pos=(%.0f %.0f %.0f)",
+                    c.propId, c.classHash, c.state, now - rp.currTick, c.pos[0], c.pos[1], c.pos[2]);
+            }
         }
         return;
     }
@@ -3270,6 +3515,7 @@ void NetHandleCommand(const char* args)
         while (*addrRaw == ' ') addrRaw++;
         std::string h, addr; int pt = 0;
         if (NormalizeServerAddr(addrRaw, g_cfg.netGamePort, h, pt, addr)) {
+            NetClearRemoteProps();
             MigrHostLeaving(kMigrNow);
             MigrForget();
             NetSetTcpDriver(true);
@@ -3359,4 +3605,348 @@ void NetHandleCommand(const char* args)
         return;
     }
     Log("net: unknown mp command '%s'", args);
+}
+
+namespace {
+
+bool TuneReadU32(uintptr_t addr, uint32_t& out)
+{
+    __try {
+        out = *(const uint32_t*)addr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TuneWriteU32(uintptr_t addr, uint32_t val)
+{
+    __try {
+        *(uint32_t*)addr = val;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TuneReadI32(uintptr_t addr, int& out)
+{
+    __try {
+        out = *(const int*)addr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TuneWriteI32(uintptr_t addr, int val)
+{
+    __try {
+        *(int*)addr = val;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TuneReadF32(uintptr_t addr, float& out)
+{
+    __try {
+        out = *(const float*)addr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TuneWriteF32(uintptr_t addr, float val)
+{
+    __try {
+        *(float*)addr = val;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ReadGWorldTuneState(uintptr_t& outNetDrv, uintptr_t& outSrvConn,
+                         uintptr_t& outCliData, int& outCliNum,
+                         uintptr_t& outActorsData, int& outActorsNum,
+                         uintptr_t& outWorldInfo, int& outNetMode)
+{
+    outNetDrv = outSrvConn = outCliData = outActorsData = outWorldInfo = 0;
+    outCliNum = outActorsNum = 0;
+    outNetMode = -1;
+    __try {
+        const uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+        if (!base) return false;
+        auto nt = (const IMAGE_NT_HEADERS*)(base + ((const IMAGE_DOS_HEADER*)base)->e_lfanew);
+        if (nt->FileHeader.TimeDateStamp != kExpectedTimestamp) return false;
+        const uintptr_t gw = *(const uintptr_t*)(base + kRvaGWorld);
+        if (gw < 0x10000u) return false;
+        const uintptr_t netDrv = *(const uintptr_t*)(gw + 0xBCu);
+        if (netDrv >= 0x10000u) {
+            outNetDrv = netDrv;
+            outSrvConn = *(const uintptr_t*)(netDrv + 0x3Cu);
+            outCliData = *(const uintptr_t*)(netDrv + 0x30u);
+            outCliNum = *(const int*)(netDrv + 0x34u);
+        }
+        const uintptr_t level = *(const uintptr_t*)(gw + 0x40u);
+        if (level >= 0x10000u) {
+            outActorsData = *(const uintptr_t*)(level + 0x28u);
+            outActorsNum = *(const int*)(level + 0x2Cu);
+            if (outActorsData >= 0x10000u && outActorsNum > 0) {
+                const uintptr_t wi = *(const uintptr_t*)outActorsData;
+                if (wi >= 0x10000u) {
+                    outWorldInfo = wi;
+                    const uint8_t nm = *(const uint8_t*)(wi + 0x39Cu);
+                    if (nm <= 3u) outNetMode = (int)nm;
+                }
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+}  // namespace
+
+void NetTuneEngineRates(bool includeCdos)
+{
+    if (!EngineReady()) return;
+
+    static uintptr_t s_lastNetDrv = 0;
+    static DWORD s_lastCheck = 0;
+    static bool s_cdoDone = false;
+
+    uintptr_t netDrv = 0, srvConn = 0, cliData = 0, actorsData = 0, worldInfo = 0;
+    int cliNum = 0, actorsNum = 0, nm = -1;
+    ReadGWorldTuneState(netDrv, srvConn, cliData, cliNum, actorsData, actorsNum, worldInfo, nm);
+
+    const DWORD now = GetTickCount();
+    const bool wantCdo = includeCdos || !s_cdoDone;
+    if (!wantCdo && netDrv == s_lastNetDrv && now - s_lastCheck < 1000u) return;
+    s_lastCheck = now;
+    const bool newDrv = (netDrv && netDrv != s_lastNetDrv);
+    s_lastNetDrv = netDrv;
+
+    constexpr int   kWantNetSpeed         = 100000;
+    constexpr int   kWantServerTick       = 120;
+    constexpr int   kWantTotalBw          = 500000;
+    constexpr int   kWantMinDynBw         = 50000;
+    constexpr float kWantPlayerNetFreq    = 100.0f;
+    constexpr float kWantPlayerMinNetFreq = 60.0f;
+    constexpr float kWantAiNetFreq        = 60.0f;
+    constexpr float kWantAiMinNetFreq     = 30.0f;
+
+    static bool s_offInit = false;
+    static int oCurNetSpeed = 0x30, oCfgInetSpeed = 0x34, oCfgLanSpeed = 0x38;
+    static int oPcPlayer = -1, oWiGame = -1;
+    static int oTotalBw = -1, oMaxDynBw = -1, oMinDynBw = -1;
+    static int oNetFreq = -1, oMinNetFreq = -1, oPawnPri = -1;
+    static int oLanTick = -1;
+    static int oNetMaxClient = 0x68, oNetMaxInet = 0x6C, oNetSrvTick = 0x70, oClampTick = 0x74;
+    static uint32_t mClampTick = 1u;
+    static uintptr_t clsNetDrv = 0, clsPlayer = 0, clsPawn = 0;
+    if (!s_offInit) {
+        s_offInit = true;
+        int o = -1;
+        if ((o = PropOffset("Engine.Player.CurrentNetSpeed")) >= 0) oCurNetSpeed = o;
+        if ((o = PropOffset("Engine.Player.ConfiguredInternetSpeed")) >= 0) oCfgInetSpeed = o;
+        if ((o = PropOffset("Engine.Player.ConfiguredLanSpeed")) >= 0) oCfgLanSpeed = o;
+        oPcPlayer = PropOffset("Engine.PlayerController.Player");
+        oWiGame = PropOffset("Engine.WorldInfo.Game");
+        oTotalBw = PropOffset("Engine.GameInfo.TotalNetBandwidth");
+        oMaxDynBw = PropOffset("Engine.GameInfo.MaxDynamicBandwidth");
+        oMinDynBw = PropOffset("Engine.GameInfo.MinDynamicBandwidth");
+        oNetFreq = PropOffset("Engine.Actor.NetUpdateFrequency");
+        oMinNetFreq = PropOffset("Engine.Actor.MinNetUpdateFrequency");
+        oPawnPri = PropOffset("Engine.Pawn.PlayerReplicationInfo");
+        oLanTick = PropOffset("IpDrv.TcpNetDriver.LanServerMaxTickRate");
+        if ((o = PropOffset("Engine.NetDriver.MaxClientRate")) >= 0) oNetMaxClient = o;
+        if ((o = PropOffset("Engine.NetDriver.MaxInternetClientRate")) >= 0) oNetMaxInet = o;
+        if ((o = PropOffset("Engine.NetDriver.NetServerMaxTickRate")) >= 0) oNetSrvTick = o;
+        uint32_t m = 0;
+        if ((o = PropOffset("Engine.NetDriver.bClampListenServerTickRate", &m)) >= 0 && m) {
+            oClampTick = o;
+            mClampTick = m;
+        }
+        uintptr_t cc = FindObject("Class");
+        clsNetDrv = cc ? FindObject("Engine.NetDriver", cc) : FindObject("Engine.NetDriver");
+        clsPlayer = cc ? FindObject("Engine.Player", cc) : FindObject("Engine.Player");
+        clsPawn   = cc ? FindObject("Engine.Pawn", cc) : FindObject("Engine.Pawn");
+    }
+
+    int oldDrvTick = 0, newDrvTick = 0;
+    int oldMaxRate = 0, newMaxRate = 0;
+    int oldInetRate = 0, newInetRate = 0;
+    int clampVal = -1, dynBwVal = 0;
+    int connsTuned = 0, pawnsTuned = 0;
+    bool anyChanged = false;
+
+    auto tuneNetDriver = [&](uintptr_t drv) {
+        if (!drv || !IsLiveObject(drv)) return;
+        int cur = 0;
+        if (TuneReadI32(drv + oNetMaxClient, cur)) {
+            if (!oldMaxRate) oldMaxRate = cur;
+            if (cur < kWantNetSpeed && TuneWriteI32(drv + oNetMaxClient, kWantNetSpeed)) {
+                cur = kWantNetSpeed;
+                anyChanged = true;
+            }
+            newMaxRate = cur;
+        }
+        if (TuneReadI32(drv + oNetMaxInet, cur)) {
+            if (!oldInetRate) oldInetRate = cur;
+            if (cur < kWantNetSpeed && TuneWriteI32(drv + oNetMaxInet, kWantNetSpeed)) {
+                cur = kWantNetSpeed;
+                anyChanged = true;
+            }
+            newInetRate = cur;
+        }
+        if (TuneReadI32(drv + oNetSrvTick, cur)) {
+            if (!oldDrvTick) oldDrvTick = cur;
+            if (cur < kWantServerTick && TuneWriteI32(drv + oNetSrvTick, kWantServerTick)) {
+                cur = kWantServerTick;
+                anyChanged = true;
+            }
+            newDrvTick = cur;
+        }
+        if (oLanTick >= 0 && TuneReadI32(drv + oLanTick, cur) && cur < kWantServerTick) {
+            if (TuneWriteI32(drv + oLanTick, kWantServerTick)) anyChanged = true;
+        }
+        uint32_t bits = 0;
+        if (mClampTick && TuneReadU32(drv + oClampTick, bits)) {
+            if ((bits & mClampTick) != 0 && TuneWriteU32(drv + oClampTick, bits & ~mClampTick)) {
+                bits &= ~mClampTick;
+                anyChanged = true;
+            }
+            clampVal = (bits & mClampTick) ? 1 : 0;
+        }
+    };
+
+    auto tunePlayerObj = [&](uintptr_t pl) {
+        if (!pl || !IsLiveObject(pl)) return;
+        bool changed = false;
+        int cur = 0;
+        if (TuneReadI32(pl + oCfgInetSpeed, cur) && cur < kWantNetSpeed) {
+            if (TuneWriteI32(pl + oCfgInetSpeed, kWantNetSpeed)) changed = true;
+        }
+        if (TuneReadI32(pl + oCfgLanSpeed, cur) && cur < kWantNetSpeed) {
+            if (TuneWriteI32(pl + oCfgLanSpeed, kWantNetSpeed)) changed = true;
+        }
+        if (TuneReadI32(pl + oCurNetSpeed, cur) && cur > 0 && cur < kWantNetSpeed) {
+            if (TuneWriteI32(pl + oCurNetSpeed, kWantNetSpeed)) changed = true;
+        }
+        if (changed) {
+            ++connsTuned;
+            anyChanged = true;
+        }
+    };
+
+    if (wantCdo) {
+        s_cdoDone = true;
+        int cdoDrv = 0, cdoPl = 0;
+        const uint32_t cnt = ObjCount();
+        std::vector<int8_t> cidKind(0x1000, -1);
+        for (uint32_t base = 0; base < cnt; base += 256) {
+            uintptr_t objs[256];
+            uint16_t cids[256];
+            const uint32_t got = ObjRun(base, 256, objs, cids);
+            for (uint32_t k = 0; k < got; ++k) {
+                const uintptr_t o = objs[k];
+                if (!o || !IsLiveObject(o)) continue;
+                int kind = 0;
+                const uint16_t cid = cids[k];
+                if (cid < 0x1000) {
+                    if (cidKind[cid] < 0) {
+                        if (clsNetDrv && IsA(o, clsNetDrv)) cidKind[cid] = 1;
+                        else if (clsPlayer && IsA(o, clsPlayer)) cidKind[cid] = 2;
+                        else cidKind[cid] = 0;
+                    }
+                    kind = cidKind[cid];
+                } else {
+                    if (clsNetDrv && IsA(o, clsNetDrv)) kind = 1;
+                    else if (clsPlayer && IsA(o, clsPlayer)) kind = 2;
+                }
+                if (kind == 1) { tuneNetDriver(o); ++cdoDrv; }
+                else if (kind == 2) { tunePlayerObj(o); ++cdoPl; }
+            }
+        }
+        Log("net: CDO high-rate init (drivers=%d players=%d tick=%d rate=%d)",
+            cdoDrv, cdoPl, kWantServerTick, kWantNetSpeed);
+    }
+
+    if (nm < 2 && !netDrv) return;
+
+    if (netDrv && IsLiveObject(netDrv)) {
+        tuneNetDriver(netDrv);
+        if (srvConn) tunePlayerObj(srvConn);
+        if (cliData >= 0x10000u && cliNum > 0 && cliNum <= 32) {
+            for (int i = 0; i < cliNum; ++i) {
+                uint32_t c = 0;
+                if (TuneReadU32(cliData + (uintptr_t)i * 4u, c) && c >= 0x10000u)
+                    tunePlayerObj((uintptr_t)c);
+            }
+        }
+    }
+    const uintptr_t pc = (uintptr_t)GamePlayerController();
+    if (pc && oPcPlayer >= 0 && IsLiveObject(pc)) {
+        const uintptr_t lp = ReadU32(pc + oPcPlayer);
+        if (lp) tunePlayerObj(lp);
+    }
+
+    if (nm == 2 && worldInfo && IsLiveObject(worldInfo)) {
+        const uintptr_t game = (oWiGame >= 0) ? ReadU32(worldInfo + oWiGame) : 0;
+        if (game && IsLiveObject(game)) {
+            int bw = 0;
+            if (oTotalBw >= 0 && TuneReadI32(game + oTotalBw, bw) && bw < kWantTotalBw) {
+                if (TuneWriteI32(game + oTotalBw, kWantTotalBw)) anyChanged = true;
+            }
+            if (oMaxDynBw >= 0 && TuneReadI32(game + oMaxDynBw, bw)) {
+                if (bw < kWantNetSpeed && TuneWriteI32(game + oMaxDynBw, kWantNetSpeed)) {
+                    bw = kWantNetSpeed;
+                    anyChanged = true;
+                }
+                dynBwVal = bw;
+            }
+            if (oMinDynBw >= 0 && TuneReadI32(game + oMinDynBw, bw) && bw < kWantMinDynBw) {
+                if (TuneWriteI32(game + oMinDynBw, kWantMinDynBw)) anyChanged = true;
+            }
+        }
+        if (clsPawn && oNetFreq >= 0 && actorsData >= 0x10000u && actorsNum > 0) {
+            const int lim = std::min(actorsNum, 16384);
+            for (int i = 0; i < lim; ++i) {
+                uint32_t av = 0;
+                if (!TuneReadU32(actorsData + (uintptr_t)i * 4u, av) || av < 0x10000u) continue;
+                const uintptr_t a = (uintptr_t)av;
+                if (!IsLiveObject(a) || !IsA(a, clsPawn)) continue;
+                bool isPlayer = (oPawnPri >= 0 && ReadU32(a + oPawnPri) != 0);
+                if (!isPlayer) {
+                    char nmBuf[96] = "";
+                    if (ObjName(a, nmBuf, sizeof nmBuf) && strstr(nmBuf, "Player")) isPlayer = true;
+                }
+                const float wantFreq = isPlayer ? kWantPlayerNetFreq : kWantAiNetFreq;
+                const float wantMin  = isPlayer ? kWantPlayerMinNetFreq : kWantAiMinNetFreq;
+                bool pChanged = false;
+                float fv = 0.0f;
+                if (TuneReadF32(a + oNetFreq, fv) && fv < wantFreq) {
+                    if (TuneWriteF32(a + oNetFreq, wantFreq)) pChanged = true;
+                }
+                if (oMinNetFreq >= 0 && TuneReadF32(a + oMinNetFreq, fv) && fv < wantMin) {
+                    if (TuneWriteF32(a + oMinNetFreq, wantMin)) pChanged = true;
+                }
+                if (pChanged) {
+                    ++pawnsTuned;
+                    anyChanged = true;
+                }
+            }
+        }
+    }
+
+    if (anyChanged || newDrv) {
+        Log("net: high-rate tuning (drvTick %d->%d maxRate %d->%d inet %d->%d clamp=%d dynBW=%d conns=%d pawns=%d)",
+            oldDrvTick, newDrvTick, oldMaxRate, newMaxRate, oldInetRate, newInetRate,
+            clampVal, dynBwVal, connsTuned, pawnsTuned);
+    }
 }

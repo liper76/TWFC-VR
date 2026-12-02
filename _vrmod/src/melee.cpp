@@ -268,11 +268,17 @@ bool IsFriendly(void* player, void* other)
 {
     int myTeam = EnginePawnTeamId((uintptr_t)player);
     int otTeam = EnginePawnTeamId((uintptr_t)other);
-    if (myTeam >= 0 && otTeam >= 0 && myTeam == otTeam) return true;
-    // Fallback name check for campaign squad AI if team info isn't replicated yet
+    if (myTeam >= 0 && otTeam >= 0) return myTeam == otTeam;
     const wchar_t* nm = nullptr;
     __try { nm = NameOf(*(unsigned*)((uint8_t*)other + 4)); } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    if (nm && (wcsstr(nm, L"Player") || wcsstr(nm, L"Friendly") || wcsstr(nm, L"Ally"))) return true;
+    if (nm && wcsstr(nm, L"Player")) {
+        // In PvP Free-For-All / Deathmatch, all other players have no team (-1) and are hostile.
+        if (EngineIsMultiplayer((uintptr_t)player) && EngineIsPvpFreeForAll((uintptr_t)player))
+            return false;
+        // In Co-op / Escalation / Campaign or before TeamInfo replicates, players default to allies.
+        return true;
+    }
+    if (nm && (wcsstr(nm, L"Friendly") || wcsstr(nm, L"Ally"))) return true;
     return false;
 }
 
@@ -308,6 +314,8 @@ void ListPawns(void* player)
 {
     g_pawnCount = 0;
     g_destructCount = 0;
+    static uintptr_t s_pawnCls = 0;
+    if (!s_pawnCls && EngineReady()) s_pawnCls = FindObject("Engine.Pawn");
     __try {
         uint8_t* world = *(uint8_t**)kGWorld;
         uint8_t** levels = world ? *(uint8_t***)(world + kWorldLevels) : nullptr;
@@ -322,7 +330,8 @@ void ListPawns(void* player)
                 if (!a || a == player) continue;
                 const wchar_t* name = NameOf(*(unsigned*)(a + 4));
                 if (!name) continue;
-                if (!wcsncmp(name, L"Tn", 2) && wcsstr(name, L"Pawn") && !wcsstr(name, L"Player")) {
+                if ((!wcsncmp(name, L"Tn", 2) && wcsstr(name, L"Pawn")) ||
+                    (s_pawnCls && IsLiveObject((uintptr_t)a) && IsA((uintptr_t)a, s_pawnCls))) {
                     if (g_pawnCount < 128) g_pawns[g_pawnCount++] = a;
                 } else if (g_destructCount < 128 && IsBreakableActor((uintptr_t)a, name)) {
                     g_destructs[g_destructCount++] = a;
@@ -342,15 +351,14 @@ bool Touches(const float* p, const Vec3f& at, float radius, float halfHeight)
 }
 
 // Apply physical melee damage directly via WFC's verified native EngineTakeDamage.
-// Returns true if the target took real HP reduction (so we don't need to trigger the scripted lunge fallback).
+// Returns true if the target took real HP/shield reduction (so we don't need to trigger the scripted lunge fallback).
 bool ApplyPhysicalMeleeHit(void* player, uint8_t* target, const float hitPos[3], const float swingDir[3], float damage, int hand)
 {
     if (!EngineReady() || EngineIsNetworkClient((uintptr_t)player)) return false;
     void* pc = GamePlayerController();
     if (!pc) return false;
-    float hpBefore = 0.0f;
-    __try { hpBefore = *(float*)(target + kPawnHealth); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-    if (hpBefore <= 0.0f) return false;
+    float hpBefore = 0.0f, shBefore = 0.0f;
+    if (!EngineReadPawnHealth((uintptr_t)target, hpBefore, &shBefore) || hpBefore <= 0.0f) return false;
 
     // Horizontal-away + upward momentum (matches TFOC/WFC vanilla melee feel, never driving enemy into floor)
     float dir[3] = { swingDir[0], swingDir[1], 0.0f };
@@ -383,17 +391,17 @@ bool ApplyPhysicalMeleeHit(void* player, uint8_t* target, const float hitPos[3],
     }
 
     bool ok = EngineTakeDamage((uintptr_t)target, (uintptr_t)pc, (uintptr_t)player, hcomp, hitPos, mom, damage, dtCls);
-    float hpAfter = hpBefore;
-    __try { hpAfter = *(float*)(target + kPawnHealth); } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    const bool dealt = ok && (hpAfter < hpBefore - 0.5f || !IsLiveObject((uintptr_t)target));
+    float hpAfter = hpBefore, shAfter = shBefore;
+    if (IsLiveObject((uintptr_t)target)) EngineReadPawnHealth((uintptr_t)target, hpAfter, &shAfter);
+    const bool dealt = ok && (hpAfter < hpBefore - 0.5f || shAfter < shBefore - 0.5f || !IsLiveObject((uintptr_t)target));
     if (dealt) {
         VRHaptic(hand >= 0 ? hand : 1, 0.72f, 0.055f);
         VRHapticHit();
-        Log("melee: physical EngineTakeDamage on %08X: HP %.0f -> %.0f (dmg=%.0f, hand=%d)",
-            (unsigned)(uintptr_t)target, hpBefore, hpAfter, damage, hand);
+        Log("melee: physical EngineTakeDamage on %08X: HP %.0f -> %.0f (sh %.0f -> %.0f, dmg=%.0f, hand=%d)",
+            (unsigned)(uintptr_t)target, hpBefore, hpAfter, shBefore, shAfter, damage, hand);
     } else {
-        Log("melee: native TakeDamage no HP drop on %08X (ok=%d hp=%.0f -> %.0f), using scripted strike fallback",
-            (unsigned)(uintptr_t)target, ok ? 1 : 0, hpBefore, hpAfter);
+        Log("melee: native TakeDamage no HP/shield drop on %08X (ok=%d hp=%.0f -> %.0f sh=%.0f -> %.0f), using scripted strike fallback",
+            (unsigned)(uintptr_t)target, ok ? 1 : 0, hpBefore, hpAfter, shBefore, shAfter);
     }
     return dealt;
 }
@@ -427,8 +435,11 @@ bool MeleeContact(int hand, bool swinging, DWORD now)
             if (!ReadActorLocation(g_pawns[i], at)) continue;
             float dx = at.x - pos[0], dy = at.y - pos[1], dz = at.z - pos[2];
             int team = EnginePawnTeamId((uintptr_t)g_pawns[i]);
-            Log("melee debug: %p %ls health %.0f team %d dist %.0f", g_pawns[i], nm ? nm : L"?",
-                *(float*)(g_pawns[i] + kPawnHealth), team, sqrtf(dx * dx + dy * dy + dz * dz));
+            float hp = 0.0f, sh = 0.0f;
+            EngineReadPawnHealth((uintptr_t)g_pawns[i], hp, &sh);
+            Log("melee debug: %p %ls health %.0f shield %.0f team %d friendly %d dist %.0f",
+                g_pawns[i], nm ? nm : L"?", hp, sh, team, IsFriendly(player, g_pawns[i]) ? 1 : 0,
+                sqrtf(dx * dx + dy * dy + dz * dz));
         }
     } else if (dbg == 2 && g_debugActor) {
         __try {
@@ -471,8 +482,7 @@ bool MeleeContact(int hand, bool swinging, DWORD now)
         if (IsFriendly(player, a) || OnCooldown((uintptr_t)a, now)) continue;
         Vec3f at;
         float health = 0;
-        __try { health = *(float*)(a + kPawnHealth); } __except (EXCEPTION_EXECUTE_HANDLER) { continue; }
-        if (health <= 0 || !ReadActorLocation(a, at)) continue;
+        if (!EngineReadPawnHealth((uintptr_t)a, health) || health <= 0 || !ReadActorLocation(a, at)) continue;
 
         bool nearHand = Touches(pos, at, radius + reach, halfHeight);
         float hitPt[3] = { at.x, at.y, at.z };
@@ -592,9 +602,8 @@ void MeleeDebugTest(float damage)
         uint8_t* a = g_pawns[i];
         if (IsFriendly(player, a)) continue;
         float hp = 0.0f;
-        __try { hp = *(float*)(a + kPawnHealth); } __except (EXCEPTION_EXECUTE_HANDLER) { continue; }
         Vec3f at = {};
-        if (hp <= 0.0f || !ReadActorLocation(a, at)) continue;
+        if (!EngineReadPawnHealth((uintptr_t)a, hp) || hp <= 0.0f || !ReadActorLocation(a, at)) continue;
         float dx = at.x - me.x, dy = at.y - me.y, dz = at.z - me.z;
         float d = sqrtf(dx * dx + dy * dy + dz * dz);
         if (d < bestD) { bestD = d; best = a; bestAt = at; }
@@ -631,5 +640,5 @@ void MeleeDebugTarget(void** target, float* health)
 {
     *target = g_target;
     *health = 0;
-    if (g_target) __try { *health = *(float*)((uint8_t*)g_target + kPawnHealth); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    if (g_target) EngineReadPawnHealth((uintptr_t)g_target, *health);
 }

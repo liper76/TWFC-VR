@@ -11,6 +11,7 @@
 //     snaps via EngineTakeDamage and catches the newly spawned PhysX debris chunk in a 500 ms window.
 #include "common.h"
 #include "vrmath.h"
+#include "net.h"
 #include <math.h>
 #include <string.h>
 #include <algorithm>
@@ -72,7 +73,7 @@ struct PickupProp {
     float stationarySec = 0.0f;
     Vec3f pos = {}, vel = {}, angVel = {};
     int rot[3] = {}, savedRate[3] = {};
-    DWORD stateAt = 0, retryAt = 0;
+    DWORD stateAt = 0, retryAt = 0, lastNetPub = 0;
 };
 constexpr int kMaxPickupProps = 12;
 PickupProp g_pickupProps[kMaxPickupProps];
@@ -119,6 +120,7 @@ struct HandPropGrab {
     Vec3f halfExt = { 20, 20, 20 };
     Vec3f boundsOff = {};
     Vec3f ripAnchor = {}, ripHitPos = {};
+    Vec3f netHome = {};
     DWORD grabAt = 0, ripBuzzAt = 0, ripCatchUntil = 0;
     uintptr_t ripPreExisting[48] = {};
     int ripPreN = 0;
@@ -130,9 +132,9 @@ struct ThrownObj {
     uintptr_t rbComp = 0;
     bool isRagdoll = false;
     uint32_t boneFN = 0;
-    Vec3f prevPos = {}, lastVel = {}, halfExt = { 20, 20, 20 };
+    Vec3f home = {}, prevPos = {}, lastVel = {}, halfExt = { 20, 20, 20 };
     float launchSpd = 0.0f;
-    DWORD at = 0;
+    DWORD at = 0, stillSince = 0;
 };
 constexpr int kMaxThrown = 8;
 ThrownObj g_thrown[kMaxThrown];
@@ -469,12 +471,62 @@ PickupProp* FindPickupProp(uintptr_t actor)
     return nullptr;
 }
 
+static uint32_t Fnv1aAscii(const char* s)
+{
+    uint32_t h = 2166136261u;
+    if (!s) return h;
+    for (const unsigned char* p = (const unsigned char*)s; *p; ++p) {
+        h ^= (uint32_t)tolower(*p);
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void ComputePropIds(uintptr_t actor, uint32_t& outPropId, uint32_t& outClassHash)
+{
+    outPropId = 0;
+    outClassHash = 0;
+    if (!actor || !IsLiveObject(actor)) return;
+    char an[160] = "", cn[128] = "";
+    if (!ObjName(actor, an, sizeof an)) return;
+    uintptr_t cls = ObjClass(actor);
+    if (cls) ObjName(cls, cn, sizeof cn);
+    outClassHash = Fnv1aAscii(cn);
+    outPropId = (Fnv1aAscii(an) ^ (outClassHash * 16777619u)) | 1u;
+}
+
+static void PublishPropState(uintptr_t actor, uint8_t state, const Vec3f& home, const Vec3f& pos,
+                             const Vec3f& vel, const int* rotOpt, uint8_t flags, bool important)
+{
+    if (!EngineReady() || !actor || !EngineIsMultiplayer(actor)) return;
+    uint32_t pid = 0, chash = 0;
+    ComputePropIds(actor, pid, chash);
+    if (!pid) return;
+    VrNetPropPkt pkt = {};
+    pkt.magic = kVrPropMagic;
+    pkt.version = 1;
+    pkt.state = state;
+    pkt.propId = pid;
+    pkt.classHash = chash;
+    pkt.home[0] = home.x; pkt.home[1] = home.y; pkt.home[2] = home.z;
+    pkt.pos[0] = pos.x; pkt.pos[1] = pos.y; pkt.pos[2] = pos.z;
+    pkt.vel[0] = vel.x; pkt.vel[1] = vel.y; pkt.vel[2] = vel.z;
+    int rotTmp[3] = {};
+    const int* rp = rotOpt;
+    if (!rp) { ReadMem(actor + kActorRotation, rotTmp, 12); rp = rotTmp; }
+    for (int k = 0; k < 3; ++k) pkt.rot[k] = (int16_t)(rp[k] & 0xFFFF);
+    pkt.flags = flags;
+    NetPublishLocalProp(pkt, important);
+}
+
 void ReleasePickupProp(PickupProp& pp, bool moveHome)
 {
     if (pp.actor && SameActor(pp.actor, pp.cls, pp.name0)) {
         if (pp.hasSavedRate)
             WriteProcessMemory(GetCurrentProcess(), (LPVOID)(pp.actor + kActorRotationRate), pp.savedRate, 12, nullptr);
         if (moveHome && pp.factory) MoveActor((uint8_t*)pp.actor, pp.home, true);
+        PublishPropState(pp.actor, kVrPropReset, pp.home, pp.factory ? pp.home : pp.pos, {}, pp.rot,
+                         pp.factory ? kVrPropFactory : 0, true);
     }
     pp = {};
 }
@@ -546,13 +598,16 @@ void ScanPhysNear(uintptr_t pawn, float ws, bool log)
             uintptr_t rbComp = 0;
             if (strstr(cn, "Pawn")) {
                 float hp = 0.0f;
-                ReadMem(a + kPawnHealth, &hp, 4);
+                EngineReadPawnHealth(a, hp);
                 if (hp <= 0.0f) {
                     rbComp = FindActorRBComp(a);
                     if (rbComp) kind = kPhysRagdoll;
                 } else {
                     int ot = EnginePawnTeamId(a);
-                    if (myTeam < 0 || ot < 0 || ot != myTeam) kind = kPhysEnemy;
+                    bool friendly = false;
+                    if (myTeam >= 0 && ot >= 0) friendly = (myTeam == ot);
+                    else if (strstr(cn, "Player")) friendly = !(EngineIsMultiplayer(pawn) && EngineIsPvpFreeForAll(pawn));
+                    if (!friendly) kind = kPhysEnemy;
                 }
             } else if (strstr(cn, "KActor") || strstr(cn, "SpawnedChunk") || strstr(cn, "FracturedStaticMeshPart") ||
                        strstr(cn, "TnThrowable") || strstr(cn, "RigidBody") || strstr(cn, "RB_") || strstr(cn, "KAsset")) {
@@ -651,7 +706,11 @@ void PromoteFlightToPickupProp(const Flight& f, uint8_t* pawn, DWORD now)
     pp.angVel = { 0.0f, 0.0f, 0.0f };
     pp.stateAt = now;
     pp.retryAt = now;
+    pp.lastNetPub = now;
+    WriteProcessMemory(GetCurrentProcess(), (LPVOID)(pp.actor + kActorRotation), pp.rot, 12, nullptr);
     MoveActor(f.actor, pp.pos, true);
+    PublishPropState(pp.actor, pp.held ? kVrPropHeld : kVrPropThrown, pp.home, pp.pos, pp.vel, pp.rot,
+                     (pp.factory ? kVrPropFactory : 0) | kVrPropZeroRotRate, true);
     (void)pawn;
     Log("pull: full HP/ammo -> pickup %08X became physical prop (%s in hand %d)",
         (unsigned)pp.actor, pp.held ? "held" : "dropping", pp.hand);
@@ -702,7 +761,14 @@ void UpdatePickupProps(uint8_t* pawn, float dt, DWORD now)
             ReleasePickupProp(pp, true);
             continue;
         }
-        if (pp.frozen) continue;
+        if (pp.frozen) {
+            if (now - pp.lastNetPub >= 2500) {
+                pp.lastNetPub = now;
+                PublishPropState(pp.actor, kVrPropSettled, pp.home, pp.pos, {}, pp.rot,
+                                 (pp.factory ? kVrPropFactory : 0) | kVrPropZeroRotRate, false);
+            }
+            continue;
+        }
         const float propR = fminf(fmaxf(pp.halfExt.z, 12.0f), 42.0f);
 
         if (pp.held) {
@@ -711,7 +777,9 @@ void UpdatePickupProps(uint8_t* pawn, float dt, DWORD now)
                 ComputeThrowVel(pp.hand, pp.vel, pp.angVel);
                 float aSp = sqrtf(pp.angVel.x * pp.angVel.x + pp.angVel.y * pp.angVel.y + pp.angVel.z * pp.angVel.z);
                 if (aSp > 3.5f) { float s = 3.5f / aSp; pp.angVel = { pp.angVel.x * s, pp.angVel.y * s, pp.angVel.z * s }; }
-                pp.bounces = 0; pp.stateAt = now;
+                pp.bounces = 0; pp.stateAt = now; pp.lastNetPub = now;
+                PublishPropState(pp.actor, kVrPropThrown, pp.home, pp.pos, pp.vel, pp.rot,
+                                 (pp.factory ? kVrPropFactory : 0) | kVrPropZeroRotRate, true);
                 VRHaptic(pp.hand, 0.28f, 0.035f);
                 VRSound(kSndThrow);
                 Log("pull: threw physical pickup %08X (vel %.0f %.0f %.0f)", (unsigned)pp.actor, pp.vel.x, pp.vel.y, pp.vel.z);
@@ -729,6 +797,8 @@ void UpdatePickupProps(uint8_t* pawn, float dt, DWORD now)
                 }
                 pp.pos = palm;
                 MoveActor((uint8_t*)pp.actor, pp.pos, true);
+                PublishPropState(pp.actor, kVrPropHeld, pp.home, pp.pos, {}, pp.rot,
+                                 (pp.factory ? kVrPropFactory : 0) | kVrPropZeroRotRate, false);
                 if (now - pp.retryAt >= 1200) {
                     Vec3f to = {};
                     if (ReadActorLocation(pawn, to)) {
@@ -820,14 +890,19 @@ void UpdatePickupProps(uint8_t* pawn, float dt, DWORD now)
             pp.rot[1] = (pp.rot[1] + (int)(pp.angVel.z * dt * r2u)) & 0xFFFF;
             pp.rot[2] = (pp.rot[2] + (int)(pp.angVel.x * dt * r2u)) & 0xFFFF;
         }
-        MoveActor((uint8_t*)pp.actor, pp.pos, true);
         WriteProcessMemory(GetCurrentProcess(), (LPVOID)(pp.actor + kActorRotation), pp.rot, 12, nullptr);
+        MoveActor((uint8_t*)pp.actor, pp.pos, true);
 
         if (pp.grounded && linSpd < 18.0f) {
             pp.stationarySec += dt;
             if (pp.stationarySec >= 1.25f) {
-                pp.frozen = true; pp.vel = {}; pp.angVel = {};
+                pp.frozen = true; pp.vel = {}; pp.angVel = {}; pp.lastNetPub = now;
+                PublishPropState(pp.actor, kVrPropSettled, pp.home, pp.pos, {}, pp.rot,
+                                 (pp.factory ? kVrPropFactory : 0) | kVrPropZeroRotRate, true);
                 Log("pull: physical pickup %08X settled on floor at %.0f %.0f %.0f", (unsigned)pp.actor, pp.pos.x, pp.pos.y, pp.pos.z);
+            } else {
+                PublishPropState(pp.actor, kVrPropThrown, pp.home, pp.pos, pp.vel, pp.rot,
+                                 (pp.factory ? kVrPropFactory : 0) | kVrPropZeroRotRate, false);
             }
         } else {
             pp.stationarySec = 0.0f;
@@ -838,13 +913,18 @@ void UpdatePickupProps(uint8_t* pawn, float dt, DWORD now)
                 if (!pp.grounded && WorldHandSweep((uintptr_t)pawn, sa, sb, propR * 0.55f, sp, sn, &st, &sA) && sA != pp.actor && sA != (uintptr_t)pawn && sn[2] > 0.55f) {
                     pp.pos.z = sp[2] + propR + 1.5f - pp.drawn.z;
                     pp.rot[0] = 0; pp.rot[2] = 0;
-                    MoveActor((uint8_t*)pp.actor, pp.pos, true);
                     WriteProcessMemory(GetCurrentProcess(), (LPVOID)(pp.actor + kActorRotation), pp.rot, 12, nullptr);
-                    pp.grounded = true; pp.frozen = true; pp.vel = {}; pp.angVel = {};
+                    MoveActor((uint8_t*)pp.actor, pp.pos, true);
+                    pp.grounded = true; pp.frozen = true; pp.vel = {}; pp.angVel = {}; pp.lastNetPub = now;
+                    PublishPropState(pp.actor, kVrPropSettled, pp.home, pp.pos, {}, pp.rot,
+                                     (pp.factory ? kVrPropFactory : 0) | kVrPropZeroRotRate, true);
                     Log("pull: physical pickup %08X snapped to floor at %.0f %.0f %.0f", (unsigned)pp.actor, pp.pos.x, pp.pos.y, pp.pos.z);
                 } else {
                     ReleasePickupProp(pp, true);
                 }
+            } else {
+                PublishPropState(pp.actor, kVrPropThrown, pp.home, pp.pos, pp.vel, pp.rot,
+                                 (pp.factory ? kVrPropFactory : 0) | kVrPropZeroRotRate, false);
             }
         }
     }
@@ -913,6 +993,7 @@ void UpdatePhysGrabsAndThrows(uintptr_t pawn, float ws, float dt, DWORD now)
                 if (rL > maxOff && rL > 1e-3f) { float s = maxOff / rL; relW = { relW.x * s, relW.y * s, relW.z * s }; }
                 Vec3 lp = Mul(hInv, Vec3{ relW.x, relW.y, relW.z });
                 gr.localPos = { lp.x, lp.y, lp.z };
+                gr.netHome = e.loc;
                 int aRot[3] = {};
                 if (ReadMem(e.actor + kActorRotation, aRot, 12)) {
                     gr.localRot = Mul(hInv, RotatorToMat(aRot[0], aRot[1], aRot[2]));
@@ -920,6 +1001,7 @@ void UpdatePhysGrabsAndThrows(uintptr_t pawn, float ws, float dt, DWORD now)
                 }
                 EngineRBWake(gr.rbComp, 0);
                 EngineRBSetGravityFactor(gr.rbComp, 0.0f, 0);
+                PublishPropState(gr.actor, kVrPropHeld, gr.netHome, e.loc, {}, aRot, kVrPropPhysX, true);
                 VRHaptic(h, 0.40f, 0.04f);
                 Log("pullphys: hand %d grabbed PhysX prop %08X (rb=%08X)", h, (unsigned)e.actor, (unsigned)gr.rbComp);
             } else {
@@ -978,13 +1060,17 @@ void UpdatePhysGrabsAndThrows(uintptr_t pawn, float ws, float dt, DWORD now)
                     EngineRBSetAngularVelocity(gr.rbComp, &angV.x, gr.grabBoneFN);
                 }
                 float sp = sqrtf(linV.x * linV.x + linV.y * linV.y + linV.z * linV.z);
+                Vec3f curP = {};
+                ReadActorLocation((void*)gr.actor, curP);
+                if (!gr.isRagdoll) {
+                    PublishPropState(gr.actor, sp > 220.0f ? kVrPropThrown : kVrPropSettled, gr.netHome, curP, linV, nullptr,
+                                     kVrPropPhysX, true);
+                }
                 if (sp > 220.0f && !gr.isRagdoll) {
                     int ts = 0;
                     for (int i = 0; i < kMaxThrown; ++i)
                         if (!g_thrown[i].actor || g_thrown[i].at < g_thrown[ts].at) { ts = i; if (!g_thrown[i].actor) break; }
-                    Vec3f curP = {};
-                    ReadActorLocation((void*)gr.actor, curP);
-                    g_thrown[ts] = { gr.actor, gr.rbComp, gr.isRagdoll, gr.grabBoneFN, curP, linV, gr.halfExt, sp, now };
+                    g_thrown[ts] = { gr.actor, gr.rbComp, gr.isRagdoll, gr.grabBoneFN, gr.netHome, curP, linV, gr.halfExt, sp, now, 0 };
                 }
                 VRHaptic(h, 0.30f, 0.035f);
                 Log("pullphys: hand %d threw %08X (|v|=%.0f uu/s)", h, (unsigned)gr.actor, sp);
@@ -1015,6 +1101,8 @@ void UpdatePhysGrabsAndThrows(uintptr_t pawn, float ws, float dt, DWORD now)
                 }
                 EngineRBSetLinearVelocity(gr.rbComp, zero, gr.grabBoneFN);
                 EngineRBSetAngularVelocity(gr.rbComp, zero, gr.grabBoneFN);
+                if (!gr.isRagdoll)
+                    PublishPropState(gr.actor, kVrPropHeld, gr.netHome, tgt, {}, nullptr, kVrPropPhysX, false);
             }
             continue;
         }
@@ -1046,16 +1134,23 @@ void UpdatePhysGrabsAndThrows(uintptr_t pawn, float ws, float dt, DWORD now)
         }
     }
 
-    // Track thrown PhysX objects for impact damage against live enemies & destructibles
+    // Track thrown PhysX objects for impact damage & multiplayer sync
     for (int i = 0; i < kMaxThrown; ++i) {
         auto& th = g_thrown[i];
         if (!th.actor) continue;
-        if (!IsLiveObject(th.actor) || now - th.at > 4500) { th = {}; continue; }
+        if (!IsLiveObject(th.actor)) { th = {}; continue; }
         Vec3f cur = {};
         if (!ReadActorLocation((void*)th.actor, cur)) { th = {}; continue; }
         float dx = cur.x - th.prevPos.x, dy = cur.y - th.prevPos.y, dz = cur.z - th.prevPos.z;
         float spd = dt > 0.001f ? sqrtf(dx * dx + dy * dy + dz * dz) / dt : 0.0f;
+        Vec3f vNow = dt > 0.001f ? Vec3f{ dx / dt, dy / dt, dz / dt } : Vec3f{};
+        if (now - th.at > 4500) {
+            PublishPropState(th.actor, kVrPropSettled, th.home, cur, {}, nullptr, kVrPropPhysX, true);
+            th = {};
+            continue;
+        }
         if (spd > 320.0f && now - th.at > 40) {
+            th.stillSince = 0;
             float objR = fminf(fmaxf(fmaxf(th.halfExt.x, th.halfExt.y), th.halfExt.z), 0.35f * ws);
             bool hitDirect = false;
             for (int k = 0; k < g_physNearN; ++k) {
@@ -1067,6 +1162,7 @@ void UpdatePhysGrabsAndThrows(uintptr_t pawn, float ws, float dt, DWORD now)
                     Vec3f v = { dx / fmaxf(dt, 0.001f), dy / fmaxf(dt, 0.001f), dz / fmaxf(dt, 0.001f) };
                     float dmg = e.kind == kPhysDestruct ? 350.0f : fminf(fmaxf(spd * 0.14f, 95.0f), 320.0f);
                     ApplyThrownImpactDamage(pawn, e.actor, hp, v, dmg);
+                    PublishPropState(th.actor, kVrPropSettled, th.home, cur, {}, nullptr, kVrPropPhysX, true);
                     th = {};
                     hitDirect = true;
                     break;
@@ -1094,11 +1190,23 @@ void UpdatePhysGrabsAndThrows(uintptr_t pawn, float ws, float dt, DWORD now)
                             (unsigned)th.actor, bestD / ws, (unsigned)e.actor);
                         ApplyThrownImpactDamage(pawn, e.actor, hp, v, dmg);
                     }
+                    PublishPropState(th.actor, kVrPropSettled, th.home, cur, {}, nullptr, kVrPropPhysX, true);
                     th = {};
                 }
             }
+        } else if (spd < 25.0f && now - th.at > 250) {
+            if (!th.stillSince) th.stillSince = now;
+            if (now - th.stillSince > 450) {
+                PublishPropState(th.actor, kVrPropSettled, th.home, cur, {}, nullptr, kVrPropPhysX, true);
+                th = {};
+            }
+        } else {
+            th.stillSince = 0;
         }
-        if (th.actor) th.prevPos = cur;
+        if (th.actor) {
+            PublishPropState(th.actor, kVrPropThrown, th.home, cur, vNow, nullptr, kVrPropPhysX, false);
+            th.prevPos = cur;
+        }
     }
 }
 
@@ -1109,26 +1217,34 @@ void Fly(uint8_t* pawn, float dt, DWORD now)
     Vec3f to;
     if (!ReadActorLocation(pawn, to)) return;
     if (!g_fly.landed) {
+        const bool firstStep = (g_fly.t == 0.0f);
+        Vec3f prevP = *(Vec3f*)(g_fly.actor + kActorLocation);
         float hp[3], hf[3], hr[3];
         Vec3f aim = to;
         if (g_fly.hand >= 0 && IKHandWorld(g_fly.hand, hp, hf, hr))
             aim = { hp[0] + hf[0] * 10.0f - g_fly.drawn.x, hp[1] + hf[1] * 10.0f - g_fly.drawn.y, hp[2] + hf[2] * 10.0f - g_fly.drawn.z };
         float dist = sqrtf((aim.x - g_fly.from.x) * (aim.x - g_fly.from.x) + (aim.y - g_fly.from.y) * (aim.y - g_fly.from.y) +
                            (aim.z - g_fly.from.z) * (aim.z - g_fly.from.z));
-        if (g_fly.t == 0.0f) g_fly.duration = 0.25f + fminf(dist / 6000.0f, 0.3f);
+        if (firstStep) g_fly.duration = 0.25f + fminf(dist / 6000.0f, 0.3f);
         if (g_fly.weapon && g_cfg.pullAutoTake && g_fly.t > 0.6f) g_interactUntil = now + 1500;
         g_fly.t = fminf(g_fly.t + dt / g_fly.duration, 1.0f);
         float t = g_fly.t, s = t * t * t * (t * (t * 6 - 15) + 10);
         float arc = t < 0.7f ? sinf(t / 0.7f * 3.14159265f) : 0.0f;
         Vec3f p = { g_fly.from.x + (aim.x - g_fly.from.x) * s, g_fly.from.y + (aim.y - g_fly.from.y) * s,
                     g_fly.from.z + (aim.z - g_fly.from.z) * s + arc * fminf(dist * 0.05f, 35.0f) };
-        if (t < 1.0f) MoveActor(g_fly.actor, p, true);
-        else {
+        if (t < 1.0f) {
+            MoveActor(g_fly.actor, p, true);
+            Vec3f vel = dt > 0.001f ? Vec3f{ (p.x - prevP.x) / dt, (p.y - prevP.y) / dt, (p.z - prevP.z) / dt } : Vec3f{};
+            PublishPropState((uintptr_t)g_fly.actor, kVrPropFly, g_fly.home, p, vel, nullptr,
+                             g_fly.factory ? kVrPropFactory : 0, firstStep);
+        } else {
             MoveActor(g_fly.actor, to, true);
             MoveActor(pawn, to, false);
             g_fly.landing = to;
             g_fly.landed = true;
             g_fly.landedAt = now;
+            PublishPropState((uintptr_t)g_fly.actor, kVrPropFly, g_fly.home, to, {}, nullptr,
+                             g_fly.factory ? kVrPropFactory : 0, false);
             VRHaptic(g_hand < 0 ? 0 : g_hand, 0.4f, 0.05f);
             if (g_fly.weapon && g_cfg.pullAutoTake) g_interactUntil = now + 1500;
         }
@@ -1137,6 +1253,8 @@ void Fly(uint8_t* pawn, float dt, DWORD now)
         if (taken) {
             if (now - g_fly.landedAt < 250 && g_fly.factory) return;
             if (g_fly.factory) MoveActor(g_fly.actor, g_fly.home, true);
+            PublishPropState((uintptr_t)g_fly.actor, kVrPropReset, g_fly.home, g_fly.home, {}, nullptr,
+                             g_fly.factory ? kVrPropFactory : 0, true);
             Log("pull: pickup taken%s", g_fly.factory ? ", factory moved back" : "");
             g_fly.actor = nullptr;
             return;
@@ -1149,6 +1267,8 @@ void Fly(uint8_t* pawn, float dt, DWORD now)
         }
         if (now - g_fly.landedAt < 450) return;
         if (g_fly.factory) MoveActor(g_fly.actor, g_fly.home, true);
+        PublishPropState((uintptr_t)g_fly.actor, kVrPropReset, g_fly.home, g_fly.home, {}, nullptr,
+                         g_fly.factory ? kVrPropFactory : 0, true);
         Log("pull: landed%s", g_fly.factory ? ", factory moved back" : "");
         g_fly.actor = nullptr;
     }
@@ -1401,10 +1521,234 @@ void PullDebugPhys(const char* arg)
                 g_pickupProps[i].held = false; g_pickupProps[i].frozen = false; g_pickupProps[i].grounded = false;
                 g_pickupProps[i].vel = { 650.0f, 0.0f, 380.0f };
                 g_pickupProps[i].stateAt = GetTickCount();
+                PublishPropState(g_pickupProps[i].actor, kVrPropThrown, g_pickupProps[i].home, g_pickupProps[i].pos,
+                                 g_pickupProps[i].vel, g_pickupProps[i].rot,
+                                 (g_pickupProps[i].factory ? kVrPropFactory : 0) | kVrPropZeroRotRate, true);
                 Log("pullphys: debug-threw pickupProp %08X", (unsigned)g_pickupProps[i].actor);
                 return;
             }
         }
         Log("pullphys: no active pickupProp to throw");
     }
+}
+
+namespace {
+
+struct RemotePropBind {
+    uint64_t senderId = 0;
+    uint32_t propId = 0;
+    uintptr_t actor = 0;
+    uintptr_t cls = 0;
+    uint32_t name0 = 0;
+    Vec3f home = {};
+    int savedRate[3] = {};
+    bool hasSavedRate = false;
+    bool loggedSync = false;
+    bool loggedSettled = false;
+    bool isFactory = false;
+    uint8_t lastState = 0;
+    DWORD lastSearchAt = 0;
+};
+constexpr int kMaxRemotePropBinds = 32;
+RemotePropBind g_remotePropBinds[kMaxRemotePropBinds];
+void* g_remotePropWorld = nullptr;
+
+bool IsLocalPropOwned(uintptr_t a)
+{
+    if (!a) return false;
+    if ((uintptr_t)g_fly.actor == a) return true;
+    if (FindPickupProp(a) != nullptr) return true;
+    return g_handGrab[0].actor == a || g_handGrab[1].actor == a;
+}
+
+bool IsRemotePropCandidate(uintptr_t a, bool physX)
+{
+    const wchar_t* wn = NameOf(*(unsigned*)(a + 4));
+    if (!physX) return wn && (wcsstr(wn, L"Pickup") || wcsstr(wn, L"Dropped"));
+    char cn[96] = "";
+    if (!ObjName(ObjClass(a), cn, sizeof cn)) return false;
+    return strstr(cn, "KActor") || strstr(cn, "SpawnedChunk") || strstr(cn, "FracturedStaticMeshPart") ||
+           strstr(cn, "TnThrowable") || strstr(cn, "RigidBody") || strstr(cn, "RB_") || strstr(cn, "KAsset");
+}
+
+uintptr_t FindLocalActorForRemoteProp(const VrNetPropPkt& pkt)
+{
+    uint8_t* world = *(uint8_t**)kGWorld;
+    uint8_t** levels = world ? *(uint8_t***)(world + kWorldLevels) : nullptr;
+    int levelCount = world ? *(int*)(world + kWorldLevels + 4) : 0;
+    const bool physX = (pkt.flags & kVrPropPhysX) != 0;
+    uintptr_t bestClassMatch = 0;
+    float bestD2 = 400.0f * 400.0f;
+
+    for (int l = 0; levels && l < levelCount && l < 64; ++l) {
+        uint8_t* level = levels[l];
+        if (!level) continue;
+        uint8_t** actors = *(uint8_t***)(level + kLevelActors);
+        int count = *(int*)(level + kLevelActors + 4);
+        for (int i = 0; actors && i < count && i < 20000; ++i) {
+            uintptr_t a = (uintptr_t)actors[i];
+            if (!a || !IsLiveObject(a) || IsLocalPropOwned(a)) continue;
+            if (!IsRemotePropCandidate(a, physX)) continue;
+            uint32_t pid = 0, ch = 0;
+            ComputePropIds(a, pid, ch);
+            if (pid == pkt.propId) return a;
+            if (pkt.classHash && ch == pkt.classHash) {
+                Vec3f loc = {};
+                if (ReadActorLocation((void*)a, loc)) {
+                    float dx = loc.x - pkt.home[0], dy = loc.y - pkt.home[1], dz = loc.z - pkt.home[2];
+                    float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 < bestD2) { bestD2 = d2; bestClassMatch = a; }
+                }
+            }
+        }
+    }
+    return bestClassMatch;
+}
+
+void RestoreRemotePropBind(RemotePropBind& b, bool moveHome)
+{
+    if (b.actor && SameActor(b.actor, b.cls, b.name0)) {
+        if (b.hasSavedRate)
+            WriteProcessMemory(GetCurrentProcess(), (LPVOID)(b.actor + kActorRotationRate), b.savedRate, 12, nullptr);
+        if (moveHome && b.isFactory) MoveActor((uint8_t*)b.actor, b.home, true);
+        if (b.loggedSync) {
+            Log("pullnet: reset remote prop %08X (id=%08X) to home %.0f %.0f %.0f",
+                (unsigned)b.actor, b.propId, b.home.x, b.home.y, b.home.z);
+        }
+    }
+    b = {};
+}
+
+}   // namespace
+
+void PullApplyRemoteProps()
+{
+    __try {
+        void* world = *(void**)kGWorld;
+        if (world != g_remotePropWorld) {
+            for (auto& b : g_remotePropBinds) b = {};
+            g_remotePropWorld = world;
+        }
+        bool anyBound = false;
+        for (const auto& b : g_remotePropBinds) if (b.senderId || b.actor) { anyBound = true; break; }
+        if (!NetHasRemoteProps()) {
+            if (anyBound) for (auto& b : g_remotePropBinds) RestoreRemotePropBind(b, true);
+            return;
+        }
+        NetRemoteProp list[32];
+        int nr = NetGetRemoteProps(list, 32);
+        DWORD now = GetTickCount();
+
+        // Restore any formerly bound prop whose network stream expired
+        for (auto& b : g_remotePropBinds) {
+            if (!b.senderId) continue;
+            bool alive = false;
+            for (int i = 0; i < nr; ++i) {
+                if (list[i].curr.senderId == b.senderId && list[i].curr.propId == b.propId) { alive = true; break; }
+            }
+            if (!alive) RestoreRemotePropBind(b, true);
+        }
+
+        for (int i = 0; i < nr; ++i) {
+            const NetRemoteProp& rp = list[i];
+            const VrNetPropPkt& pkt = rp.curr;
+            int slot = -1, freeSlot = -1;
+            for (int k = 0; k < kMaxRemotePropBinds; ++k) {
+                if (g_remotePropBinds[k].senderId == pkt.senderId && g_remotePropBinds[k].propId == pkt.propId) { slot = k; break; }
+                if (!g_remotePropBinds[k].senderId && freeSlot < 0) freeSlot = k;
+            }
+            if (slot < 0) {
+                if (freeSlot < 0 || pkt.state == kVrPropReset) continue;
+                slot = freeSlot;
+                g_remotePropBinds[slot] = {};
+                g_remotePropBinds[slot].senderId = pkt.senderId;
+                g_remotePropBinds[slot].propId = pkt.propId;
+                g_remotePropBinds[slot].home = { pkt.home[0], pkt.home[1], pkt.home[2] };
+                g_remotePropBinds[slot].isFactory = (pkt.flags & kVrPropFactory) != 0;
+            }
+            RemotePropBind& b = g_remotePropBinds[slot];
+            if (b.actor && !SameActor(b.actor, b.cls, b.name0)) {
+                b.actor = 0; b.cls = 0; b.name0 = 0; b.hasSavedRate = false;
+            }
+            if (!b.actor && pkt.state != kVrPropReset) {
+                if (b.lastSearchAt && now - b.lastSearchAt < 500) continue;
+                b.lastSearchAt = now;
+                uintptr_t a = FindLocalActorForRemoteProp(pkt);
+                if (!a) continue;
+                b.actor = a;
+                b.cls = ObjClass(a);
+                b.name0 = ReadU32(a + 4);
+                b.home = { pkt.home[0], pkt.home[1], pkt.home[2] };
+                b.isFactory = (pkt.flags & kVrPropFactory) != 0;
+            }
+            if (!b.actor || IsLocalPropOwned(b.actor)) continue;
+
+            if (pkt.state == kVrPropReset || ((pkt.flags & kVrPropFactory) && !PickupShown((uint8_t*)b.actor))) {
+                RestoreRemotePropBind(b, true);
+                continue;
+            }
+
+            Vec3f tgtPos = { pkt.pos[0], pkt.pos[1], pkt.pos[2] };
+            if (pkt.state != kVrPropSettled && rp.currTick > rp.prevTick) {
+                DWORD span = rp.currTick - rp.prevTick;
+                if (span > 5 && span < 400) {
+                    float alpha = std::min(std::max((float)(now - rp.currTick) / (float)span, 0.0f), 1.0f);
+                    tgtPos.x = rp.prev.pos[0] + (pkt.pos[0] - rp.prev.pos[0]) * alpha;
+                    tgtPos.y = rp.prev.pos[1] + (pkt.pos[1] - rp.prev.pos[1]) * alpha;
+                    tgtPos.z = rp.prev.pos[2] + (pkt.pos[2] - rp.prev.pos[2]) * alpha;
+                }
+            }
+
+            if (pkt.flags & kVrPropPhysX) {
+                uintptr_t rbComp = FindActorRBComp(b.actor);
+                if (rbComp) {
+                    EngineRBWake(rbComp, 0);
+                    EngineRBSetGravityFactor(rbComp, pkt.state == kVrPropHeld ? 0.0f : 1.0f, 0);
+                    EngineRBSetPosition(rbComp, &tgtPos.x, 0);
+                    if (pkt.state == kVrPropSettled) {
+                        float z[3] = { 0, 0, 0 };
+                        EngineRBSetLinearVelocity(rbComp, z, 0);
+                    } else {
+                        float v[3] = { pkt.vel[0], pkt.vel[1], pkt.vel[2] };
+                        EngineRBSetLinearVelocity(rbComp, v, 0);
+                    }
+                } else {
+                    MoveActor((uint8_t*)b.actor, tgtPos, true);
+                }
+            } else {
+                if ((pkt.flags & kVrPropZeroRotRate) || pkt.state >= kVrPropHeld) {
+                    if (!b.hasSavedRate && ReadMem(b.actor + kActorRotationRate, b.savedRate, 12)) b.hasSavedRate = true;
+                    if (b.hasSavedRate) {
+                        int zRot[3] = { 0, 0, 0 };
+                        WriteProcessMemory(GetCurrentProcess(), (LPVOID)(b.actor + kActorRotationRate), zRot, 12, nullptr);
+                    }
+                }
+                int rot32[3] = { (int)(uint16_t)pkt.rot[0], (int)(uint16_t)pkt.rot[1], (int)(uint16_t)pkt.rot[2] };
+                Vec3f curLoc = {};
+                int curRot[3] = {};
+                ReadActorLocation((void*)b.actor, curLoc);
+                ReadMem(b.actor + kActorRotation, curRot, 12);
+                const float d2 = (curLoc.x - tgtPos.x) * (curLoc.x - tgtPos.x) +
+                                 (curLoc.y - tgtPos.y) * (curLoc.y - tgtPos.y) +
+                                 (curLoc.z - tgtPos.z) * (curLoc.z - tgtPos.z);
+                const bool sameRot = ((curRot[0] & 0xFFFF) == rot32[0] && (curRot[1] & 0xFFFF) == rot32[1] && (curRot[2] & 0xFFFF) == rot32[2]);
+                if (pkt.state != kVrPropSettled || d2 > 0.25f || !sameRot) {
+                    WriteProcessMemory(GetCurrentProcess(), (LPVOID)(b.actor + kActorRotation), rot32, 12, nullptr);
+                    MoveActor((uint8_t*)b.actor, tgtPos, true);
+                }
+            }
+
+            if (!b.loggedSync) {
+                b.loggedSync = true;
+                Log("pullnet: synced remote prop %08X (id=%08X state=%u) -> %.0f %.0f %.0f",
+                    (unsigned)b.actor, pkt.propId, pkt.state, tgtPos.x, tgtPos.y, tgtPos.z);
+            }
+            if (pkt.state == kVrPropSettled && !b.loggedSettled) {
+                b.loggedSettled = true;
+                Log("pullnet: remote prop %08X settled at %.0f %.0f %.0f",
+                    (unsigned)b.actor, pkt.pos[0], pkt.pos[1], pkt.pos[2]);
+            }
+            b.lastState = pkt.state;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }

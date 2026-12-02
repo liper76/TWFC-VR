@@ -765,8 +765,9 @@ uintptr_t FindObject(const char* pathOrName, uintptr_t cls)
     return 0;
 }
 
-static int FindPropInStruct(uintptr_t st, const char* propName, uint32_t* boolMask)
+static int FindPropInStruct(uintptr_t st, const char* propName, uint32_t* boolMask, bool* outIsFloat = nullptr)
 {
+    if (outIsFloat) *outIsFloat = false;
     for (int depth = 0; st && depth < 32; ++depth) {
         uintptr_t f = U32(st + kOffChildren);
         for (int guard = 0; IsObj(f) && guard < 2048; ++guard) {
@@ -774,11 +775,10 @@ static int FindPropInStruct(uintptr_t st, const char* propName, uint32_t* boolMa
             if (ObjName(f, fn, sizeof fn) && !_stricmp(fn, propName)) {
                 uint32_t packed = U32(f + kOffPropPacked);
                 int off = (int)(packed >> 20);
-                if (boolMask) {
-                    char cn[64] = "";
-                    ObjName(ObjClass(f), cn, sizeof cn);
-                    *boolMask = !strcmp(cn, "BoolProperty") ? U32(f + kOffBoolMask) : 0;
-                }
+                char cn[64] = "";
+                ObjName(ObjClass(f), cn, sizeof cn);
+                if (boolMask) *boolMask = !strcmp(cn, "BoolProperty") ? U32(f + kOffBoolMask) : 0;
+                if (outIsFloat) *outIsFloat = (!strcmp(cn, "FloatProperty"));
                 return off;
             }
             f = U32(f + kOffNext);
@@ -1085,9 +1085,9 @@ bool EngineSwitchLevel(uintptr_t pc, const char* url)
         }
     }
     if (!fnSwitch || parmsSz < 12 || parmsSz > 96 || oUrl < 0) return false;
-    wchar_t wbuf[260] = {};
+    wchar_t wbuf[1024] = {};
     int n = 0;
-    for (; url[n] && n < 258; ++n) wbuf[n] = (wchar_t)(unsigned char)url[n];
+    for (; url[n] && n < 1022; ++n) wbuf[n] = (wchar_t)(unsigned char)url[n];
     struct FStr { wchar_t* data; int32_t num; int32_t max; } fs = { wbuf, n + 1, n + 1 };
     alignas(16) uint8_t buf[96] = {};
     memcpy(buf + oUrl, &fs, sizeof fs);
@@ -1118,9 +1118,9 @@ bool EngineClientTravel(uintptr_t pc, const char* url)
         }
     }
     if (!fnTravel || parmsSz < 12 || parmsSz > 256 || oUrl < 0) return false;
-    wchar_t wbuf[260] = {};
+    wchar_t wbuf[1024] = {};
     int n = 0;
-    for (; url[n] && n < 258; ++n) wbuf[n] = (wchar_t)(unsigned char)url[n];
+    for (; url[n] && n < 1022; ++n) wbuf[n] = (wchar_t)(unsigned char)url[n];
     struct FStr { wchar_t* data; int32_t num; int32_t max; } fs = { wbuf, n + 1, n + 1 };
     alignas(16) uint8_t buf[256] = {};
     memcpy(buf + oUrl, &fs, sizeof fs);
@@ -1264,9 +1264,9 @@ bool EngineConsoleCommand(uintptr_t pc, const char* cmd)
     }
     if (!fnCmd) return EngineDebugConsoleCommand(cmd);
     if (parmsSz < 12 || parmsSz > 96 || oCmd < 0) return false;
-    wchar_t wbuf[260] = {};
+    wchar_t wbuf[1024] = {};
     int n = 0;
-    for (; cmd[n] && n < 258; ++n) wbuf[n] = (wchar_t)(unsigned char)cmd[n];
+    for (; cmd[n] && n < 1022; ++n) wbuf[n] = (wchar_t)(unsigned char)cmd[n];
     struct FStr { wchar_t* data; int32_t num; int32_t max; } fs = { wbuf, n + 1, n + 1 };
     alignas(16) uint8_t buf[96] = {};
     memcpy(buf + oCmd, &fs, sizeof fs);
@@ -1643,9 +1643,107 @@ int EngineActorRole(uintptr_t actor)
     return Rd(actor + oRole, &r, 1) ? (int)r : 3;
 }
 
+int EngineActorRemoteRole(uintptr_t actor)
+{
+    if (!actor || !IsObj(actor)) return 0;
+    static int oRemRole = -2;
+    if (oRemRole == -2) oRemRole = PropOffset("Engine.Actor.RemoteRole");
+    if (oRemRole < 0) return 0;
+    uint8_t r = 0;
+    return Rd(actor + oRemRole, &r, 1) ? (int)r : 0;
+}
+
 bool EngineIsMultiplayer(uintptr_t actor) { return EngineWorldNetMode(actor) != 0; }
 
 bool EngineIsNetworkClient(uintptr_t actor) { return EngineWorldNetMode(actor) == 3 || EngineActorRole(actor) < 3; }
+
+bool EngineIsPvpFreeForAll(uintptr_t actor)
+{
+    if (!actor || !IsObj(actor)) return false;
+    static int oWi = -2, oGame = -2, oGri = -2, oGameCls = -2;
+    if (oWi == -2) {
+        oWi = PropOffset("Engine.Actor.WorldInfo");
+        oGame = PropOffset("Engine.WorldInfo.Game");
+        oGri = PropOffset("Engine.WorldInfo.GRI");
+        oGameCls = PropOffset("Engine.GameReplicationInfo.GameClass");
+    }
+    uintptr_t wi = (oWi >= 0) ? U32(actor + oWi) : 0;
+    if (!wi || !IsObj(wi)) return false;
+    auto hasFfaName = [](uintptr_t cls) -> bool {
+        char cn[128] = "";
+        return cls && IsObj(cls) && ObjName(cls, cn, sizeof cn) && (SubCI(cn, "FreeForAll") || SubCI(cn, "DeathMatch"));
+    };
+    uintptr_t g = (oGame >= 0) ? U32(wi + oGame) : 0;
+    if (g && IsObj(g) && hasFfaName(ObjClass(g))) return true;
+    uintptr_t gri = (oGri >= 0) ? U32(wi + oGri) : 0;
+    uintptr_t gc = (gri && IsObj(gri) && oGameCls >= 0) ? U32(gri + oGameCls) : 0;
+    return hasFfaName(gc);
+}
+
+bool EngineReadPawnHealth(uintptr_t pawn, float& outHp, float* outShield)
+{
+    outHp = 0.0f;
+    if (outShield) *outShield = 0.0f;
+    if (!pawn || !IsObj(pawn)) return false;
+    static int oHp = -2, oSh = -2;
+    static bool hpIsFloat = false, shIsFloat = true;
+    if (oHp == -2) {
+        uintptr_t pawnCls = FindObject("Engine.Pawn");
+        oHp = pawnCls ? FindPropInStruct(pawnCls, "Health", nullptr, &hpIsFloat) : PropOffset("Engine.Pawn.Health");
+        if (oHp < 0) { oHp = 0x35C; hpIsFloat = false; }
+        Log("engine: Pawn.Health offset +0x%X (%s)", oHp, hpIsFloat ? "float" : "int32");
+    }
+    auto decodeVal = [](uint32_t raw, bool isFlt) -> float {
+        if (isFlt) {
+            float fv = 0.0f;
+            memcpy(&fv, &raw, 4);
+            if (isfinite(fv) && fabsf(fv) <= 100000.0f) return fv;
+        }
+        int32_t iv = 0;
+        memcpy(&iv, &raw, 4);
+        if (iv >= -10000 && iv <= 100000) return (float)iv;
+        float fv = 0.0f;
+        memcpy(&fv, &raw, 4);
+        return isfinite(fv) ? fv : 0.0f;
+    };
+    uint32_t rawHp = 0;
+    if (!Rd(pawn + oHp, &rawHp, 4)) return false;
+    outHp = decodeVal(rawHp, hpIsFloat);
+
+    if (outShield) {
+        if (oSh == -2) {
+            uintptr_t cls = ObjClass(pawn);
+            oSh = -1;
+            const char* candidates[] = { "Armor", "Shield", "Energy", "Overshield" };
+            for (const char* nm : candidates) {
+                bool isF = true;
+                int off = FindPropInStruct(cls, nm, nullptr, &isF);
+                if (off < 0) {
+                    char buf[64] = "";
+                    off = EngineFindPropOnClass(cls, nm, "FloatProperty", buf, sizeof buf);
+                    isF = true;
+                    if (off < 0) {
+                        off = EngineFindPropOnClass(cls, nm, "IntProperty", buf, sizeof buf);
+                        isF = false;
+                    }
+                    if (off >= 0 && (SubCI(buf, "Max") || SubCI(buf, "Rate") || SubCI(buf, "Delay") || SubCI(buf, "Time")))
+                        off = -1;
+                }
+                if (off >= 0) {
+                    oSh = off;
+                    shIsFloat = isF;
+                    Log("engine: discovered pawn shield prop (%s) at +0x%X (%s)", nm, oSh, shIsFloat ? "float" : "int32");
+                    break;
+                }
+            }
+        }
+        if (oSh >= 0) {
+            uint32_t rawSh = 0;
+            if (Rd(pawn + oSh, &rawSh, 4)) *outShield = decodeVal(rawSh, shIsFloat);
+        }
+    }
+    return true;
+}
 
 int EnginePawnTeamId(uintptr_t pawn)
 {

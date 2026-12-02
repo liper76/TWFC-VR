@@ -283,6 +283,9 @@ void IKInstall();
 void IKSetPawn(void* pawn, const float viewPos[3]);   // first-person player pawn (null = off) and the eye position
 // eye of this frame; latched head offset (body frame, horizontal), body yaw (world) and head yaw (vs body), radians
 void IKSetFrame(int eye, const float headOffset[3], float bodyYaw, float headYaw);
+void IKSetHeadPose(const float axes[3][3], float crouchFrac);
+void IKPublishPose();
+void PullApplyRemoteProps();
 bool IKPawnIsVehicle();                     // the player's current skeleton has no arms (vehicle form)
 std::wstring IKCharacter();                // the player character (its robot model's name), "" until seen
 std::wstring IKVehicleName();              // current vehicle skeleton name, "" when in robot form
@@ -526,8 +529,11 @@ bool EngineFindClosestRBBone(uintptr_t primComp, const float posUU[3], uint32_t&
                              float outPosUU[3], float outQuat[4], char* outName = nullptr, int outNameCap = 0);
 int EngineWorldNetMode(uintptr_t actor);
 int EngineActorRole(uintptr_t actor);
+int EngineActorRemoteRole(uintptr_t actor);
 bool EngineIsMultiplayer(uintptr_t actor);
 bool EngineIsNetworkClient(uintptr_t actor);
+bool EngineIsPvpFreeForAll(uintptr_t actor);
+bool EngineReadPawnHealth(uintptr_t pawn, float& outHp, float* outShield = nullptr);
 int EnginePawnTeamId(uintptr_t pawn);
 uint32_t EnginePawnPlayerNameHash(uintptr_t pawn);
 bool EngineDisableNetDownloads();

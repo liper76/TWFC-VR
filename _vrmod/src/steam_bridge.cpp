@@ -6,6 +6,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <mmsystem.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,12 @@
 #include <algorithm>
 
 #pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "winmm.lib")
+
+struct TimerResGuard {
+    TimerResGuard() { timeBeginPeriod(1); }
+    ~TimerResGuard() { timeEndPeriod(1); }
+};
 
 namespace steam_abi {
 
@@ -289,6 +296,7 @@ enum Role { kIdle = 0, kHost = 1, kClient = 2 };
 struct PeerSock {
     SOCKET sock = INVALID_SOCKET;
     DWORD lastActive = 0;
+    bool established = false;
 };
 
 struct BridgeState {
@@ -306,6 +314,7 @@ struct BridgeState {
     SOCKET clientProxy = INVALID_SOCKET;
     sockaddr_in clientGameAddr = {};
     bool clientGameAddrKnown = false;
+    bool clientEstablished = false;
 
     SOCKET poseSock = INVALID_SOCKET;
     sockaddr_in poseClientAddr = {};
@@ -358,6 +367,7 @@ static void CloseTunnelSockets()
         g_st.clientProxy = INVALID_SOCKET;
     }
     g_st.clientGameAddrKnown = false;
+    g_st.clientEstablished = false;
 }
 
 static void LeaveCurrentLobby()
@@ -437,12 +447,28 @@ static std::string BuildStatusLine(const char* prefix = "OK")
     const char* rStr = g_st.role == kHost ? "HOST" : g_st.role == kClient ? "CLIENT" : "IDLE";
     char buf[512];
     _snprintf_s(buf, _TRUNCATE,
-        "%s online=%d appid=%d name=\"%s\" steamid=%llu role=%s lobby=%llu members=%d/%d peers=%d tx=%llu rx=%llu",
+        "%s online=%d appid=%d name=\"%s\" steamid=%llu role=%s lobby=%llu members=%d/%d peers=%d tx=%llu rx=%llu ptx=%llu prx=%llu",
         prefix, g_st.steamOk ? 1 : 0, g_appId, SanitizeToken(g_st.myName.c_str()).c_str(),
         (unsigned long long)g_st.myId, rStr, (unsigned long long)g_st.lobbyId, mem, maxM,
         g_st.role == kHost ? (int)g_st.hostPeers.size() : (g_st.clientGameAddrKnown ? 1 : 0),
-        (unsigned long long)g_st.txPkts, (unsigned long long)g_st.rxPkts);
+        (unsigned long long)g_st.txPkts, (unsigned long long)g_st.rxPkts,
+        (unsigned long long)g_st.poseTx, (unsigned long long)g_st.poseRx);
     return buf;
+}
+
+static void RelayCh2ToLobbyMembers(ISteamNetworking005* net, const void* data, uint32_t sz, EP2PSend how, uint64_t skipSid)
+{
+    if (!g_st.lobbyId) return;
+    ISteamMatchmaking009* mm = g_api.Matchmaking();
+    int nm = mm->GetNumLobbyMembers(CSteamID(g_st.lobbyId));
+    for (int i = 0; i < nm; ++i) {
+        CSteamID m = mm->GetLobbyMemberByIndex(CSteamID(g_st.lobbyId), i);
+        uint64_t mid = m.ConvertToUint64();
+        if (mid && mid != g_st.myId && mid != skipSid) {
+            net->SendP2PPacket(m, data, sz, how, 2);
+            g_st.poseTx++;
+        }
+    }
 }
 
 static void PumpTunnel()
@@ -470,6 +496,7 @@ static void PumpTunnel()
                 }
                 g_st.rxPkts++;
                 it->second.lastActive = now;
+                it->second.established = true;
                 sockaddr_in dst = {};
                 dst.sin_family = AF_INET;
                 dst.sin_port = htons((uint16_t)g_gamePort);
@@ -478,6 +505,7 @@ static void PumpTunnel()
             } else if (g_st.role == kClient && g_st.clientProxy != INVALID_SOCKET && g_st.clientGameAddrKnown) {
                 if (sid != g_st.hostId) continue;
                 g_st.rxPkts++;
+                g_st.clientEstablished = true;
                 sendto(g_st.clientProxy, (const char*)buf, (int)msgSz, 0,
                        (const sockaddr*)&g_st.clientGameAddr, sizeof(g_st.clientGameAddr));
             }
@@ -493,8 +521,10 @@ static void PumpTunnel()
                 if (r <= 0) break;
                 if (ntohl(from.sin_addr.s_addr) != INADDR_LOOPBACK || ntohs(from.sin_port) != (uint16_t)g_gamePort) continue;
                 it->second.lastActive = now;
-                net->SendP2PPacket(CSteamID(it->first), buf, (uint32_t)r,
-                                   r <= 1180 ? k_EP2PSendUnreliable : k_EP2PSendReliable, 0);
+                const EP2PSend how = (r <= 1180)
+                    ? (it->second.established ? k_EP2PSendUnreliableNoDelay : k_EP2PSendUnreliable)
+                    : k_EP2PSendReliable;
+                net->SendP2PPacket(CSteamID(it->first), buf, (uint32_t)r, how, 0);
                 g_st.txPkts++;
             }
             if (now - it->second.lastActive > 60000) {
@@ -514,20 +544,22 @@ static void PumpTunnel()
             if (ntohl(from.sin_addr.s_addr) != INADDR_LOOPBACK) continue;
             g_st.clientGameAddr = from;
             g_st.clientGameAddrKnown = true;
-            net->SendP2PPacket(CSteamID(g_st.hostId), buf, (uint32_t)r,
-                               r <= 1180 ? k_EP2PSendUnreliable : k_EP2PSendReliable, 0);
+            const EP2PSend how = (r <= 1180)
+                ? (g_st.clientEstablished ? k_EP2PSendUnreliableNoDelay : k_EP2PSendUnreliable)
+                : k_EP2PSendReliable;
+            net->SendP2PPacket(CSteamID(g_st.hostId), buf, (uint32_t)r, how, 0);
             g_st.txPkts++;
         }
     }
 
-    // 3) Steam P2P Channel 2 (VR IK Pose Sync 124 B 'TVRP', host migration 96 B 'TVRM': the host's hand-over plan
-    //    to the members / a member's heartbeat to the host) <-> local UDP poseSock
+    // 3) Steam P2P Channel 2 (VR IK Pose Sync 124 B 'TVRP', host migration 96 B 'TVRM', prop sync 68 B 'TVRO') <-> local UDP poseSock
     for (int lim2 = 0; lim2 < 32 && net->IsP2PPacketAvailable(&msgSz, 2); ++lim2) {
         if (net->ReadP2PPacket(buf, sizeof(buf), &msgSz, &sender, 2)) {
             const uint32_t magic = (msgSz >= 4) ? *(uint32_t*)buf : 0u;
             const bool isPose = (msgSz == 124 && magic == 0x50525654u);
             const bool isMigr = (msgSz == 96  && magic == 0x4D525654u);
-            if (!isPose && !isMigr) continue;
+            const bool isProp = (msgSz == 68  && magic == 0x4F525654u);
+            if (!isPose && !isMigr && !isProp) continue;
             uint64_t sid = sender.ConvertToUint64();
             if (g_st.role == kHost && !IsLobbyMember(sid)) continue;
             if (g_st.role == kClient && sid != g_st.hostId) continue;
@@ -537,22 +569,14 @@ static void PumpTunnel()
                 sendto(g_st.poseSock, (const char*)buf, (int)msgSz, 0,
                        (const sockaddr*)&g_st.poseClientAddr, sizeof(g_st.poseClientAddr));
             }
-            if (isPose && g_st.role == kHost && g_st.lobbyId) {   // a heartbeat is the host's alone
-                ISteamMatchmaking009* mm = g_api.Matchmaking();
-                int nm = mm->GetNumLobbyMembers(CSteamID(g_st.lobbyId));
-                for (int i = 0; i < nm; ++i) {
-                    CSteamID m = mm->GetLobbyMemberByIndex(CSteamID(g_st.lobbyId), i);
-                    uint64_t mid = m.ConvertToUint64();
-                    if (mid && mid != g_st.myId && mid != sid) {
-                        net->SendP2PPacket(m, buf, msgSz, k_EP2PSendUnreliableNoDelay, 2);
-                        g_st.poseTx++;
-                    }
-                }
+            if ((isPose || isProp) && g_st.role == kHost) {   // heartbeats belong to the host alone
+                const EP2PSend how = (isProp && (buf[5] == 4 || buf[5] == 5)) ? k_EP2PSendReliable : k_EP2PSendUnreliableNoDelay;
+                RelayCh2ToLobbyMembers(net, buf, msgSz, how, sid);
             }
         }
     }
     if (g_st.poseSock != INVALID_SOCKET) {
-        for (int n = 0; n < 16; ++n) {
+        for (int n = 0; n < 32; ++n) {
             sockaddr_in from = {}; int flen = sizeof(from);
             int r = recvfrom(g_st.poseSock, (char*)buf, sizeof(buf), 0, (sockaddr*)&from, &flen);
             if (r <= 0) break;
@@ -562,20 +586,13 @@ static void PumpTunnel()
             const uint32_t magic = (r >= 4) ? *(uint32_t*)buf : 0u;
             const bool isPose = (r == 124 && magic == 0x50525654u);
             const bool isMigr = (r == 96  && magic == 0x4D525654u);
-            if (isPose || isMigr) {
-                // a hand-over plan / heartbeat goes reliable: the host's last plan when it leaves must get through
-                const EP2PSend how = isMigr ? k_EP2PSendReliable : k_EP2PSendUnreliableNoDelay;
-                if (g_st.role == kHost && g_st.lobbyId) {
-                    ISteamMatchmaking009* mm = g_api.Matchmaking();
-                    int nm = mm->GetNumLobbyMembers(CSteamID(g_st.lobbyId));
-                    for (int i = 0; i < nm; ++i) {
-                        CSteamID m = mm->GetLobbyMemberByIndex(CSteamID(g_st.lobbyId), i);
-                        uint64_t mid = m.ConvertToUint64();
-                        if (mid && mid != g_st.myId) {
-                            net->SendP2PPacket(m, buf, (uint32_t)r, how, 2);
-                            g_st.poseTx++;
-                        }
-                    }
+            const bool isProp = (r == 68  && magic == 0x4F525654u);
+            if (isPose || isMigr || isProp) {
+                // hand-over plans, heartbeats, and settled/reset prop states go reliable
+                const EP2PSend how = (isMigr || (isProp && (buf[5] == 4 || buf[5] == 5)))
+                    ? k_EP2PSendReliable : k_EP2PSendUnreliableNoDelay;
+                if (g_st.role == kHost) {
+                    RelayCh2ToLobbyMembers(net, buf, (uint32_t)r, how, 0);
                 } else if (g_st.role == kClient && g_st.hostId) {
                     net->SendP2PPacket(CSteamID(g_st.hostId), buf, (uint32_t)r, how, 2);
                     g_st.poseTx++;
@@ -805,6 +822,7 @@ int wmain(int argc, wchar_t** argv)
 
     WSADATA wsa = {};
     WSAStartup(MAKEWORD(2, 2), &wsa);
+    TimerResGuard timerRes;
 
     InitSteam(dir.c_str());
     if (selfTest) {
@@ -843,7 +861,8 @@ int wmain(int argc, wchar_t** argv)
                 break;
             }
         }
-        if (g_st.steamOk && now - lastCb >= 15) {
+        const DWORD cbInt = (g_st.role != kIdle) ? 4u : 15u;
+        if (g_st.steamOk && now - lastCb >= cbInt) {
             lastCb = now;
             g_api.RunCallbacks();
         }

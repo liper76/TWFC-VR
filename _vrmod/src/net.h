@@ -202,3 +202,49 @@ void NetPublishLocalVRPose(const VrNetPosePkt& pkt);
 bool NetHasRemotePoses();
 int  NetGetRemotePoses(NetRemotePose* out, int maxCount);
 int  NetRemoteIkSimMode();   // 0=off, 1=wave, 2=crouch, 3=tall
+
+constexpr uint32_t kVrPropMagic = 0x4F525654u; // 'TVRO'
+enum VrPropState : uint8_t {
+    kVrPropFly     = 1,
+    kVrPropHeld    = 2,
+    kVrPropThrown  = 3,
+    kVrPropSettled = 4,
+    kVrPropReset   = 5,
+};
+enum VrPropFlags : uint8_t {
+    kVrPropFactory     = 1 << 0,
+    kVrPropPhysX       = 1 << 1,
+    kVrPropZeroRotRate = 1 << 2,
+};
+
+#pragma pack(push, 1)
+struct VrNetPropPkt {
+    uint32_t magic;        // 'TVRO'
+    uint8_t  version;      // 1
+    uint8_t  state;        // VrPropState
+    uint16_t seq;
+    uint64_t senderId;     // offset 8 (same as VrNetPosePkt & VrNetMigrPkt: host bridge stamps SteamID here)
+    uint32_t propId;       // FNV-1a hash of actor name + class name
+    uint32_t classHash;    // FNV-1a hash of actor class name (fallback for dynamic DroppedPickup/KActor)
+    float    home[3];      // original spawn/home position before pull
+    float    pos[3];       // current world Location
+    float    vel[3];       // current world velocity (uu/s)
+    int16_t  rot[3];       // UE3 FRotator (pitch, yaw, roll) truncated to 16-bit
+    uint8_t  flags;        // VrPropFlags
+    uint8_t  pad;
+};
+#pragma pack(pop)
+static_assert(sizeof(VrNetPropPkt) == 68, "VrNetPropPkt must be 68 bytes");
+
+struct NetRemoteProp {
+    VrNetPropPkt prev;
+    VrNetPropPkt curr;
+    unsigned long prevTick = 0;
+    unsigned long currTick = 0;
+};
+
+void NetPublishLocalProp(const VrNetPropPkt& pkt, bool important = false);
+bool NetHasRemoteProps();
+int  NetGetRemoteProps(NetRemoteProp* out, int maxCount);
+void NetClearRemoteProps();
+void NetTuneEngineRates(bool includeCdos = false);
