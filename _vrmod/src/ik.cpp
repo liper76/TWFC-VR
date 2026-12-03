@@ -196,6 +196,8 @@ void* g_pawn;
 DWORD g_inputTick;
 Vec3 g_viewPos;
 DWORD g_poseTick;    // last time the player's skeleton was posed
+static float g_localPelvisWorldYaw = 0.0f;
+static float g_localChestWorldYaw = 0.0f;
 
 // ---------------------------------------------------------------------------------------------
 // Skeleton (per SkeletalMesh)
@@ -2151,6 +2153,8 @@ void OnSkelPose(uint8_t* comp)
             // (always within the twist limit, also when the pelvis steps fast)
             t = remainderf(chestYaw - pelvisYaw, pi2);
             chestYaw = pelvisYaw + fminf(fmaxf(t, -maxTwist), maxTwist);
+            g_localPelvisWorldYaw = remainderf(g_bodyYaw + pelvisYaw, pi2);
+            g_localChestWorldYaw  = remainderf(g_bodyYaw + chestYaw, pi2);
         }
         {
             float meshYaw = atan2f(compToWorld.ax[0].y, compToWorld.ax[0].x);
@@ -2677,7 +2681,10 @@ struct RemoteSkel {
     bool valid = false;
     int parent[kMaxBones];
     Pose ref[kMaxBones];
-    int hips = -1, head = -1, spine = -1;
+    bool bindPose[kMaxBones] = {};
+    bool armour[kMaxBones] = {};
+    int hips = -1, chest = -1, head = -1, spine = -1;
+    int clav[2] = { -1, -1 };
     Arm arm[2];
     int fingers[2][4][2];
     int thigh[2] = { -1, -1 }, knee[2] = { -1, -1 }, ankle[2] = { -1, -1 };
@@ -2769,10 +2776,12 @@ static void PublishLocalVRPoseIfMP()
 
     VrNetPosePkt pkt = {};
     pkt.magic = kVrPoseMagic;
-    pkt.version = 1;
+    pkt.version = 2;
     pkt.nameHash = EnginePawnPlayerNameHash((uintptr_t)g_pawn);
     pkt.pawnLoc[0] = loc.x; pkt.pawnLoc[1] = loc.y; pkt.pawnLoc[2] = loc.z;
     pkt.bodyYawRad = g_bodyYaw;
+    pkt.pelvisYawRad = g_localPelvisWorldYaw;
+    pkt.chestYawRad = g_localChestWorldYaw;
     pkt.standEyeM = std::min(std::max(g_cfg.userEyeHeight > 0.8f ? g_cfg.userEyeHeight : 1.65f, 1.35f), 2.00f);
     pkt.crouchFrac = std::min(std::max(g_localCrouchFrac, 0.0f), 0.58f);
     pkt.headQ[3] = pkt.handQ[0][3] = pkt.handQ[1][3] = 1.0f;
@@ -2782,6 +2791,8 @@ static void PublishLocalVRPoseIfMP()
         NetPublishLocalVRPose(pkt);
         return;
     }
+    if (CameraTightWallActive()) pkt.flags |= kVrPoseTightCol;
+    if (CameraIsClimbing()) pkt.flags |= kVrPoseClimbing;
 
     if (g_headWorldAxValid) {
         Mat3 hMat = { {
@@ -2844,10 +2855,12 @@ static const RemoteSkel* GetRemoteSkel(uint8_t* mesh)
     for (int s = 0; s < 2; ++s) {
         rsk.arm[s] = { -1, -1, -1, -1, -1, -1 };
         rsk.thigh[s] = rsk.knee[s] = rsk.ankle[s] = -1;
+        rsk.clav[s] = -1;
     }
     memset(rsk.fingers, 0xFF, sizeof(rsk.fingers));
     static const wchar_t* fingerNames[4] = { L"Finger02_Index0", L"Finger03_Middle0", L"Finger04_Ring0", L"Finger01_Thumb0" };
     static const wchar_t* side[2] = { L"L_", L"R_" };
+    static const wchar_t* bindBones[] = { L"C_Spine01", L"C_Spine02", L"C_Spine03", L"C_Spine04" };
 
     static Pose bind[kMaxBones];
     for (int i = 0; i < n; ++i) {
@@ -2862,10 +2875,14 @@ static const RemoteSkel* GetRemoteSkel(uint8_t* mesh)
         if (Starts(nm, L"C_Spine00_Hips")) rsk.hips = i;
         else if (rsk.hips < 0 && (wcsstr(nm, L"Hips") || wcsstr(nm, L"Pelvis") || wcsstr(nm, L"Spine00"))) rsk.hips = i;
         if (Starts(nm, L"C_Spine04_Head_XB")) rsk.head = i;
+        if (Starts(nm, L"C_Spine01") && rsk.chest < 0) rsk.chest = i;
         if (Starts(nm, L"C_Spine02") && rsk.spine < 0 && !wcsstr(nm, L"Robo")) rsk.spine = i;
+        for (auto bn : bindBones) if (Starts(nm, bn)) rsk.bindPose[i] = true;
+        if (wcsstr(nm, L"_Arm01_Clav_XB")) rsk.bindPose[i] = true;
         for (int s = 0; s < 2; ++s) {
             if (!Starts(nm, side[s])) continue;
             const wchar_t* r = nm + 2;
+            if (Starts(r, L"Arm01_Clav_XB")) rsk.clav[s] = i;
             if (Starts(r, L"Arm02_Shoulder_XB")) rsk.arm[s].shoulder = i;
             if (Starts(r, L"Arm03_Elbow_XB")) rsk.arm[s].elbow = i;
             if (Starts(r, L"Arm04_Hand_XB")) rsk.arm[s].hand = i;
@@ -2881,6 +2898,15 @@ static const RemoteSkel* GetRemoteSkel(uint8_t* mesh)
         }
     }
     if (rsk.spine < 0 && rsk.hips >= 0) rsk.spine = rsk.hips;
+    if (rsk.chest < 0) rsk.chest = rsk.spine;
+    for (int i = 0; i < n; ++i) {
+        rsk.armour[i] = false;
+        int p = rsk.parent[i];
+        const wchar_t* nm = NameOf(*(const unsigned*)(bones + i * kMeshBoneSize));
+        if (p < 0 || !nm || !wcsstr(nm, L"Robo")) continue;
+        for (int s = 0; s < 2; ++s)
+            if (p == rsk.arm[s].shoulder || p == rsk.arm[s].elbow) rsk.armour[i] = true;
+    }
     rsk.valid = true;
     for (int s = 0; s < 2; ++s) {
         const Arm& a = rsk.arm[s];
@@ -2976,6 +3002,26 @@ struct RemoteIkDelta {
     float headDeg = 0.0f;
 };
 
+static void RemoteHandAxesFor(const RemoteSkel& rsk, int side, const Pose& handRef,
+                              const Vec3 fingerPos, const Vec3 thumbPos, const Vec3 ctrl[3], Vec3 out[3])
+{
+    const Arm& a = rsk.arm[side];
+    if (a.finger < 0 || a.thumb < 0) { for (int k = 0; k < 3; ++k) out[k] = ctrl[k]; return; }
+    Vec3 cur[3];
+    UnitAxes(handRef, cur);
+    Vec3 inward = Scale(ctrl[1], side ? -0.3f : 0.3f);
+    Vec3 fW = ctrl[0], tW = Norm(Add(ctrl[2], inward));
+    Vec3 fl = InFrame(Norm(Sub(fingerPos, handRef.pos)), cur);
+    Vec3 tl = InFrame(Norm(Sub(thumbPos, handRef.pos)), cur);
+    if (Len(fl) < 1e-3f || Len(tl) < 1e-3f) { for (int k = 0; k < 3; ++k) out[k] = ctrl[k]; return; }
+    Vec3 a1 = Norm(fl), a2 = Norm(Sub(tl, Scale(a1, Dot(tl, a1)))), a3 = Cross(a1, a2);
+    if (Len(a2) < 1e-3f) { for (int k = 0; k < 3; ++k) out[k] = ctrl[k]; return; }
+    a2 = Norm(a2); a3 = Norm(a3);
+    Vec3 b1 = Norm(fW), b2 = Norm(Sub(tW, Scale(b1, Dot(tW, b1)))), b3 = Cross(b1, b2);
+    for (int j = 0; j < 3; ++j) out[j] = Add(Add(Scale(b1, Comp(a1, j)), Scale(b2, Comp(a2, j))), Scale(b3, Comp(a3, j)));
+    Orthonormalize(out);
+}
+
 static void ApplyRemoteVRIK(uint8_t* comp, const RemoteSkel& rsk, const VrNetPosePkt& posePkt, RemoteIkDelta& outDbg)
 {
     outDbg = {};
@@ -2988,24 +3034,103 @@ static void ApplyRemoteVRIK(uint8_t* comp, const RemoteSkel& rsk, const VrNetPos
     Vec3 l2wU[3];
     UnitAxes(l2w, l2wU);
 
-    static Pose pose[kMaxBones];
-    for (int i = 0; i < n; ++i) pose[i] = Load(bases + i * 16);
+    static Pose anim[kMaxBones], pose[kMaxBones];
+    static bool moved[kMaxBones], driven[kMaxBones];
+    for (int i = 0; i < n; ++i) {
+        anim[i] = pose[i] = Load(bases + i * 16);
+        moved[i] = driven[i] = false;
+    }
     const Vec3 origHeadFwd = (rsk.head >= 0) ? Norm(pose[rsk.head].ax[0]) : Vec3{ 1, 0, 0 };
     const Vec3 origHandL = pose[rsk.arm[0].hand].pos;
     const Vec3 origHandR = pose[rsk.arm[1].hand].pos;
 
+    // 1) Reset spine & clavicles to clean bind pose and undo UE3 AimOffset hips yaw (matches local OnSkelPose)
+    if (rsk.hips >= 0 && rsk.hips < n) {
+        Pose hips = Compose(rsk.ref[rsk.hips], rsk.ref[0]);
+        for (int i = 0; i < n; ++i) {
+            int p = rsk.parent[i];
+            if (p < 0) continue;
+            if (rsk.bindPose[i]) pose[i] = Compose(rsk.ref[i], p == rsk.hips ? hips : pose[p]);
+            else if (moved[p]) pose[i] = Compose(Compose(anim[i], Inverse(anim[p])), pose[p]);
+            else continue;
+            moved[i] = true;
+        }
+        const int hb = rsk.hips;
+        int k = 0; float best = -1.0f;
+        for (int a = 0; a < 3; ++a) {
+            float h = hips.ax[a].x * hips.ax[a].x + hips.ax[a].y * hips.ax[a].y;
+            if (h > best) { best = h; k = a; }
+        }
+        const Vec3 ra = hips.ax[k], aa = anim[hb].ax[k];
+        if (best > 0.25f && aa.x * aa.x + aa.y * aa.y > 0.25f) {
+            float hipsFix = remainderf(atan2f(ra.y, ra.x) - atan2f(aa.y, aa.x), 6.2831853f);
+            bool low[kMaxBones] = {};
+            const Vec3 c = pose[hb].pos;
+            for (int i = 0; i < n; ++i) {
+                int p = rsk.parent[i];
+                low[i] = (i == hb) || (p >= 0 && low[p] && !rsk.bindPose[i]);
+                if (!low[i]) continue;
+                pose[i].pos = Add(c, YawRotate(Sub(pose[i].pos, c), hipsFix));
+                for (auto& ax : pose[i].ax) ax = YawRotate(ax, hipsFix);
+                moved[i] = true;
+            }
+        }
+    }
+
+    // 2) Orient pelvis & chest to match sender's local VRIK pelvisYaw/chestYaw (clamped +/-60 deg twist)
+    const float meshYaw = atan2f(l2wU[0].y, l2wU[0].x);
+    const float pelvisYaw = (posePkt.version >= 2) ? posePkt.pelvisYawRad : posePkt.bodyYawRad;
+    const float chestYaw  = (posePkt.version >= 2) ? posePkt.chestYawRad  : posePkt.bodyYawRad;
+    const float turn = remainderf(pelvisYaw - meshYaw, 6.2831853f);
+    for (int i = 0; i < n; ++i) {
+        pose[i].pos = YawRotate(pose[i].pos, turn);
+        for (auto& a : pose[i].ax) a = YawRotate(a, turn);
+    }
+    const float maxTwist = 60.0f * 0.0174533f;
+    float twist = fminf(fmaxf(remainderf(chestYaw - pelvisYaw, 6.2831853f), -maxTwist), maxTwist);
+    if (rsk.chest >= 0 && rsk.chest < n && fabsf(twist) > 1e-4f) {
+        bool upper[kMaxBones] = {};
+        const Vec3 c = pose[rsk.chest].pos;
+        for (int i = 0; i < n; ++i) {
+            int p = rsk.parent[i];
+            upper[i] = (i == rsk.chest) || (p >= 0 && upper[p] && i != rsk.thigh[0] && i != rsk.thigh[1]);
+            if (!upper[i]) continue;
+            pose[i].pos = Add(c, YawRotate(Sub(pose[i].pos, c), twist));
+            for (auto& a : pose[i].ax) a = YawRotate(a, twist);
+        }
+    }
+
+    const Vec3 torsoU = { 0, 0, 1 };
     Vec3 torsoR = Sub(pose[rsk.arm[1].shoulder].pos, pose[rsk.arm[0].shoulder].pos);
     torsoR.z = 0.0f;
-    torsoR = (Len(torsoR) > 1e-3f) ? Norm(torsoR) : rsk.bindRight;
-    const Vec3 torsoU = { 0, 0, 1 };
+    torsoR = (Len(torsoR) > 1e-3f) ? Norm(torsoR) : YawRotate(rsk.bindRight, turn + twist);
     Vec3 torsoF = Norm(Cross(torsoR, torsoU));
-    if (Dot(torsoF, rsk.bindFwd) < -0.5f && Dot(torsoF, { 1, 0, 0 }) < 0.0f) {
+    Vec3 expectedFwd = YawRotate(rsk.bindFwd, turn + twist);
+    if (Dot(torsoF, expectedFwd) < 0.0f) {
         torsoF = Scale(torsoF, -1.0f);
         torsoR = Scale(torsoR, -1.0f);
     }
 
-    // 1) Crouch: drop hips vertically and keep feet planted via 2-bone leg IK
-    if (posePkt.crouchFrac > 0.02f && rsk.hips >= 0 && rsk.hips < n) {
+    // 3) Climbing leg-tuck or Crouch legs
+    const bool remoteClimbing = (posePkt.flags & kVrPoseClimbing) != 0;
+    if (remoteClimbing && rsk.hips >= 0 && rsk.hips < n) {
+        bool legsOk = rsk.thigh[0] >= 0 && rsk.thigh[1] >= 0 && rsk.ankle[0] >= 0 && rsk.ankle[1] >= 0 &&
+                      rsk.ankle[0] < n && rsk.ankle[1] < n;
+        if (legsOk) {
+            Vec3 hipsMid = Scale(Add(pose[rsk.thigh[0]].pos, pose[rsk.thigh[1]].pos), 0.5f);
+            Vec3 legF = YawRotate(rsk.bindFwd, turn);
+            Vec3 legR = YawRotate(rsk.bindRight, turn);
+            float legLen = Len(Sub(pose[rsk.thigh[0]].pos, pose[rsk.ankle[0]].pos));
+            if (legLen < 20.0f) legLen = 85.0f;
+            for (int s = 0; s < 2; ++s) {
+                float sideSign = (s == 0) ? -1.0f : 1.0f;
+                Vec3 ankWant = Add(hipsMid, Add(Scale(legR, sideSign * legLen * 0.18f), Scale(legF, -legLen * 0.12f)));
+                ankWant.z = hipsMid.z - legLen * 0.64f;
+                Vec3 kneeFwd = Norm(Add(legF, Scale(legR, sideSign * 0.08f)));
+                SolveRemoteCrouchLeg(pose, n, rsk, s, ankWant, kneeFwd);
+            }
+        }
+    } else if (posePkt.crouchFrac > 0.02f && rsk.hips >= 0 && rsk.hips < n) {
         float drop = std::min(std::max(posePkt.crouchFrac, 0.0f), 0.58f) * 0.42f * rsk.bindEyeH;
         if (drop > 1.0f) {
             bool legsOk = rsk.ankle[0] >= 0 && rsk.ankle[1] >= 0 && rsk.ankle[0] < n && rsk.ankle[1] < n;
@@ -3013,15 +3138,17 @@ static void ApplyRemoteVRIK(uint8_t* comp, const RemoteSkel& rsk, const VrNetPos
             if (legsOk) for (int s = 0; s < 2; ++s) origAnkle[s] = pose[rsk.ankle[s]].pos;
             LowerHipsSubtree(pose, n, rsk.parent, rsk.hips, drop);
             if (legsOk) {
+                Vec3 legF = YawRotate(rsk.bindFwd, turn);
+                Vec3 legR = YawRotate(rsk.bindRight, turn);
                 for (int s = 0; s < 2; ++s) {
-                    Vec3 kneeFwd = Norm(Add(torsoF, Scale(torsoR, s == 0 ? -0.10f : 0.10f)));
+                    Vec3 kneeFwd = Norm(Add(legF, Scale(legR, s == 0 ? -0.10f : 0.10f)));
                     SolveRemoteCrouchLeg(pose, n, rsk, s, origAnkle[s], kneeFwd);
                 }
             }
         }
     }
 
-    // 2) Upper spine twist/lean & full 3D head look
+    // 4) Upper spine lean & full 3D head look
     if ((posePkt.flags & kVrPoseHeadOk) && rsk.head >= 0 && rsk.head < n) {
         Mat3 hMatW = QuatXYZWToMat3(posePkt.headQ);
         Vec3 hAxC[3] = {
@@ -3037,7 +3164,7 @@ static void ApplyRemoteVRIK(uint8_t* comp, const RemoteSkel& rsk, const VrNetPos
 
         if (rsk.spine >= 0 && rsk.spine < n) {
             Pose spWant = pose[rsk.spine];
-            Mat3 spTurn = Mul(AxisAngle(torsoU, yawRel * 0.30f), AxisAngle(torsoR, -pitchRel * 0.25f));
+            Mat3 spTurn = Mul(AxisAngle(torsoU, yawRel * 0.15f), AxisAngle(torsoR, -pitchRel * 0.20f));
             RotatePose(spWant, spTurn);
             MoveSubtreeRemote(pose, n, rsk.parent, rsk.spine, spWant);
         }
@@ -3079,26 +3206,68 @@ static void ApplyRemoteVRIK(uint8_t* comp, const RemoteSkel& rsk, const VrNetPos
 
     torsoR = Sub(pose[rsk.arm[1].shoulder].pos, pose[rsk.arm[0].shoulder].pos);
     torsoR.z = 0.0f;
-    torsoR = (Len(torsoR) > 1e-3f) ? Norm(torsoR) : rsk.bindRight;
+    torsoR = (Len(torsoR) > 1e-3f) ? Norm(torsoR) : YawRotate(rsk.bindRight, turn + twist);
+    torsoF = Norm(Cross(torsoR, torsoU));
+    if (Dot(torsoF, expectedFwd) < 0.0f) { torsoF = Scale(torsoF, -1.0f); torsoR = Scale(torsoR, -1.0f); }
+
+    for (int i = 0; i < n; ++i) anim[i] = pose[i];   // clean posed upper body baseline before arms
 
     const bool hasWpn = (posePkt.flags & kVrPoseHasWeapon) != 0;
     const int gunSide = (posePkt.flags & kVrPoseWeaponLeft) ? 0 : 1;
 
-    // 3) 2-bone analytical arm IK in component space + forearm roll + hand orientation + fingers
+    Pose padFrame[2][2] = {};
+    bool padValid[2] = {};
+    bool armSolved[2] = {};
+
+    // 5) Unified bind-pose 2-bone arm IK (clavicle shrug/reach + BendFrame + backward-aim-safe elbow pole + clamped forearm roll)
     for (int s = 0; s < 2; ++s) {
         const uint8_t okBit = (s == 0) ? kVrPoseLeftOk : kVrPoseRightOk;
         if (!(posePkt.flags & okBit)) continue;
         const Arm& a = rsk.arm[s];
+        const int clav = (rsk.clav[s] >= 0) ? rsk.clav[s] : rsk.parent[a.shoulder];
+        Pose rs = Compose(rsk.ref[a.shoulder], clav >= 0 ? pose[clav] : pose[a.shoulder]);
+        Pose re = Compose(rsk.ref[a.elbow], rs);
+        Pose rh = Compose(rsk.ref[a.hand], re);
+        float l1 = std::max(Len(Sub(re.pos, rs.pos)), 1.0f);
+        float l2 = std::max(Len(Sub(rh.pos, re.pos)), 1.0f);
+
         Vec3 offW = { posePkt.handFromHeadM[s][0] * m2c, posePkt.handFromHeadM[s][1] * m2c, posePkt.handFromHeadM[s][2] * m2c };
         Vec3 target = Add(eyePosC, InFrame(offW, l2wU));
-        Vec3 S = pose[a.shoulder].pos;
-        Vec3 d = Sub(target, S);
-        float dist = Len(d);
-        float l1 = rsk.upperLen[s], l2 = rsk.foreLen[s];
-        float maxReach = (l1 + l2) * 0.995f, minReach = fabsf(l1 - l2) + 1.0f;
-        if (dist < minReach) { d = Scale(Norm(d), minReach); dist = minReach; }
-        else if (dist > maxReach) { d = Scale(Norm(d), maxReach); dist = maxReach; target = Add(S, d); }
-        Vec3 uDir = Norm(d);
+
+        if (rsk.clav[s] >= 0) {
+            auto smooth01 = [](float t) { t = fminf(fmaxf(t, 0.0f), 1.0f); return t * t * (3.0f - 2.0f * t); };
+            Vec3 C = pose[rsk.clav[s]].pos, c = Sub(rs.pos, C);
+            float lift = smooth01(Dot(Sub(target, rs.pos), torsoU) / fmaxf(l1 + l2, 1.0f));
+            Vec3 axis = Cross(c, torsoU);
+            if (lift > 0.0f && Len(axis) > 1e-3f) {
+                Mat3 r = AxisAngle(Norm(axis), lift * 16.0f * 0.0174533f);
+                RotatePose(pose[rsk.clav[s]], r);
+                for (Pose* p : { &rs, &re, &rh }) { RotatePose(*p, r); p->pos = Add(C, Mul(r, Sub(p->pos, C))); }
+            }
+            Vec3 toW = Sub(target, C);
+            c = Sub(rs.pos, C);
+            float reach = Len(Sub(target, rs.pos)) / fmaxf(l1 + l2, 1.0f);
+            float reachW = smooth01((reach - 0.45f) / 0.60f);
+            float behindClamp = 1.0f - 0.55f * fminf(fmaxf(-Dot(Norm(toW), torsoF), 0.0f), 1.0f);
+            Vec3 axis2 = Cross(c, toW);
+            if (reachW > 0.001f && Len(axis2) > 1e-3f && Len(toW) > 1e-3f) {
+                float want = acosf(fminf(fmaxf(Dot(Norm(c), Norm(toW)), -1.0f), 1.0f));
+                float ang = fminf(want * 0.60f, reachW * 20.0f * 0.0174533f * behindClamp);
+                Mat3 r = AxisAngle(Norm(axis2), ang);
+                RotatePose(pose[rsk.clav[s]], r);
+                for (Pose* p : { &rs, &re, &rh }) { RotatePose(*p, r); p->pos = Add(C, Mul(r, Sub(p->pos, C))); }
+            }
+            driven[rsk.clav[s]] = true;
+        }
+
+        Vec3 S = rs.pos;
+        Vec3 out = Scale(torsoR, s ? 1.0f : -1.0f);
+        Vec3 dir0 = Norm(Sub(rh.pos, S)), e0 = Sub(re.pos, S);
+        Vec3 perp0 = Sub(e0, Scale(dir0, Dot(e0, dir0)));
+        Vec3 hinge0 = Len(perp0) > 1e-3f ? Norm(Cross(perp0, dir0)) : Norm(Cross(out, dir0));
+        Vec3 up0[3], fore0[3];
+        BendFrame(e0, hinge0, up0);
+        BendFrame(Sub(rh.pos, re.pos), hinge0, fore0);
 
         Mat3 ctrlW = QuatXYZWToMat3(posePkt.handQ[s]);
         Vec3 cAx[3] = {
@@ -3108,61 +3277,125 @@ static void ApplyRemoteVRIK(uint8_t* comp, const RemoteSkel& rsk, const VrNetPos
         };
         Orthonormalize(cAx);
 
-        const Vec3 out = Scale(torsoR, s ? 1.0f : -1.0f);
-        Vec3 pole = Norm(Add(Add(Scale(cAx[0], -0.55f), Scale(torsoU, -0.82f)), Scale(out, 0.55f)));
-        Vec3 bend = Sub(pole, Scale(uDir, Dot(pole, uDir)));
-        if (Len(bend) < 0.05f) bend = Sub(out, Scale(uDir, Dot(out, uDir)));
-        if (Len(bend) < 0.05f) bend = Cross(uDir, Vec3{ 0, 0, s ? 1.0f : -1.0f });
-        bend = Norm(bend);
-
-        float cosA = std::min(std::max((l1 * l1 + dist * dist - l2 * l2) / (2.0f * l1 * dist), -1.0f), 1.0f);
-        float sinA = sqrtf(std::max(0.0f, 1.0f - cosA * cosA));
-        Vec3 E = Add(S, Add(Scale(uDir, l1 * cosA), Scale(bend, l1 * sinA)));
-
-        // Rotate shoulder bone to point toward E
-        Vec3 curShDir = Norm(Sub(pose[a.elbow].pos, S));
-        Vec3 newShDir = Norm(Sub(E, S));
-        Pose shWant = pose[a.shoulder];
-        RotatePose(shWant, RotFromTo(curShDir, newShDir));
-        MoveSubtreeRemote(pose, n, rsk.parent, a.shoulder, shWant);
-
-        // Rotate elbow bone to point toward target, and apply forearm roll toward controller up
-        Vec3 curElDir = Norm(Sub(pose[a.hand].pos, pose[a.elbow].pos));
-        Vec3 newElDir = Norm(Sub(target, pose[a.elbow].pos));
-        Pose elWant = pose[a.elbow];
-        RotatePose(elWant, RotFromTo(curElDir, newElDir));
-        MoveSubtreeRemote(pose, n, rsk.parent, a.elbow, elWant);
-
-        // Orient hand bone (and forearm twist) to match remote controller quaternion
+        Vec3 fRefPos = rh.pos, tRefPos = rh.pos;
         if (a.finger >= 0 && a.thumb >= 0 && a.finger < n && a.thumb < n) {
-            Vec3 foreAx = Norm(Sub(pose[a.hand].pos, pose[a.elbow].pos));
-            Vec3 curF0 = Norm(Sub(pose[a.finger].pos, pose[a.hand].pos));
-            Vec3 curT0 = Norm(Sub(pose[a.thumb].pos, pose[a.hand].pos));
-            Vec3 curHandUp = Norm(Cross(curF0, curT0));
-            Vec3 p0 = Sub(curHandUp, Scale(foreAx, Dot(curHandUp, foreAx)));
-            Vec3 p1 = Sub(cAx[2], Scale(foreAx, Dot(cAx[2], foreAx)));
-            if (Len(p0) > 0.1f && Len(p1) > 0.1f) {
-                float rollEl = atan2f(Dot(Cross(Norm(p0), Norm(p1)), foreAx), Dot(Norm(p0), Norm(p1)));
-                const float rollWeight = (hasWpn && s == gunSide) ? 0.85f : 0.50f;
-                Pose elRoll = pose[a.elbow];
-                RotatePose(elRoll, AxisAngle(foreAx, rollEl * rollWeight));
-                MoveSubtreeRemote(pose, n, rsk.parent, a.elbow, elRoll);
-            }
-
-            Vec3 curF = Norm(Sub(pose[a.finger].pos, pose[a.hand].pos));
-            Vec3 curT = Norm(Sub(pose[a.thumb].pos, pose[a.hand].pos));
-            Vec3 fromAx[3] = { curF, curT, Cross(curF, curT) };
-            Orthonormalize(fromAx);
-            Vec3 inward = Scale(cAx[1], s ? -0.3f : 0.3f);
-            Vec3 toAx[3] = { cAx[0], Norm(Add(cAx[2], inward)), Cross(cAx[0], Norm(Add(cAx[2], inward))) };
-            Orthonormalize(toAx);
-            Pose hWant = pose[a.hand];
-            RotatePose(hWant, FrameToFrame(fromAx, toAx));
-            hWant.pos = target;
-            MoveSubtreeRemote(pose, n, rsk.parent, a.hand, hWant);
+            int fp = rsk.parent[a.finger], tp = rsk.parent[a.thumb];
+            fRefPos = (fp == a.hand) ? Compose(rsk.ref[a.finger], rh).pos : rh.pos;
+            tRefPos = (tp == a.hand) ? Compose(rsk.ref[a.thumb], rh).pos : rh.pos;
         }
+        Vec3 handAx[3];
+        RemoteHandAxesFor(rsk, s, rh, fRefPos, tRefPos, cAx, handAx);
 
-        // Pose fingers from network trigger/grip curl (or closed weapon grip on gun hand)
+        Vec3 toT = Sub(target, S);
+        if (Len(toT) < 1e-3f) toT = Scale(torsoF, fabsf(l1 - l2) + 1.0f);
+        Vec3 dir = Norm(toT);
+        float stretch = fminf(fmaxf(Len(toT) / ((l1 + l2) * 0.999f), 1.0f), 1.08f);
+        float l1s = l1 * stretch, l2s = l2 * stretch;
+        float dist = fminf(fmaxf(Len(toT), fabsf(l1s - l2s) + 0.5f), (l1s + l2s) * 0.999f);
+        Vec3 H = Add(S, Scale(dir, dist));
+
+        float behindFrac = fminf(fmaxf(-Dot(dir, torsoF), 0.0f), 1.0f);
+        float rollOutBias = Dot(handAx[2], out) * 0.18f;
+        Vec3 pole = Norm(Add(Add(Scale(cAx[0], -0.58f * (1.0f - 0.65f * behindFrac)), Scale(torsoU, -0.82f)),
+                             Scale(out, 0.54f + 0.45f * behindFrac + rollOutBias)));
+        Vec3 perp = Sub(pole, Scale(dir, Dot(pole, dir)));
+        if (Len(perp) < 1e-3f) perp = Sub(out, Scale(dir, Dot(out, dir)));
+        if (Len(perp) < 1e-3f) perp = Cross(dir, Vec3{ 0, 0, s ? 1.0f : -1.0f });
+        perp = Norm(perp);
+
+        float cosA = std::min(std::max((l1s * l1s + dist * dist - l2s * l2s) / (2.0f * l1s * dist), -1.0f), 1.0f);
+        float sinA = sqrtf(std::max(0.0f, 1.0f - cosA * cosA));
+        Vec3 E = Add(S, Scale(Add(Scale(dir, cosA), Scale(perp, sinA)), l1s));
+        Vec3 hinge = Norm(Cross(perp, dir));
+        Vec3 up1[3], fore1[3];
+        BendFrame(Sub(E, S), hinge, up1);
+        BendFrame(Sub(H, E), hinge, fore1);
+
+        Pose sh = rs, el = re;
+        RotatePose(sh, FrameToFrame(up0, up1));
+        RotatePose(el, FrameToFrame(fore0, fore1));
+        el.pos = E;
+
+        Pose rigidHand = rh;
+        RotatePose(rigidHand, FrameToFrame(fore0, fore1));
+        Vec3 hr[3];
+        UnitAxes(rigidHand, hr);
+        float rawRoll = TwistAbout(fore1[0], hr, handAx);
+        const float rollWeight = (hasWpn && s == gunSide) ? 0.80f : 0.50f;
+        float clampedRoll = fminf(fmaxf(rawRoll * rollWeight, -1.65f), 1.65f);
+        RotatePose(el, AxisAngle(fore1[0], clampedRoll));
+
+        StretchThin(sh, Sub(E, S), stretch, 1.0f);
+        StretchThin(el, Sub(H, E), stretch, 1.0f);
+
+        Vec3 mid[3] = { Add(up0[0], up1[0]), Add(up0[1], up1[1]), {} };
+        Pose pad = rs;
+        if (Len(mid[0]) > 0.2f && Len(mid[1]) > 0.2f) {
+            BendFrame(mid[0], mid[1], mid);
+            RotatePose(pad, FrameToFrame(up0, mid));
+        } else {
+            pad = sh;
+        }
+        padFrame[s][0] = pad;
+        padFrame[s][1] = el;
+        padValid[s] = true;
+
+        pose[a.shoulder] = sh;
+        pose[a.elbow] = el;
+        pose[a.hand].pos = H;
+        SetAxes(pose[a.hand], handAx, 1.0f);
+        driven[a.shoulder] = driven[a.elbow] = driven[a.hand] = true;
+        armSolved[s] = true;
+    }
+
+    // Propagate arm/hand children & armor from clean bind transforms (mirrors local OnSkelPose step 4)
+    static bool chg[kMaxBones];
+    static int8_t inHand[kMaxBones], inArm[kMaxBones];
+    for (int i = 0; i < n; ++i) {
+        int p = rsk.parent[i];
+        inHand[i] = inArm[i] = 0;
+        if (p >= 0) {
+            if (i == rsk.arm[0].weapon || i == rsk.arm[1].weapon) inHand[i] = -1;
+            else if (p == rsk.arm[0].hand) inHand[i] = 1;
+            else if (p == rsk.arm[1].hand) inHand[i] = 2;
+            else inHand[i] = inHand[p];
+            for (int s = 0; s < 2; ++s)
+                if (p == rsk.arm[s].shoulder || p == rsk.arm[s].elbow) inArm[i] = (int8_t)(s + 1);
+            if (!inArm[i]) inArm[i] = inArm[p];
+        }
+        chg[i] = driven[i];
+        if (chg[i]) continue;
+        if (rsk.armour[i] && p >= 0) {
+            const Pose* frame = &pose[p];
+            for (int s = 0; s < 2; ++s) {
+                if (padValid[s]) {
+                    if (p == rsk.arm[s].shoulder) frame = &padFrame[s][0];
+                    else if (p == rsk.arm[s].elbow) frame = &padFrame[s][1];
+                }
+            }
+            pose[i] = Compose(rsk.ref[i], *frame);
+            chg[i] = true;
+            continue;
+        }
+        if (inHand[i] > 0 && armSolved[inHand[i] - 1]) {
+            pose[i] = Compose(rsk.ref[i], pose[p]);
+            chg[i] = true;
+            continue;
+        }
+        if (inHand[i] == 0 && inArm[i] > 0 && armSolved[inArm[i] - 1]) {
+            pose[i] = Compose(rsk.ref[i], pose[p]);
+            chg[i] = true;
+            continue;
+        }
+        if (p >= 0 && chg[p]) {
+            pose[i] = Compose(Compose(anim[i], Inverse(anim[p])), pose[p]);
+            chg[i] = true;
+        }
+    }
+
+    // Apply finger curl after clean child propagation
+    for (int s = 0; s < 2; ++s) {
+        if (!armSolved[s]) continue;
         float curls[4] = {};
         for (int f = 0; f < 4; ++f) curls[f] = (float)posePkt.fingerCurl[s][f] / 255.0f;
         if (hasWpn && s == gunSide) {
@@ -3170,7 +3403,7 @@ static void ApplyRemoteVRIK(uint8_t* comp, const RemoteSkel& rsk, const VrNetPos
             curls[1] = curls[2] = 0.95f;
             curls[3] = 0.85f;
         }
-        ApplyFingerCurl(rsk.fingers[s], rsk.ref, rsk.parent, n, a.hand, (float)g_cfg.fingerPalmSign, pose, curls, nullptr);
+        ApplyFingerCurl(rsk.fingers[s], rsk.ref, rsk.parent, n, rsk.arm[s].hand, (float)g_cfg.fingerPalmSign, pose, curls, nullptr);
     }
 
     outDbg.dHandL = Len(Sub(pose[rsk.arm[0].hand].pos, origHandL));
@@ -3207,7 +3440,10 @@ static void ComputeSmoothedVrPose(const NetRemotePose& rp, VrNetPosePkt& out)
         NlerpQuatXYZW(rp.prev.handQ[s], rp.curr.handQ[s], alpha, out.handQ[s]);
     }
     NlerpQuatXYZW(rp.prev.headQ, rp.curr.headQ, alpha, out.headQ);
-    out.crouchFrac = rp.prev.crouchFrac + (rp.curr.crouchFrac - rp.prev.crouchFrac) * alpha;
+    out.crouchFrac   = rp.prev.crouchFrac + (rp.curr.crouchFrac - rp.prev.crouchFrac) * alpha;
+    out.bodyYawRad   = WrapPi(rp.prev.bodyYawRad   + WrapPi(rp.curr.bodyYawRad   - rp.prev.bodyYawRad)   * alpha);
+    out.pelvisYawRad = WrapPi(rp.prev.pelvisYawRad + WrapPi(rp.curr.pelvisYawRad - rp.prev.pelvisYawRad) * alpha);
+    out.chestYawRad  = WrapPi(rp.prev.chestYawRad  + WrapPi(rp.curr.chestYawRad  - rp.prev.chestYawRad)  * alpha);
 }
 
 static bool ReadRemoteVrMeshOwner(uint8_t* comp, uint8_t*& outOwner, uint8_t*& outMesh)
@@ -3269,6 +3505,11 @@ static void OnRemoteSkelPose(uint8_t* comp)
     if (best >= 0) {
         VrNetPosePkt interp;
         ComputeSmoothedVrPose(remotes[best], interp);
+        CameraSyncRemotePawnState((uintptr_t)owner,
+            (interp.flags & kVrPoseTightCol) != 0,
+            (interp.flags & kVrPoseClimbing) != 0,
+            (interp.flags & kVrPoseInVehicle) != 0,
+            interp.pawnLoc);
         RemoteIkDelta dbg = {};
         ApplyRemoteVrPoseProtected(comp, *rsk, interp, dbg);
         static DWORD s_remLogAt = 0;
@@ -3436,13 +3677,7 @@ static void OnRemotePawnSmooth(uint8_t* comp)
     RemoteSmoothState& st = s_smooth[owner];
     st.role = role;
     st.remRole = remRole;
-
     const long gf = GameFrameCount();
-    if (st.valid && st.lastFrame == gf) {
-        if (Len(st.lastWorldDelta) >= 0.05f || fabsf(st.lastDeltaYaw) >= 0.0005f)
-            ApplyRemoteSmoothToBases(comp, u, sc, st.lastWorldDelta, st.lastDeltaYaw);
-        return;
-    }
     st.lastFrame = gf;
 
     const float moveFromLast = st.valid ? Len(Sub(actualPos, st.lastPos)) : 0.0f;
@@ -3472,7 +3707,7 @@ static void OnRemotePawnSmooth(uint8_t* comp)
         st.lastChangeSec = nowSec;
     }
 
-    const float wantDelay = (st.emaSpan < 0.013f) ? 0.0f : std::min(std::max(st.emaSpan * 1.15f, 0.016f), 0.090f);
+    const float wantDelay = (st.emaSpan < 0.020f) ? 0.0f : std::min(std::max(st.emaSpan * 1.05f, 0.016f), 0.045f);
     st.smoothDelay += (wantDelay - st.smoothDelay) * std::min(std::max(dt * 3.5f, 0.0f), 0.25f);
 
     const double targetRT = nowSec - (double)st.smoothDelay;
@@ -3508,7 +3743,7 @@ static void OnRemotePawnSmooth(uint8_t* comp)
 
     Vec3 worldDelta = Sub(visPos, actualPos);
     const float wLen = Len(worldDelta);
-    if (wLen > 140.0f) worldDelta = Scale(worldDelta, 140.0f / wLen);
+    if (wLen > 65.0f) worldDelta = Scale(worldDelta, 65.0f / wLen);
     float deltaYaw = WrapPi(visYaw - actualYaw);
     deltaYaw = std::min(std::max(deltaYaw, -0.8f), 0.8f);
 
@@ -3531,22 +3766,129 @@ static void OnRemotePawnSmooth(uint8_t* comp)
     }
 }
 
+struct RemoteFrameCacheEntry {
+    long lastFrame = -1;
+    int n = 0;
+    uint8_t* mesh = nullptr;
+    DWORD lastTick = 0;
+    Pose frozen[kMaxBones];
+};
+
+static bool IsRemotePawnMeshProtected(uint8_t* comp, int& outCount, uint8_t*& outMesh)
+{
+    outCount = 0;
+    outMesh = nullptr;
+    __try {
+        if (!comp) return false;
+        uint8_t* owner = *(uint8_t**)(comp + kCompOwner);
+        if (!owner || owner == g_pawn) return false;
+        if (*(uint8_t**)(owner + kPawnMesh) != comp) return false;
+        float* bases = *(float**)(comp + kCompSpaceBases);
+        int n = *(int*)(comp + kCompSpaceBases + 4);
+        uint8_t* mesh = *(uint8_t**)(comp + kCompSkelMesh);
+        if (!bases || !mesh || n <= 0 || n > kMaxBones) return false;
+        outCount = n;
+        outMesh = mesh;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool ReadCompBasesProtected(uint8_t* comp, int n, Pose* out)
+{
+    __try {
+        const float* bases = *(const float**)(comp + kCompSpaceBases);
+        if (!bases) return false;
+        for (int i = 0; i < n; ++i) out[i] = Load(bases + i * 16);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool WriteCompBasesProtected(uint8_t* comp, int n, const Pose* src)
+{
+    __try {
+        float* bases = *(float**)(comp + kCompSpaceBases);
+        if (!bases) return false;
+        for (int i = 0; i < n; ++i) Store(src[i], bases + i * 16);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static void LogExtraSkelProtected(uint8_t* comp)
+{
+    if (g_legDbgFrames <= 0 || !comp || !g_pawn) return;
+    __try {
+        uint8_t* pawnMesh = *(uint8_t**)((uint8_t*)g_pawn + kPawnMesh);
+        uint8_t* owner = *(uint8_t**)(comp + kCompOwner);
+        if (comp != pawnMesh && owner == (uint8_t*)g_pawn) {
+            Log("legdbg extra-skel comp=%p (%ls) flags=%X", comp, SkelName(comp), *(uint32_t*)(comp + kCompFlags));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static void HookSkelRemoteStep(uint8_t* comp)
+{
+    static DWORD s_lastPrune = 0;
+    const DWORD nowMs = GetTickCount();
+    if (nowMs - s_lastPrune >= 250u) {
+        s_lastPrune = nowMs;
+        CameraPruneRemotePawnStates();
+    }
+
+    int remN = 0;
+    uint8_t* remMesh = nullptr;
+    if (IsRemotePawnMeshProtected(comp, remN, remMesh)) {
+        static std::unordered_map<uint8_t*, RemoteFrameCacheEntry> s_frameCache;
+        if (s_frameCache.size() > 32) {
+            for (auto it = s_frameCache.begin(); it != s_frameCache.end(); ) {
+                if (nowMs - it->second.lastTick > 2000u) it = s_frameCache.erase(it);
+                else ++it;
+            }
+        }
+        const long gf = GameFrameCount();
+        static long s_cacheHits = 0;
+        static DWORD s_cacheLogAt = 0;
+        auto it = s_frameCache.find(comp);
+        if (it != s_frameCache.end() && it->second.lastFrame == gf && it->second.n == remN && it->second.mesh == remMesh) {
+            WriteCompBasesProtected(comp, remN, it->second.frozen);
+            ++s_cacheHits;
+            if (g_cfg.logFps && nowMs - s_cacheLogAt >= 3000u) {
+                Log("ik: remote frame cache replayed %ld pass-2 calls (0.000 uu stereo delta)", s_cacheHits);
+                s_cacheHits = 0;
+                s_cacheLogAt = nowMs;
+            }
+            return;
+        }
+        OnRemoteSkelPose(comp);
+        OnRemotePawnSmooth(comp);
+        if (s_frameCache.find(comp) != s_frameCache.end() || s_frameCache.size() < 32) {
+            auto& ent = s_frameCache[comp];
+            if (ReadCompBasesProtected(comp, remN, ent.frozen)) {
+                ent.lastFrame = gf;
+                ent.n = remN;
+                ent.mesh = remMesh;
+                ent.lastTick = nowMs;
+            }
+        }
+        return;
+    }
+
+    OnRemoteSkelPose(comp);
+    OnRemotePawnSmooth(comp);
+}
+
 int __fastcall HookSkelUpdate(void* self, void* edx, uint8_t* comp, void* arg)
 {
     int r = g_origSkelUpdate(self, edx, comp, arg);
-    if (g_legDbgFrames > 0 && comp && g_pawn) {
-        __try {
-            uint8_t* pawnMesh = *(uint8_t**)((uint8_t*)g_pawn + kPawnMesh);
-            uint8_t* owner = *(uint8_t**)(comp + kCompOwner);
-            if (comp != pawnMesh && owner == (uint8_t*)g_pawn) {
-                Log("legdbg extra-skel comp=%p (%ls) flags=%X", comp, SkelName(comp), *(uint32_t*)(comp + kCompFlags));
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    }
+    LogExtraSkelProtected(comp);
     OnSkelPose(comp);
     if (comp && comp == g_armComp && g_armOurs && !g_armBindOff) ArmModelBindPose(comp);
-    OnRemoteSkelPose(comp);
-    OnRemotePawnSmooth(comp);
+    HookSkelRemoteStep(comp);
     return r;
 }
 

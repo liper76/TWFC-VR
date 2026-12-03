@@ -167,6 +167,18 @@ static bool IsSmallNonBlockingProp(uintptr_t actor)
     return ok;
 }
 
+static bool IsPawnActor(uintptr_t actor)
+{
+    if (!actor || !IsLiveObject(actor)) return false;
+    uintptr_t cls = ObjClass(actor);
+    if (!cls) return false;
+    static uintptr_t s_pawnCls = 0;
+    if (!s_pawnCls && EngineReady()) s_pawnCls = FindObject("Engine.Pawn");
+    if (s_pawnCls && IsA(actor, s_pawnCls)) return true;
+    char cn[96] = {};
+    return ObjName(cls, cn, sizeof cn) && strstr(cn, "Pawn") != nullptr;
+}
+
 static int g_wallDbg = 0;
 void CameraWallDebug(int on) { g_wallDbg = on; Log("debug: walldbg %d", on); }
 
@@ -214,6 +226,7 @@ static std::atomic<float> g_plHeadDropUU{ 0.0f };
 static volatile DWORD g_aimHitTick;
 static std::atomic<bool>  g_plClimbing{ false };
 static std::atomic<bool>  g_plClimbHand[2] = { false, false };
+static std::atomic<bool>  g_tightWallActive{ false };
 
 struct ClimbVelSample { DWORD tick; Vec3 vel; };
 
@@ -265,6 +278,7 @@ float CameraCylCenterDeltaUU(){ return g_plCylCenterDeltaUU.load(std::memory_ord
 float CameraBaseVerticalShiftUU(){ return g_baseVertShiftUU.load(std::memory_order_relaxed); }
 float CameraHeadDropUU()      { return g_plHeadDropUU.load(std::memory_order_relaxed); }
 bool  CameraIsClimbing()      { return g_plClimbing.load(std::memory_order_relaxed); }
+bool  CameraTightWallActive() { return g_tightWallActive.load(std::memory_order_relaxed); }
 bool  CameraClimbHandActive(int hand) { return (hand == 0 || hand == 1) && g_plClimbHand[hand].load(std::memory_order_relaxed); }
 bool  CameraClimbHandWorld(int hand, float posOut[3])
 {
@@ -386,7 +400,7 @@ static Vec3 SolveHandWallStop(int h, uintptr_t pawn, const Vec3& headW, const Ve
         float af[3] = { a.x, a.y, a.z }, bf[3] = { b.x, b.y, b.z };
         float hpf[3] = {}, hnf[3] = {};
         if (!WorldHandSweep(pawn, af, bf, ext, hpf, hnf, &ht, &ha)) return false;
-        if (IsMovablePropActor(ha)) return false;
+        if (IsMovablePropActor(ha) || IsPawnActor(ha)) return false;
         hp = { hpf[0], hpf[1], hpf[2] };
         hn = { hnf[0], hnf[1], hnf[2] };
         return true;
@@ -723,8 +737,277 @@ static void SolveSelfBodyCollision(uintptr_t pawn, const Vec3& headW, const Vec3
     g_selfCol.lastTick = now;
 }
 
+namespace {
+struct PawnCylOffsets {
+    bool init = false;
+    int colComp = -1, cylComp = -1, colCtrl = -1, ctrlCyl = -1, ctrlRadPad = -1;
+    int rad = -1, h = -1, crouchRad = -1;
+    int loc = -1, vel = -1, phys = -1, base = -1, accel = -1;
+    int gs = -1, acc = -1, jumpZ = -1, hp = -1;
+    int forceNet = -1, netDirty = -1;
+    uint32_t mForceNet = 0, mNetDirty = 0;
+
+    void Ensure() {
+        if (init || !EngineReady()) return;
+        init = true;
+        colComp    = PropOffset("Engine.Actor.CollisionComponent");
+        cylComp    = PropOffset("Engine.Pawn.CylinderComponent");
+        colCtrl    = PropOffset("TransGame.TnPawn._CollisionController");
+        ctrlCyl    = PropOffset("TransGame.TnPawnCollisionController._PawnCylinderComponent");
+        ctrlRadPad = PropOffset("TransGame.TnPawnCollisionController.PawnCylinderRadiusPadding");
+        crouchRad  = PropOffset("Engine.Pawn.CrouchRadius");
+        rad        = PropOffset("Engine.CylinderComponent.CollisionRadius");
+        h          = PropOffset("Engine.CylinderComponent.CollisionHeight");
+        loc        = PropOffset("Engine.Actor.Location");
+        vel        = PropOffset("Engine.Actor.Velocity");
+        phys       = PropOffset("Engine.Actor.Physics");
+        base       = PropOffset("Engine.Actor.Base");
+        accel      = PropOffset("Engine.Actor.Acceleration");
+        gs         = PropOffset("Engine.Pawn.GroundSpeed");
+        acc        = PropOffset("Engine.Pawn.AccelRate");
+        jumpZ      = PropOffset("Engine.Pawn.JumpZ");
+        hp         = PropOffset("Engine.Pawn.Health");
+        forceNet   = PropOffset("Engine.Actor.bForceNetUpdate", &mForceNet);
+        netDirty   = PropOffset("Engine.Actor.bNetDirty", &mNetDirty);
+        Log("physloc: WFC offsets col+%X cyl+%X ctrl+%X(+%X pad+%X) rad+%X h+%X loc+%X vel+%X phys+%X base+%X gs+%X acc+%X jumpZ+%X hp+%X",
+            colComp, cylComp, colCtrl, ctrlCyl, ctrlRadPad, rad, h, loc, vel, phys, base, gs, acc, jumpZ, hp);
+    }
+} g_cylO;
+
+inline bool SameLiveObj(uintptr_t obj, uintptr_t cls, uint32_t fn)
+{
+    return obj && cls && IsLiveObject(obj) && ObjClass(obj) == cls && ReadU32(obj + 4) == fn;
+}
+
+inline float CylReadF(uintptr_t a, float fallback)
+{
+    float v = fallback;
+    return (ReadMem(a, &v, 4) && isfinite(v)) ? v : fallback;
+}
+
+inline void CylWriteF(uintptr_t a, float v)
+{
+    SIZE_T w = 0; WriteProcessMemory(GetCurrentProcess(), (LPVOID)a, &v, 4, &w);
+}
+
+inline void CylWriteVec(uintptr_t a, const Vec3& v)
+{
+    float f[3] = { v.x, v.y, v.z };
+    SIZE_T w = 0; WriteProcessMemory(GetCurrentProcess(), (LPVOID)a, f, 12, &w);
+}
+
+inline void SetActorBit(uintptr_t actor, int off, uint32_t mask)
+{
+    if (!actor || off < 0 || !mask) return;
+    bool ok = false;
+    uint32_t v = ReadU32(actor + off, &ok);
+    if (ok && !(v & mask)) {
+        v |= mask;
+        SIZE_T w = 0;
+        WriteProcessMemory(GetCurrentProcess(), (LPVOID)(actor + off), &v, 4, &w);
+    }
+}
+
+// Probe APawn::GetCylinderRadius (vt +0x1DC) and GetCylinderHeight (vt +0x1E0)
+int ProbePawnCylGetter(uintptr_t p, uint32_t vtOff)
+{
+    if (!p || !IsLiveObject(p)) return -1;
+    uint32_t vt = ReadU32(p);
+    if (!vt) return -1;
+    uint32_t fn = ReadU32(vt + vtOff);
+    if (!fn) return -1;
+    uint8_t code[7] = {};
+    if (!ReadMem(fn, code, sizeof(code))) return -1;
+    // fld dword ptr [ecx + disp32] (D9 81 xx xx xx xx); ret (C3)
+    if (code[0] == 0xD9 && code[1] == 0x81 && code[6] == 0xC3) {
+        uint32_t disp = 0;
+        memcpy(&disp, code + 2, 4);
+        if (disp >= 0x40 && disp < 0x1000) return (int)disp;
+    }
+    return -1;
+}
+
+void ApplyPawnCylSizeAll(uintptr_t targetPawn, uintptr_t comp, float r, float h)
+{
+    g_cylO.Ensure();
+    if (targetPawn && IsLiveObject(targetPawn)) {
+        EngineSetPawnCollisionSize(targetPawn, r, h);
+        if (comp) EngineSetCylinderSize(comp, r, h);
+        uintptr_t c2 = (g_cylO.cylComp > 0) ? ReadU32(targetPawn + g_cylO.cylComp) : 0;
+        if (c2 && c2 != comp) EngineSetCylinderSize(c2, r, h);
+        if (g_cylO.colCtrl > 0 && g_cylO.ctrlCyl > 0) {
+            uintptr_t cc = ReadU32(targetPawn + g_cylO.colCtrl);
+            uintptr_t c3 = (cc && IsLiveObject(cc)) ? ReadU32(cc + g_cylO.ctrlCyl) : 0;
+            if (c3 && c3 != comp && c3 != c2) EngineSetCylinderSize(c3, r, h);
+        }
+        if (g_cylO.crouchRad > 0) CylWriteF(targetPawn + g_cylO.crouchRad, r);
+        int pR = ProbePawnCylGetter(targetPawn, 0x1DC);
+        int pH = ProbePawnCylGetter(targetPawn, 0x1E0);
+        if (pR > 0) CylWriteF(targetPawn + pR, r);
+        if (pH > 0) CylWriteF(targetPawn + pH, h);
+    } else if (comp) {
+        EngineSetCylinderSize(comp, r, h);
+    }
+}
+
+struct RemotePawnSync {
+    uintptr_t comp = 0, compCls = 0, pawnCls = 0;
+    uint32_t compName = 0, pawnName = 0;
+    float savedRadius = 0.0f, savedHeight = 0.0f, savedRadPad = -1.0f;
+    float savedPawnCylR = 0.0f, savedPawnCylH = 0.0f;
+    int savedPawnCylROff = -1, savedPawnCylHOff = -1;
+    bool tightApplied = false;
+    bool climbApplied = false;
+    DWORD lastSeenTick = 0;
+};
+std::unordered_map<uintptr_t, RemotePawnSync> g_remotePawnSync;
+
+void RestoreRemotePawnSync(uintptr_t remotePawn, RemotePawnSync& st)
+{
+    if (st.tightApplied && st.savedRadius > 0.0f && SameLiveObj(remotePawn, st.pawnCls, st.pawnName)) {
+        if (SameLiveObj(st.comp, st.compCls, st.compName)) {
+            ApplyPawnCylSizeAll(remotePawn, st.comp, st.savedRadius, st.savedHeight > 10.0f ? st.savedHeight : st.savedRadius);
+        }
+        if (st.savedPawnCylROff > 0 && st.savedPawnCylR > 1.0f) CylWriteF(remotePawn + st.savedPawnCylROff, st.savedPawnCylR);
+        if (st.savedPawnCylHOff > 0 && st.savedPawnCylH > 1.0f) CylWriteF(remotePawn + st.savedPawnCylHOff, st.savedPawnCylH);
+        if (st.savedRadPad >= 0.0f && g_cylO.colCtrl > 0 && g_cylO.ctrlRadPad > 0) {
+            uintptr_t cc = ReadU32(remotePawn + g_cylO.colCtrl);
+            if (cc && IsLiveObject(cc)) CylWriteF(cc + g_cylO.ctrlRadPad, st.savedRadPad);
+        }
+    }
+    if (st.climbApplied && g_cylO.phys > 0 && SameLiveObj(remotePawn, st.pawnCls, st.pawnName)) {
+        uint8_t falling = 2;
+        SIZE_T w = 0;
+        WriteProcessMemory(GetCurrentProcess(), (LPVOID)(remotePawn + g_cylO.phys), &falling, 1, &w);
+    }
+    st.tightApplied = false;
+    st.climbApplied = false;
+    st.comp = 0;
+    st.savedRadius = st.savedHeight = 0.0f;
+    st.savedRadPad = -1.0f;
+    st.savedPawnCylR = st.savedPawnCylH = 0.0f;
+    st.savedPawnCylROff = st.savedPawnCylHOff = -1;
+}
+}   // namespace
+
+void CameraSyncRemotePawnState(uintptr_t remotePawn, bool wantTightCol, bool climbing, bool inVehicle, const float remoteLoc[3])
+{
+    (void)remoteLoc;
+    g_cylO.Ensure();
+    if (!g_cylO.init || !remotePawn || !IsLiveObject(remotePawn)) return;
+    if ((uintptr_t)g_fpPawn.load(std::memory_order_relaxed) == remotePawn || remotePawn == g_pl.pawn) return;
+    if (g_cylO.colComp < 0 || g_cylO.rad < 0 || g_cylO.h < 0) return;
+
+    const DWORD now = GetTickCount();
+    if (g_remotePawnSync.find(remotePawn) == g_remotePawnSync.end() && g_remotePawnSync.size() >= 32) return;
+    RemotePawnSync& st = g_remotePawnSync[remotePawn];
+    st.lastSeenTick = now;
+
+    uintptr_t curComp = ReadU32(remotePawn + g_cylO.colComp);
+    if (!curComp && g_cylO.cylComp > 0) curComp = ReadU32(remotePawn + g_cylO.cylComp);
+
+    const uint32_t pName = ReadU32(remotePawn + 4);
+    const uintptr_t pCls = ObjClass(remotePawn);
+    if (st.pawnCls && !SameLiveObj(remotePawn, st.pawnCls, st.pawnName)) {
+        st = RemotePawnSync{};
+        st.lastSeenTick = now;
+    }
+    st.pawnCls = pCls;
+    st.pawnName = pName;
+
+    // 1) Mirror peer's 28 uu TightWallApproach collision cylinder so both clients agree on contact radius
+    if (wantTightCol && !inVehicle && curComp && IsLiveObject(curComp)) {
+        if (!st.tightApplied || curComp != st.comp || !SameLiveObj(st.comp, st.compCls, st.compName)) {
+            if (st.tightApplied) RestoreRemotePawnSync(remotePawn, st);
+            float r = CylReadF(curComp + g_cylO.rad, 0.0f);
+            float h = CylReadF(curComp + g_cylO.h, r);
+            if (r >= 8.0f && r <= 900.0f && h >= 10.0f && h <= 2000.0f && h >= 120.0f) {
+                st.comp = curComp;
+                st.compCls = ObjClass(curComp);
+                st.compName = ReadU32(curComp + 4);
+                st.savedRadius = r;
+                st.savedHeight = h;
+                st.savedPawnCylROff = ProbePawnCylGetter(remotePawn, 0x1DC);
+                st.savedPawnCylHOff = ProbePawnCylGetter(remotePawn, 0x1E0);
+                float pr = (st.savedPawnCylROff > 0) ? CylReadF(remotePawn + st.savedPawnCylROff, 0.0f) : 0.0f;
+                float ph = (st.savedPawnCylHOff > 0) ? CylReadF(remotePawn + st.savedPawnCylHOff, 0.0f) : 0.0f;
+                st.savedPawnCylR = (pr >= 8.0f && pr <= 900.0f) ? pr : 0.0f;
+                st.savedPawnCylH = (ph >= 10.0f && ph <= 2000.0f) ? ph : 0.0f;
+                st.savedRadPad = -1.0f;
+                if (g_cylO.colCtrl > 0 && g_cylO.ctrlRadPad > 0) {
+                    uintptr_t cc = ReadU32(remotePawn + g_cylO.colCtrl);
+                    if (cc && IsLiveObject(cc)) {
+                        float pad = CylReadF(cc + g_cylO.ctrlRadPad, -1.0f);
+                        if (pad >= 0.0f && pad < 500.0f) {
+                            st.savedRadPad = pad;
+                            CylWriteF(cc + g_cylO.ctrlRadPad, 0.0f);
+                        }
+                    }
+                }
+                const float want = fminf(r, 28.0f);
+                if (r > want + 0.5f || pr > want + 0.5f) {
+                    ApplyPawnCylSizeAll(remotePawn, curComp, want, h);
+                    Log("physloc: remote %08X Boneworks hitbox ON (%.1f -> %.1f uu, pawn+0x%X %.1f)",
+                        (unsigned)remotePawn, r, want, st.savedPawnCylROff > 0 ? st.savedPawnCylROff : 0, pr);
+                }
+                st.tightApplied = true;
+            }
+        } else {
+            const float want = fminf(st.savedRadius, 28.0f);
+            float curR = CylReadF(curComp + g_cylO.rad, 0.0f);
+            float curPR = (st.savedPawnCylROff > 0) ? CylReadF(remotePawn + st.savedPawnCylROff, 0.0f) : 0.0f;
+            float curH = CylReadF(curComp + g_cylO.h, st.savedHeight);
+            if ((st.savedRadius > want + 0.5f || st.savedPawnCylR > want + 0.5f) &&
+                (curR > want + 1.0f || curPR > want + 1.0f)) {
+                ApplyPawnCylSizeAll(remotePawn, curComp, want, curH > 10.0f ? curH : st.savedHeight);
+            }
+        }
+    } else if (st.tightApplied) {
+        Log("physloc: remote %08X Boneworks hitbox OFF (restored %.1f uu)", (unsigned)remotePawn, st.savedRadius);
+        bool keepClimb = st.climbApplied;
+        RestoreRemotePawnSync(remotePawn, st);
+        st.climbApplied = keepClimb;
+    }
+
+    // 2) Keep climbing SimulatedProxy pawns in PHYS_Flying with zero velocity so gravity never sags/jitters them
+    if (climbing && !inVehicle) {
+        if (g_cylO.phys > 0) {
+            uint8_t curPhys = 0;
+            if (!ReadMem(remotePawn + g_cylO.phys, &curPhys, 1) || curPhys != 4) {
+                uint8_t flying = 4;
+                SIZE_T w = 0;
+                WriteProcessMemory(GetCurrentProcess(), (LPVOID)(remotePawn + g_cylO.phys), &flying, 1, &w);
+            }
+        }
+        if (g_cylO.vel > 0) CylWriteVec(remotePawn + g_cylO.vel, { 0.0f, 0.0f, 0.0f });
+        if (g_cylO.accel > 0) CylWriteVec(remotePawn + g_cylO.accel, { 0.0f, 0.0f, 0.0f });
+        st.climbApplied = true;
+    } else if (st.climbApplied) {
+        if (g_cylO.phys > 0) {
+            uint8_t falling = 2;
+            SIZE_T w = 0;
+            WriteProcessMemory(GetCurrentProcess(), (LPVOID)(remotePawn + g_cylO.phys), &falling, 1, &w);
+        }
+        st.climbApplied = false;
+    }
+}
+
+void CameraPruneRemotePawnStates()
+{
+    if (g_remotePawnSync.empty()) return;
+    const DWORD now = GetTickCount();
+    for (auto it = g_remotePawnSync.begin(); it != g_remotePawnSync.end(); ) {
+        if (now - it->second.lastSeenTick > 650u || !SameLiveObj(it->first, it->second.pawnCls, it->second.pawnName)) {
+            RestoreRemotePawnSync(it->first, it->second);
+            it = g_remotePawnSync.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 // Boneworks/Bonelab physical locomotion & hitbox controller (Stage 3.4 - 3.8):
-//   - Narrow single-player robot wall hitbox (40 uu) + telescopic crouch/leg-tuck capsule via EngineSetPawnCollisionSize
+//   - Narrow robot wall hitbox (28 uu) + telescopic crouch/leg-tuck capsule via EngineSetPawnCollisionSize
 //   - Hand climbing & auto-mantling on solid ledges/walls (PHYS_Flying + collision-checked FarMoveActor + vault fling)
 //   - Crouch-jump & IRL spring takeoff boost + mid-air inertia + critically-damped landing knee-spring
 //   - Bonelab sprint via GroundSpeed + weighty AccelRate inertia + subtle horizontal wall pushback
@@ -735,87 +1018,18 @@ static void UpdateBoneworksLocomotion(uintptr_t pawn, bool robotForm, bool onTur
     static float savedRadius = 0.0f, savedHeight = 0.0f, savedTarget = 0.0f, savedRadPad = -1.0f;
     static float savedPawnCylR = 0.0f, savedPawnCylH = 0.0f;
     static int savedPawnCylROff = -1, savedPawnCylHOff = -1;
-    auto sameObj = [](uintptr_t obj, uintptr_t cls, uint32_t fn) -> bool {
-        return obj && cls && IsLiveObject(obj) && ObjClass(obj) == cls && ReadU32(obj + 4) == fn;
-    };
-    // Probe APawn::GetCylinderRadius (vt +0x1DC) and GetCylinderHeight (vt +0x1E0):
-    // In WFC, ATnPawn overrides vt +0x174 to AActor::SetCollisionSize, which updates
-    // CylinderComponent (+0x1B4/+0x1B0) but leaves APawn's cached CylinderRadius (+0x218)
-    // and CylinderHeight (+0x214) at Default__TnPawn (175/200 uu). UWorld::MoveActor,
-    // FindSpot, CheckEncroachment and APawn::stepUp sweep walls with vt +0x1D8
-    // (GetCylinderExtent -> vt +0x1DC / vt +0x1E0), blocking wall approach at ~1 m.
-    auto probePawnCylGetter = [](uintptr_t p, uint32_t vtOff) -> int {
-        if (!p || !IsLiveObject(p)) return -1;
-        uint32_t vt = ReadU32(p);
-        if (!vt) return -1;
-        uint32_t fn = ReadU32(vt + vtOff);
-        if (!fn) return -1;
-        uint8_t code[7] = {};
-        if (!ReadMem(fn, code, sizeof(code))) return -1;
-        // fld dword ptr [ecx + disp32] (D9 81 xx xx xx xx); ret (C3)
-        if (code[0] == 0xD9 && code[1] == 0x81 && code[6] == 0xC3) {
-            uint32_t disp = 0;
-            memcpy(&disp, code + 2, 4);
-            if (disp >= 0x40 && disp < 0x1000) return (int)disp;
-        }
-        return -1;
-    };
-
-    static int oColComp = -2, oCylComp = -2, oColCtrl = -2, oCtrlCyl = -2, oCtrlRadPad = -2, oRad = -2, oH = -2, oCrouchRad = -2;
-    static int oLoc = -2, oVel = -2, oPhys = -2, oBase = -2, oAccel = -2, oGS = -2, oAcc = -2, oJumpZ = -2, oHp = -2;
-    if (oColComp == -2 && EngineReady()) {
-        oColComp   = PropOffset("Engine.Actor.CollisionComponent");
-        oCylComp   = PropOffset("Engine.Pawn.CylinderComponent");
-        oColCtrl   = PropOffset("TransGame.TnPawn._CollisionController");
-        oCtrlCyl   = PropOffset("TransGame.TnPawnCollisionController._PawnCylinderComponent");
-        oCtrlRadPad= PropOffset("TransGame.TnPawnCollisionController.PawnCylinderRadiusPadding");
-        oCrouchRad = PropOffset("Engine.Pawn.CrouchRadius");
-        oRad       = PropOffset("Engine.CylinderComponent.CollisionRadius");
-        oH         = PropOffset("Engine.CylinderComponent.CollisionHeight");
-        oLoc       = PropOffset("Engine.Actor.Location");
-        oVel       = PropOffset("Engine.Actor.Velocity");
-        oPhys      = PropOffset("Engine.Actor.Physics");
-        oBase      = PropOffset("Engine.Actor.Base");
-        oAccel     = PropOffset("Engine.Actor.Acceleration");
-        oGS        = PropOffset("Engine.Pawn.GroundSpeed");
-        oAcc       = PropOffset("Engine.Pawn.AccelRate");
-        oJumpZ     = PropOffset("Engine.Pawn.JumpZ");
-        oHp        = PropOffset("Engine.Pawn.Health");
-        Log("physloc: WFC offsets col+%X cyl+%X ctrl+%X(+%X pad+%X) rad+%X h+%X loc+%X vel+%X phys+%X base+%X gs+%X acc+%X jumpZ+%X hp+%X",
-            oColComp, oCylComp, oColCtrl, oCtrlCyl, oCtrlRadPad, oRad, oH, oLoc, oVel, oPhys, oBase, oGS, oAcc, oJumpZ, oHp);
-    }
-
-    auto readF = [](uintptr_t a, float fallback) -> float {
-        float v = fallback;
-        return (ReadMem(a, &v, 4) && isfinite(v)) ? v : fallback;
-    };
-    auto writeF = [](uintptr_t a, float v) {
-        SIZE_T w = 0; WriteProcessMemory(GetCurrentProcess(), (LPVOID)a, &v, 4, &w);
-    };
-    auto writeVec = [](uintptr_t a, const Vec3& v) {
-        float f[3] = { v.x, v.y, v.z };
-        SIZE_T w = 0; WriteProcessMemory(GetCurrentProcess(), (LPVOID)a, f, 12, &w);
-    };
-    auto setCyl = [&](uintptr_t targetPawn, uintptr_t comp, float r, float h) {
-        if (targetPawn && IsLiveObject(targetPawn)) {
-            EngineSetPawnCollisionSize(targetPawn, r, h);
-            if (comp) EngineSetCylinderSize(comp, r, h);
-            uintptr_t c2 = (oCylComp > 0) ? ReadU32(targetPawn + oCylComp) : 0;
-            if (c2 && c2 != comp) EngineSetCylinderSize(c2, r, h);
-            if (oColCtrl > 0 && oCtrlCyl > 0) {
-                uintptr_t cc = ReadU32(targetPawn + oColCtrl);
-                uintptr_t c3 = (cc && IsLiveObject(cc)) ? ReadU32(cc + oCtrlCyl) : 0;
-                if (c3 && c3 != comp && c3 != c2) EngineSetCylinderSize(c3, r, h);
-            }
-            if (oCrouchRad > 0) writeF(targetPawn + oCrouchRad, r);
-            int pR = probePawnCylGetter(targetPawn, 0x1DC);
-            int pH = probePawnCylGetter(targetPawn, 0x1E0);
-            if (pR > 0) writeF(targetPawn + pR, r);
-            if (pH > 0) writeF(targetPawn + pH, h);
-        } else if (comp) {
-            EngineSetCylinderSize(comp, r, h);
-        }
-    };
+    g_cylO.Ensure();
+    const int oColComp = g_cylO.colComp, oCylComp = g_cylO.cylComp, oColCtrl = g_cylO.colCtrl;
+    const int oCtrlCyl = g_cylO.ctrlCyl, oCtrlRadPad = g_cylO.ctrlRadPad, oRad = g_cylO.rad;
+    const int oH = g_cylO.h, oCrouchRad = g_cylO.crouchRad;
+    const int oLoc = g_cylO.loc, oVel = g_cylO.vel, oPhys = g_cylO.phys, oBase = g_cylO.base;
+    const int oAccel = g_cylO.accel, oGS = g_cylO.gs, oAcc = g_cylO.acc, oJumpZ = g_cylO.jumpZ, oHp = g_cylO.hp;
+    auto sameObj = SameLiveObj;
+    auto probePawnCylGetter = ProbePawnCylGetter;
+    auto readF = CylReadF;
+    auto writeF = CylWriteF;
+    auto writeVec = CylWriteVec;
+    auto setCyl = ApplyPawnCylSizeAll;
 
     const DWORD now = GetTickCount();
     static bool s_prevRobot = false;
@@ -921,6 +1135,7 @@ static void UpdateBoneworksLocomotion(uintptr_t pawn, bool robotForm, bool onTur
         savedPawnCylR = savedPawnCylH = 0.0f; savedPawnCylROff = savedPawnCylHOff = -1;
         g_pl.curCylH = g_pl.savedCylH = 0.0f;
     }
+    g_tightWallActive.store(wantTight && savedComp != 0, std::memory_order_relaxed);
 
     if (!g_pl.qpcFreq.QuadPart) QueryPerformanceFrequency(&g_pl.qpcFreq);
     LARGE_INTEGER qpcNow; QueryPerformanceCounter(&qpcNow);
@@ -1012,7 +1227,9 @@ static void UpdateBoneworksLocomotion(uintptr_t pawn, bool robotForm, bool onTur
                 float pa[3] = { ox, oy, oz };
                 float pb[3] = { ox + step.x, oy + step.y, oz };
                 float hp[3] = {}, hn[3] = {}, ht = 1.0f; uintptr_t ha = 0;
-                if (WorldWallSweep(pawn, pa, pb, rExt, hp, hn, &ht, &ha) && !IsSmallNonBlockingProp(ha)) {
+                if (!WorldWallSweep(pawn, pa, pb, rExt, hp, hn, &ht, &ha) ||
+                    IsSmallNonBlockingProp(ha) || IsPawnActor(ha)) return;
+                {
                     if (!anyHit || ht < bestT) {
                         anyHit = true; bestT = ht;
                         bestN[0] = hn[0]; bestN[1] = hn[1]; bestN[2] = hn[2];
@@ -1401,7 +1618,15 @@ static void UpdateBoneworksLocomotion(uintptr_t pawn, bool robotForm, bool onTur
         if (oBase > 0) { uint32_t zb = 0; SIZE_T w = 0; WriteProcessMemory(GetCurrentProcess(), (LPVOID)(pawn + oBase), &zb, 4, &w); }
         g_pl.climbPhysActive = true;
         Vec3 before = pawnLoc;
-        bool movedOk = movePawnSafe(pawnLoc, delta, true, hasWallOut ? &climbOutN : nullptr);
+        const bool isMpClimb = EngineIsMultiplayer(pawn);
+        bool movedOk = false;
+        if (CLen(delta) >= (isMpClimb ? 0.20f : 0.05f)) {
+            movedOk = movePawnSafe(pawnLoc, delta, true, hasWallOut ? &climbOutN : nullptr);
+        }
+        if (isMpClimb) {
+            SetActorBit(pawn, g_cylO.forceNet, g_cylO.mForceNet);
+            SetActorBit(pawn, g_cylO.netDirty, g_cylO.mNetDirty);
+        }
         Vec3 actual = CSub(pawnLoc, before);
         if (g_cfg.logFps) {
             static DWORD s_lastClimbLog = 0;
@@ -1536,7 +1761,8 @@ static void UpdateBoneworksLocomotion(uintptr_t pawn, bool robotForm, bool onTur
                 wantH = fminf(wantH, fmaxf(availH, savedHeight * 0.50f));
             }
         }
-        const float startThresh = bottomUp ? 3.0f : 14.0f;
+        const bool isMpNow = EngineIsMultiplayer(pawn);
+        const float startThresh = (bottomUp && isMpNow && climbing) ? 5.0f : (bottomUp ? 3.0f : 14.0f);
         if (fabsf(wantH - g_pl.curCylH) >= startThresh ||
             (wantH >= savedHeight - 0.5f && fabsf(g_pl.curCylH - savedHeight) >= 0.5f))
             g_pl.cylResizing = true;
@@ -1546,7 +1772,7 @@ static void UpdateBoneworksLocomotion(uintptr_t pawn, bool robotForm, bool onTur
             newH = g_pl.curCylH + fminf(fmaxf(wantH - g_pl.curCylH, -maxStep), maxStep);
             if (fabsf(wantH - newH) < 1.5f) { newH = wantH; g_pl.cylResizing = false; }
         }
-        if (fabsf(newH - g_pl.curCylH) >= 0.25f) {
+        if (fabsf(newH - g_pl.curCylH) >= ((isMpNow && climbing) ? 1.5f : 0.25f)) {
             float oldH = g_pl.curCylH, oldZ = pawnLoc.z;
             Vec3 preLoc = pawnLoc;
             auto safeCylMove = [&](float dstZ) {
@@ -1736,6 +1962,7 @@ static void UpdateBoneworksLocomotion(uintptr_t pawn, bool robotForm, bool onTur
         for (int h = 0; h < 2; ++h) {
             const PhysHandState& st = g_physHand[h];
             if (!st.valid || !st.touching || now - st.lastTick > 120 || st.pressM <= 0.045f) continue;
+            if (IsPawnActor(st.hitActor)) continue;
             if (h == VRGunHand() && !VRRightEmpty()) continue;
             if (fabsf(st.wallN.z) > 0.65f) continue;   // horizontal walls only
             float excess = fminf(st.pressM - 0.045f, 0.12f) * ws;

@@ -1637,7 +1637,7 @@ struct LanPosePeer {
 
 bool ValidateAndSanitizePosePkt(VrNetPosePkt& p)
 {
-    if (p.magic != kVrPoseMagic || p.version != 1) return false;
+    if (p.magic != kVrPoseMagic || (p.version != 1 && p.version != 2)) return false;
     for (int i = 0; i < 3; ++i) if (!isfinite(p.pawnLoc[i])) return false;
     if (!isfinite(p.bodyYawRad) || !isfinite(p.standEyeM) || !isfinite(p.crouchFrac)) return false;
     auto fixQuat = [](float q[4]) -> bool {
@@ -1658,7 +1658,16 @@ bool ValidateAndSanitizePosePkt(VrNetPosePkt& p)
     p.standEyeM = std::min(std::max(p.standEyeM, 1.35f), 2.00f);
     p.crouchFrac = std::min(std::max(p.crouchFrac, 0.0f), 0.58f);
     p.bodyYawRad = remainderf(p.bodyYawRad, 6.2831853f);
-    p.flags &= 0x3Fu;
+    if (p.version == 1) {
+        p.pelvisYawRad = p.bodyYawRad;
+        p.chestYawRad = p.bodyYawRad;
+        p.version = 2;
+    } else {
+        if (!isfinite(p.pelvisYawRad) || !isfinite(p.chestYawRad)) return false;
+        p.pelvisYawRad = remainderf(p.pelvisYawRad, 6.2831853f);
+        p.chestYawRad = remainderf(p.chestYawRad, 6.2831853f);
+    }
+    p.flags &= 0xFFu;
     return true;
 }
 
@@ -1934,11 +1943,11 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     continue;
                 }
 
-                if (got != (int)sizeof(VrNetPosePkt)) continue;
+                if (got != (int)sizeof(VrNetPosePkt) && got != (int)kVrPosePktV1Size) continue;
                 const bool loopOk = (g_allowLoopbackUntil && (int)(g_allowLoopbackUntil - now) > 0);
 
-                VrNetPosePkt pkt;
-                memcpy(&pkt, rbuf, sizeof(pkt));
+                VrNetPosePkt pkt = {};
+                memcpy(&pkt, rbuf, got);
                 if (!ValidateAndSanitizePosePkt(pkt)) continue;
                 if (pkt.senderId == myId && !loopOk) continue;
 
@@ -1947,7 +1956,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 if (hostActive && !fromBridge && !(loopOk && pkt.senderId == myId)) {
                     if (!registerLanPeer(pKey, from, pkt.senderId, true)) continue;
                 }
-                memcpy(rbuf, &pkt, sizeof(pkt));
+                if (got == (int)sizeof(VrNetPosePkt)) memcpy(rbuf, &pkt, sizeof(pkt));
 
                 {
                     std::lock_guard<std::mutex> lk(g_poseMu);
@@ -2000,7 +2009,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 }
                 if (doSend) {
                     sendPkt.magic = kVrPoseMagic;
-                    sendPkt.version = 1;
+                    sendPkt.version = 2;
                     sendPkt.seq = ++txSeq;
                     sendPkt.senderId = myId;
                     if (dispatchLocalCh2(&sendPkt, sizeof(sendPkt))) {
@@ -3447,8 +3456,8 @@ void NetHandleCommand(const char* args)
     if (!_stricmp(args, "iktest")) {
         VrNetPosePkt tp = {};
         tp.magic = kVrPoseMagic;
-        tp.version = 1;
-        tp.flags = kVrPoseHeadOk | kVrPoseLeftOk | kVrPoseRightOk;
+        tp.version = 2;
+        tp.flags = kVrPoseHeadOk | kVrPoseLeftOk | kVrPoseRightOk | kVrPoseTightCol;
         tp.seq = 777;
         {
             std::lock_guard<std::mutex> lk(g_poseMu);
@@ -3488,22 +3497,30 @@ void NetHandleCommand(const char* args)
         bool urlOk = u1 && u2 && u3 && u4 && u5;
 
         VrNetPosePkt badNaN = {};
-        badNaN.magic = kVrPoseMagic; badNaN.version = 1;
+        badNaN.magic = kVrPoseMagic; badNaN.version = 2;
         badNaN.headQ[3] = badNaN.handQ[0][3] = badNaN.handQ[1][3] = 1.0f;
         badNaN.pawnLoc[0] = NAN;
         bool p1 = !ValidateAndSanitizePosePkt(badNaN);
 
         VrNetPosePkt badZeroQ = {};
-        badZeroQ.magic = kVrPoseMagic; badZeroQ.version = 1;
+        badZeroQ.magic = kVrPoseMagic; badZeroQ.version = 2;
         bool p2 = !ValidateAndSanitizePosePkt(badZeroQ);
 
         VrNetPosePkt bigP = {};
-        bigP.magic = kVrPoseMagic; bigP.version = 1;
+        bigP.magic = kVrPoseMagic; bigP.version = 2;
+        bigP.flags = kVrPoseHeadOk | kVrPoseTightCol | kVrPoseClimbing;
         bigP.headQ[3] = bigP.handQ[0][3] = bigP.handQ[1][3] = 1.0f;
         bigP.standEyeM = 99.0f;
         bigP.handFromHeadM[0][0] = 50.0f;
-        bool p3 = ValidateAndSanitizePosePkt(bigP) && fabsf(bigP.standEyeM - 2.00f) < 1e-4f && fabsf(bigP.handFromHeadM[0][0] - 1.35f) < 1e-4f;
-        bool poseOk = p1 && p2 && p3;
+        bool p3 = ValidateAndSanitizePosePkt(bigP) && fabsf(bigP.standEyeM - 2.00f) < 1e-4f &&
+                  fabsf(bigP.handFromHeadM[0][0] - 1.35f) < 1e-4f &&
+                  (bigP.flags & kVrPoseTightCol) && (bigP.flags & kVrPoseClimbing);
+
+        VrNetPosePkt v1P = {};
+        v1P.magic = kVrPoseMagic; v1P.version = 1; v1P.bodyYawRad = 1.25f;
+        v1P.headQ[3] = v1P.handQ[0][3] = v1P.handQ[1][3] = 1.0f;
+        bool p4 = ValidateAndSanitizePosePkt(v1P) && v1P.version == 2 && fabsf(v1P.pelvisYawRad - 1.25f) < 1e-4f;
+        bool poseOk = p1 && p2 && p3 && p4;
 
         bool dlOk = EngineDisableNetDownloads();
         Log("net: sectest url=%d pose=%d netdl=%d", urlOk ? 1 : 0, poseOk ? 1 : 0, dlOk ? 1 : 0);

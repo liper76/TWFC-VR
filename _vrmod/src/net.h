@@ -144,7 +144,11 @@ enum VrPoseFlags : uint8_t {
     kVrPoseInVehicle  = 1 << 3,
     kVrPoseHasWeapon  = 1 << 4,
     kVrPoseWeaponLeft = 1 << 5,
+    kVrPoseTightCol   = 1 << 6,
+    kVrPoseClimbing   = 1 << 7,
 };
+
+constexpr size_t kVrPosePktV1Size = 124;
 
 #pragma pack(push, 1)
 struct VrNetPosePkt {
@@ -162,9 +166,11 @@ struct VrNetPosePkt {
     float    handFromHeadM[2][3];
     float    handQ[2][4];
     uint8_t  fingerCurl[2][4];
+    float    pelvisYawRad;
+    float    chestYawRad;
 };
 #pragma pack(pop)
-static_assert(sizeof(VrNetPosePkt) == 124, "VrNetPosePkt must be 124 bytes");
+static_assert(sizeof(VrNetPosePkt) == 132, "VrNetPosePkt must be 132 bytes");
 
 constexpr uint32_t kVrMigrMagic = 0x4D525654u; // 'TVRM'
 enum VrMigrKind : uint8_t { kMigrPlan = 1, kMigrBeat = 2 };

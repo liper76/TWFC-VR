@@ -259,6 +259,9 @@ float CameraLandDipUU();                    // critically-damped landing knee-sp
 float CameraCylCenterDeltaUU();             // telescopic capsule center vertical shift (uu)
 float CameraHeadDropUU();                   // total crouch head drop (physical + stick, uu)
 bool  CameraIsClimbing();                   // true while at least one hand grips a wall/ledge
+bool  CameraTightWallActive();                // true when local pawn uses 28 uu TightWallApproach cylinder
+void  CameraSyncRemotePawnState(uintptr_t remotePawn, bool wantTightCol, bool climbing, bool inVehicle, const float remoteLoc[3]);
+void  CameraPruneRemotePawnStates();
 bool  CameraClimbHandActive(int hand);
 bool  CameraClimbHandWorld(int hand, float posOut[3]);
 bool  CameraHandWallContact(int hand, float normalWorld[3], float& pressDepthM);

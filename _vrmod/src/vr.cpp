@@ -1447,8 +1447,9 @@ static void UpdateGestures(XINPUT_GAMEPAD& p, DWORD now)
     // aiming without the zoom button: weapon held with both hands and raised to the ready position (in front of the
     // face, pointing where you look); the raised weapon also shows a sniper scope
     xr.raised = false;
-    XrPosef head;
-    if (xr.viewSpace && LocateHand(xr.viewSpace, t, head)) {
+    XrPosef head = {};
+    const bool haveHead = (xr.viewSpace && LocateHand(xr.viewSpace, t, head));
+    if (haveHead) {
         const XrQuaternionf& o = head.orientation;
         Vec3f hf = { -2 * (o.x * o.z + o.y * o.w), -2 * (o.y * o.z - o.x * o.w), -(1 - 2 * (o.x * o.x + o.y * o.y)) };
         Vec3f hp = { head.position.x, head.position.y, head.position.z };
@@ -1478,14 +1479,60 @@ static void UpdateGestures(XINPUT_GAMEPAD& p, DWORD now)
     // (the left trigger is also some weapons' second action, so this only adds to it)
     if (g_cfg.physicalAim && !IKPawnIsVehicle() && xr.twoHand && xr.raised) p.bLeftTrigger = 255;
 
-    // Physical contact melee: any non-busy hand (including weapon hand) moving >= 1.55 m/s strikes enemies & destructibles
+    // Physical contact melee: requires deliberate arm swing (speed >= MeleeSpeed, >= 0.22 m arc, sustained velocity, vanilla ~950 ms cadence)
+    struct SwingSample { DWORD at; Vec3f relPos; float speed; };
+    static SwingSample s_swingRing[2][16] = {};
+    static int s_swingHead[2] = {};
+    static int s_swingCount[2] = {};
+    if (haveHead) {
+        for (int h = 0; h < 2; ++h) {
+            Vec3f relP = { g_gripPos[h].x - head.position.x, g_gripPos[h].y - head.position.y, g_gripPos[h].z - head.position.z };
+            s_swingRing[h][s_swingHead[h]] = { now, relP, speed[h] };
+            s_swingHead[h] = (s_swingHead[h] + 1) % 16;
+            if (s_swingCount[h] < 16) ++s_swingCount[h];
+        }
+    } else {
+        s_swingCount[0] = s_swingCount[1] = 0;
+    }
+
     bool grenadeNow = xr.grenade || GrenadeHeld() || now - xr.grenadeAt < 1000;
     if (g_cfg.meleeGesture && !grenadeNow && !WheelIsOpen() && !IKPawnIsVehicle() && !WeaponsOnTurret()) {
+        const float minSpeed = fmaxf(g_cfg.meleeSpeed, 1.8f);
         for (int h = 0; h < 2; h++) {
             bool busy = (xr.twoHand && h == S) || (xr.grenade && xr.grenadeHand == h) || g_tg.held[h] >= 0 || PullHoldingProp(h);
             if (busy) continue;
-            bool swinging = speed[h] >= 1.10f;
-            if (MeleeContact(h, swinging, now) && now - xr.meleeAt > 500) {
+            bool swinging = false;
+            if (haveHead && speed[h] >= minSpeed && s_swingCount[h] >= 2) {
+                Vec3f curRel = { g_gripPos[h].x - head.position.x, g_gripPos[h].y - head.position.y, g_gripPos[h].z - head.position.z };
+                float maxDisp = 0.0f;
+                Vec3f maxDispVec = {};
+                int fastFrames = 0;
+                for (int si = 0; si < s_swingCount[h]; ++si) {
+                    const SwingSample& sm = s_swingRing[h][si];
+                    const DWORD age = now - sm.at;
+                    if (age <= 170u) {
+                        Vec3f dv = { curRel.x - sm.relPos.x, curRel.y - sm.relPos.y, curRel.z - sm.relPos.z };
+                        float d = sqrtf(dv.x * dv.x + dv.y * dv.y + dv.z * dv.z);
+                        if (d > maxDisp) { maxDisp = d; maxDispVec = dv; }
+                    }
+                    if (age <= 80u && sm.speed >= minSpeed * 0.55f) ++fastFrames;
+                }
+                float alignDot = 0.0f;
+                if (maxDisp > 0.05f && speed[h] > 0.1f) {
+                    alignDot = (velocity[h].x * maxDispVec.x + velocity[h].y * maxDispVec.y + velocity[h].z * maxDispVec.z)
+                               / (speed[h] * maxDisp);
+                }
+                swinging = (maxDisp >= 0.22f) && (fastFrames >= 2) && (alignDot > 0.30f);
+                if (g_cfg.logFps) {
+                    static DWORD s_swLogAt[2] = {};
+                    if (swinging || now - s_swLogAt[h] >= 250u) {
+                        s_swLogAt[h] = now;
+                        Log("vr: melee swing probe h=%d spd=%.2f disp=%.3f fast=%d dot=%.2f -> sw=%d",
+                            h, speed[h], maxDisp, fastFrames, alignDot, swinging ? 1 : 0);
+                    }
+                }
+            }
+            if (MeleeContact(h, swinging, now) && now - xr.meleeAt >= 950) {
                 xr.meleeAt = now;
                 xr.meleePulse = 10;
                 g_meleeDir[0] = velocity[h].x;
