@@ -7,6 +7,7 @@
 #include <vector>
 #include <algorithm>
 #include <windows.h>
+#include "vr_kenney_atlas.h"
 
 enum VRIconKind {
     kVRIcoNone = -1,
@@ -518,6 +519,191 @@ inline void RenderBadge(VRIconKind kind, int S, bool rgba, std::vector<uint32_t>
             }
         }
     }
+}
+
+// Draws a crisp tiny 5x7 'L' or 'R' pill badge in the top corner (for Valve Index L/R A&B and WMR L/R pads).
+inline void DrawCornerHandTag(uint32_t* buf, int W, int H, int ox, int oy, int iconSize, char handTag, bool premul, bool rgba)
+{
+    if (handTag != 'L' && handTag != 'R') return;
+    static const uint8_t kGlyphL[7] = { 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F };
+    static const uint8_t kGlyphR[7] = { 0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11 };
+    const uint8_t* g = (handTag == 'L') ? kGlyphL : kGlyphR;
+    const int sc = (iconSize >= 64) ? 2 : 1;
+    const int pw = 5 * sc + 4 * sc;
+    const int ph = 7 * sc + 4 * sc;
+    const int px0 = (handTag == 'L') ? (ox + 1) : (ox + iconSize - pw - 1);
+    const int py0 = oy + 1;
+    const float br = (handTag == 'L') ? 0.12f : 0.92f;
+    const float bg = (handTag == 'L') ? 0.72f : 0.56f;
+    const float bb = (handTag == 'L') ? 0.96f : 0.14f;
+    auto cl = [](float v) -> uint32_t { return v <= 0.0f ? 0u : v >= 255.0f ? 255u : (uint32_t)v; };
+    for (int y = 0; y < ph; y++) {
+        int dy = py0 + y; if (dy < 0 || dy >= H) continue;
+        for (int x = 0; x < pw; x++) {
+            int dx = px0 + x; if (dx < 0 || dx >= W) continue;
+            if ((x == 0 || x == pw - 1) && (y == 0 || y == ph - 1)) continue;
+            int gx = (x - 2 * sc) / sc;
+            int gy = (y - 2 * sc) / sc;
+            bool on = (x >= 2 * sc && y >= 2 * sc && gx >= 0 && gx < 5 && gy >= 0 && gy < 7 && ((g[gy] >> (4 - gx)) & 1));
+            float r = on ? 0.05f : br;
+            float gr = on ? 0.07f : bg;
+            float b = on ? 0.10f : bb;
+            float a = 0.95f;
+            if (premul) {
+                uint32_t R = cl(r * a * 255.0f), G = cl(gr * a * 255.0f), B = cl(b * a * 255.0f), A = cl(a * 255.0f);
+                buf[(size_t)dy * W + dx] = (rgba ? (R | (G << 8) | (B << 16)) : (B | (G << 8) | (R << 16))) | (A << 24);
+            } else {
+                uint32_t R = cl(r * 255.0f), G = cl(gr * 255.0f), B = cl(b * 255.0f), A = cl(a * 255.0f);
+                buf[(size_t)dy * W + dx] = R | (G << 8) | (B << 16) | (A << 24);
+            }
+        }
+    }
+}
+
+// Renders an authentic Kenney controller glyph into straight RGBA (for UE3 Texture2D UI_GFxGamepadButtons_p.*).
+inline bool RenderKenneyVRIconRGBA(int w, int h, KenneyGlyphId glyphId, VRIconKind fallbackKind, char handTag,
+                                   std::vector<uint32_t>& out)
+{
+    if (w < 16 || h < 16 || w > 512 || h > 512) return false;
+    if (glyphId == kKgNone)
+        return RenderVRIconRGBA(w, h, fallbackKind, nullptr, nullptr, out);
+
+    uint32_t src[64 * 64];
+    if (!kenney::DecodeKenneyGlyph(glyphId, src))
+        return RenderVRIconRGBA(w, h, fallbackKind, nullptr, nullptr, out);
+
+    out.assign((size_t)w * h, 0);
+    auto cl = [](float v) -> uint32_t { return v <= 0.0f ? 0u : v >= 255.0f ? 255u : (uint32_t)v; };
+    const float invW = 1.0f / (float)w;
+    const float invH = 1.0f / (float)h;
+    const float fill = 0.90f;
+    const float margin = (1.0f - fill) * 0.5f;
+
+    for (int y = 0; y < h; y++) {
+        float ny = ((y + 0.5f) * invH) * 2.0f - 1.0f;
+        float v = (((y + 0.5f) * invH) - margin) / fill;
+        for (int x = 0; x < w; x++) {
+            float nx = ((x + 0.5f) * invW) * 2.0f - 1.0f;
+            float u = (((x + 0.5f) * invW) - margin) / fill;
+            float rad = sqrtf(nx * nx + ny * ny);
+            float bgA = Clamp01((0.96f - rad) / 0.28f) * 0.52f;
+            float r = 0.03f, g = 0.05f, b = 0.09f, a = bgA;
+
+            float sr, sg, sb, sa;
+            kenney::SampleKenneyBilinear(src, u, v, sr, sg, sb, sa);
+            if (sa > 0.005f) {
+                float outA = sa + a * (1.0f - sa);
+                if (outA > 0.001f) {
+                    r = (sr * sa + r * a * (1.0f - sa)) / outA;
+                    g = (sg * sa + g * a * (1.0f - sa)) / outA;
+                    b = (sb * sa + b * a * (1.0f - sa)) / outA;
+                }
+                a = outA;
+            }
+            if (a > 0.005f) {
+                out[(size_t)y * w + x] = cl(r * 255.0f) | (cl(g * 255.0f) << 8) | (cl(b * 255.0f) << 16) | (cl(a * 255.0f) << 24);
+            }
+        }
+    }
+    if (handTag == 'L' || handTag == 'R')
+        DrawCornerHandTag(out.data(), w, h, 0, 0, w < h ? w : h, handTag, false, true);
+    return true;
+}
+
+// Renders a Cybertronian hex badge with an authentic Kenney controller glyph inside (premultiplied RGBA/BGRA).
+inline void RenderKenneyBadge(KenneyGlyphId glyphId, VRIconKind kind, char handTag, int S, bool rgba,
+                              std::vector<uint32_t>& out)
+{
+    if (glyphId == kKgNone) {
+        RenderBadge(kind, S, rgba, out);
+        return;
+    }
+    uint32_t src[64 * 64];
+    if (!kenney::DecodeKenneyGlyph(glyphId, src)) {
+        RenderBadge(kind, S, rgba, out);
+        return;
+    }
+    out.assign((size_t)S * S, 0);
+    const RGB ac = AccentFor(kind != kVRIcoNone ? kind : kVRIcoButtonA);
+    auto cl = [](float v) -> uint32_t { return v <= 0.0f ? 0u : v >= 255.0f ? 255u : (uint32_t)v; };
+    for (int y = 0; y < S; ++y) {
+        const float vy = ((y + 0.5f) / (float)S) * 2.0f - 1.0f;
+        const float v = vy * 0.82f + 0.5f;
+        for (int x = 0; x < S; ++x) {
+            const float ux = ((x + 0.5f) / (float)S) * 2.0f - 1.0f;
+            const float u = ux * 0.82f + 0.5f;
+            float hex = SdHexFlat(ux, vy, 0.82f);
+            if (hex > 0.16f) continue;
+            float r = 0, g = 0, b = 0, a = 0;
+            if (hex < 0.0f) {
+                float glow = expf(hex * 4.5f) * 0.28f;
+                r = 0.04f + ac.r * (0.10f + glow);
+                g = 0.07f + ac.g * (0.10f + glow);
+                b = 0.11f + ac.b * (0.10f + glow);
+                a = 0.86f;
+            }
+            float rim = Clamp01(1.0f - fabsf(hex + 0.02f) / 0.055f);
+            float bloom = hex >= 0.0f ? expf(-hex * 16.0f) * 0.52f : 0.0f;
+            if (rim > 0.01f) {
+                r = r * (1.0f - rim) + (ac.r * 0.65f + 0.35f) * rim;
+                g = g * (1.0f - rim) + (ac.g * 0.65f + 0.35f) * rim;
+                b = b * (1.0f - rim) + (ac.b * 0.65f + 0.35f) * rim;
+                a = fmaxf(a, rim * 0.98f);
+            } else if (bloom > 0.01f) {
+                r = ac.r; g = ac.g; b = ac.b; a = bloom;
+            }
+            if (hex < -0.02f && u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) {
+                float sr, sg, sb, sa;
+                kenney::SampleKenneyBilinear(src, u, v, sr, sg, sb, sa);
+                if (sa > 0.01f) {
+                    r = r * (1.0f - sa) + sr * sa;
+                    g = g * (1.0f - sa) + sg * sa;
+                    b = b * (1.0f - sa) + sb * sa;
+                    a = fmaxf(a, sa);
+                }
+            }
+            if (a > 0.01f) {
+                uint32_t R = cl(r * a * 255.0f), G = cl(g * a * 255.0f), B = cl(b * a * 255.0f), A = cl(a * 255.0f);
+                out[(size_t)y * S + x] = (rgba ? (R | (G << 8) | (B << 16)) : (B | (G << 8) | (R << 16))) | (A << 24);
+            }
+        }
+    }
+    if (handTag == 'L' || handTag == 'R')
+        DrawCornerHandTag(out.data(), S, S, S / 8, S / 8, (S * 3) / 4, handTag, true, rgba);
+}
+
+// Alpha-blends a Kenney glyph into an existing premultiplied RGBA/BGRA buffer (used by BuildControlHintBanner).
+inline void BlitKenneyGlyphToPremul(uint32_t* dst, int dstW, int dstH, int dx, int dy, int size,
+                                    KenneyGlyphId glyphId, char handTag, bool rgba)
+{
+    if (!dst || glyphId == kKgNone || size <= 4) return;
+    uint32_t src[64 * 64];
+    if (!kenney::DecodeKenneyGlyph(glyphId, src)) return;
+    auto cl = [](float v) -> uint32_t { return v <= 0.0f ? 0u : v >= 255.0f ? 255u : (uint32_t)v; };
+    for (int y = 0; y < size; y++) {
+        int py = dy + y; if (py < 0 || py >= dstH) continue;
+        float v = (y + 0.5f) / (float)size;
+        for (int x = 0; x < size; x++) {
+            int px = dx + x; if (px < 0 || px >= dstW) continue;
+            float u = (x + 0.5f) / (float)size;
+            float sr, sg, sb, sa;
+            kenney::SampleKenneyBilinear(src, u, v, sr, sg, sb, sa);
+            if (sa <= 0.01f) continue;
+            uint32_t d = dst[(size_t)py * dstW + px];
+            float da = (float)((d >> 24) & 0xFF) * (1.0f / 255.0f);
+            float dr = (float)((rgba ? d : (d >> 16)) & 0xFF) * (1.0f / 255.0f);
+            float dg = (float)((d >> 8) & 0xFF) * (1.0f / 255.0f);
+            float db = (float)((rgba ? (d >> 16) : d) & 0xFF) * (1.0f / 255.0f);
+            float outR = sr * sa + dr * (1.0f - sa);
+            float outG = sg * sa + dg * (1.0f - sa);
+            float outB = sb * sa + db * (1.0f - sa);
+            float outA = sa + da * (1.0f - sa);
+            uint32_t R = cl(outR * 255.0f), G = cl(outG * 255.0f), B = cl(outB * 255.0f), A = cl(outA * 255.0f);
+            dst[(size_t)py * dstW + px] = (rgba ? (R | (G << 8) | (B << 16)) : (B | (G << 8) | (R << 16))) | (A << 24);
+        }
+    }
+    if (handTag == 'L' || handTag == 'R')
+        DrawCornerHandTag(dst, dstW, dstH, dx, dy, size, handTag, true, rgba);
 }
 
 }  // namespace vricon

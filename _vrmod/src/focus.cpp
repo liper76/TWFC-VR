@@ -6,6 +6,7 @@
 //   the monitor). dgVoodoo sizes its swapchain from the client area, so the frame we hand to the headset
 //   then has exactly the game's render resolution instead of a stretched desktop-sized copy.
 #include "common.h"
+#include "serverbrowser.h"
 #include "MinHook.h"
 
 static HWND g_gameWnd;
@@ -56,6 +57,10 @@ static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
     t_inGameWndProc++;
     LRESULT res = 0;
     bool handled = false;
+    if (ServerBrowserIsOpen() && ServerBrowserHandleWndMsg(h, msg, w, l)) {
+        t_inGameWndProc--;
+        return 0;
+    }
     switch (msg) {
     case WM_ACTIVATEAPP:
         if (g_cfg.alwaysFocused && !w) { handled = true; res = 0; }
@@ -257,8 +262,16 @@ static PFN_CreateMutexW g_origCreateMutexW;
 
 static HANDLE WINAPI HookCreateMutexW(LPSECURITY_ATTRIBUTES sa, BOOL own, LPCWSTR name)
 {
-    if (name && !wcscmp(name, L"UnrealEngine3_11"))
-        name = L"UnrealEngine3_11_TWFC";
+    static wchar_t s_multiMutex[64] = {};
+    if (name && !wcscmp(name, L"UnrealEngine3_11")) {
+        wchar_t multiEnv[16] = {};
+        if (GetEnvironmentVariableW(L"TWFCVR_MULTI", multiEnv, 16) > 0 && multiEnv[0] == L'1') {
+            swprintf_s(s_multiMutex, L"UnrealEngine3_11_TWFC_%lu", GetCurrentProcessId());
+            name = s_multiMutex;
+        } else {
+            name = L"UnrealEngine3_11_TWFC";
+        }
+    }
     return g_origCreateMutexW(sa, own, name);
 }
 

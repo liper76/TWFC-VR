@@ -13,6 +13,7 @@
 #include "common.h"
 #include "net.h"
 #include "netui.h"
+#include "serverbrowser.h"
 #include "MinHook.h"
 #include <tlhelp32.h>
 #include <stdio.h>
@@ -1064,8 +1065,8 @@ const wchar_t* const kTxtMsRu          = L" \u043C\u0441";
 const wchar_t* const kTxtMsEn          = L" ms";
 const wchar_t* const kTxtEmptyRu       = L"\u0421\u0435\u0440\u0432\u0435\u0440\u043E\u0432 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E";
 const wchar_t* const kTxtEmptyEn       = L"No servers found";
-const wchar_t* const kTxtDescEmptyRu   = L"\u041D\u0430\u0436\u043C\u0438\u0442\u0435, \u0447\u0442\u043E\u0431\u044B \u0438\u0441\u043A\u0430\u0442\u044C \u0441\u043D\u043E\u0432\u0430. \u0421\u0432\u043E\u0439 \u0441\u0435\u0440\u0432\u0435\u0440 - Host Game, \u0447\u0443\u0436\u043E\u0439 - \u043F\u043E IP \u043D\u0438\u0436\u0435.";
-const wchar_t* const kTxtDescEmptyEn   = L"Click to scan again. Use Host Game to host, or Direct IP below.";
+const wchar_t* const kTxtDescEmptyRu   = L"\u041D\u0430\u0436\u043C\u0438\u0442\u0435, \u0447\u0442\u043E\u0431\u044B \u0438\u0441\u043A\u0430\u0442\u044C \u0441\u043D\u043E\u0432\u0430. \u0421\u0432\u043E\u0439 \u0441\u0435\u0440\u0432\u0435\u0440 - \u0421\u043E\u0437\u0434\u0430\u0442\u044C \u0441\u0435\u0440\u0432\u0435\u0440, \u0447\u0443\u0436\u043E\u0439 - \u043F\u043E IP \u043D\u0438\u0436\u0435.";
+const wchar_t* const kTxtDescEmptyEn   = L"Click to scan again. Use Create Server to host, or Direct IP below.";
 const wchar_t* const kTxtTcpRu         = L"\u0421\u0435\u0442\u0435\u0432\u043E\u0439 \u0434\u0440\u0430\u0439\u0432\u0435\u0440 TCP: ";
 const wchar_t* const kTxtTcpEn         = L"TCP NetDriver: ";
 const wchar_t* const kTxtOnRu          = L"\u0432\u043A\u043B";
@@ -1116,6 +1117,7 @@ DWORD g_fgAutoNext = 0;           // FindGameWatch: the list searched again by i
 bool g_joinRowSet = false;
 RowKind g_joinKind = kRowDirect;
 std::string g_joinId;
+std::wstring g_joinWhoW;
 DWORD g_pendSince = 0;            // the engine's pending connection, first seen
 DWORD g_joinFailUntil = 0;        // "no answer" shown until
 const wchar_t* const kTxtJoiningRu    = L"\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435: ";
@@ -1285,8 +1287,105 @@ bool PlaylistsOpen(void* view)
     return view && GxReadBool(view, path, &open) && open;
 }
 
+// Rename native "Закрытая игра" / "Private Match" / "Private Game" -> "Создать сервер" / "Create Server"
+static bool RewritePrivateMatchStr(std::wstring& s)
+{
+    if (s.empty()) return false;
+    std::wstring lo = s;
+    for (wchar_t& c : lo) {
+        if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
+        else if (c >= 0x0410 && c <= 0x042F) c = (wchar_t)(c - 0x0410 + 0x0430);
+        else if (c == 0x0401) c = 0x0451;
+    }
+    const bool isRu = (lo.find(L"\x0437\x0430\x043A\x0440\x044B\x0442") != std::wstring::npos &&
+                       lo.find(L"\x0438\x0433\x0440") != std::wstring::npos);
+    const bool isEn = (lo.find(L"private match") != std::wstring::npos ||
+                       lo.find(L"private game") != std::wstring::npos);
+    if (!isRu && !isEn) return false;
+    // Preserve uppercase if the original was uppercase
+    bool upper = true;
+    int letters = 0;
+    for (wchar_t c : s) {
+        if ((c >= L'a' && c <= L'z') || (c >= 0x0430 && c <= 0x044F) || c == 0x0451) { upper = false; letters++; break; }
+        if ((c >= L'A' && c <= L'Z') || (c >= 0x0410 && c <= 0x042F) || c == 0x0401) letters++;
+    }
+    if (letters == 0) upper = false;
+    if (isRu) {
+        s = upper ? L"\x0421\x041E\x0417\x0414\x0410\x0422\x042C \x0421\x0415\x0420\x0412\x0415\x0420"
+                  : L"\x0421\x043E\x0437\x0434\x0430\x0442\x044C \x0441\x0435\x0440\x0432\x0435\x0440";
+    } else {
+        s = upper ? L"CREATE SERVER" : L"Create Server";
+    }
+    return true;
+}
+
+static void PatchPrivateMatchMenuLabels(void* view)
+{
+    if (!view) return;
+    static DWORD s_nextPatch = 0;
+    const DWORD now = GetTickCount();
+    if ((int)(now - s_nextPatch) < 0) return;
+    s_nextPatch = now + 400;
+    static const char* const kBtns[] = {
+        "privateGame_mc", "privateMatch_mc", "hostGame_mc", "createGame_mc",
+        "listItem0_mc", "listItem1_mc", "listItem2_mc", "listItem3_mc", "listItem4_mc"
+    };
+    static const char* const kFields[] = {
+        "label_txt.text", "textField.text", "button_mc.label_txt.text", "text_txt.text"
+    };
+    char path[200];
+    for (const char* btn : kBtns) {
+        for (const char* fld : kFields) {
+            sprintf_s(path, "%s.%s.%s", kPartyMenu, btn, fld);
+            std::string cur = GxGetStr(view, path);
+            if (cur.empty() || cur == "(failed)" || cur == "undefined") continue;
+            // Decode UTF-8 -> wstring
+            int wn = MultiByteToWideChar(CP_UTF8, 0, cur.c_str(), -1, nullptr, 0);
+            if (wn <= 1) continue;
+            std::wstring ws(wn - 1, L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, cur.c_str(), -1, &ws[0], wn);
+            if (RewritePrivateMatchStr(ws)) {
+                int un = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), -1, nullptr, 0, nullptr, nullptr);
+                if (un > 1) {
+                    std::string utf8(un - 1, '\0');
+                    WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), -1, &utf8[0], un, nullptr, nullptr);
+                    GxSetText(view, path, utf8.c_str());
+                }
+            }
+        }
+    }
+}
+
+void SyncServerBrowserNative()
+{
+    void* view = LobbyView();
+    PatchPrivateMatchMenuLabels(view);
+    const bool open = PlaylistsOpen(view);
+    if (open && ServerBrowserConsumeCloseRequest()) {
+        char path[160];
+        sprintf_s(path, "%s._alpha", kPlaylistsMenu);
+        GxVal a = {}; a.type = 3; a.n = 100.0;
+        GxSet(view, path, &a);
+        sprintf_s(path, "%s.closeMenu", kPlaylistsMenu);
+        GxCall(view, path);
+        ServerBrowserSetOpen(false);
+        return;
+    }
+    if (!ServerBrowserIsDemoMode()) ServerBrowserSetOpen(open);
+    if (open && view) {
+        char path[160];
+        sprintf_s(path, "%s._alpha", kPlaylistsMenu);
+        GxVal a = {}; a.type = 3; a.n = 0.0;
+        GxSet(view, path, &a);
+    }
+    ServerBrowserGameTick();
+}
+
 void FindGameWatch()
 {
+    SyncServerBrowserNative();
+    // When our CS-style Server Browser is active, it updates in-place without closing/reopening Scaleform!
+    if (ServerBrowserIsOpen()) return;
     const DWORD now = GetTickCount();
     if (g_fgFocus >= 0 && (g_fgCounted || (int)(now - g_fgFocusUntil) > 0)) {
         char path[160], item[32];
@@ -1495,17 +1594,142 @@ bool OnReadColl(uintptr_t obj, uintptr_t func, void* parms)
     return true;
 }
 
+// ---- Custom modes in native Host Game ("Создать сервер") mode list ----
+struct CustomHostMode {
+    const char* tag;
+    const wchar_t* ru;
+    const wchar_t* en;
+    const wchar_t* descRu;
+    const wchar_t* descEn;
+};
+static const CustomHostMode kCustomHostModes[] = {
+    { "DEST",
+      L"\x0414\x0415\x0421\x0422\x0420\x041E\x0419\x0415\x0420 (1v4)",
+      L"DESTROYER (1v4)",
+      L"1 \x0431\x043E\x0441\x0441 \x043F\x0440\x043E\x0442\x0438\x0432 4 \x0438\x0433\x0440\x043E\x043A\x043E\x0432 (\x0410\x0432\x0442\x043E\x0431\x043E\x0442\x044B / \x0414\x0435\x0441\x0435\x043F\x0442\x0438\x043A\x043E\x043D\x044B)",
+      L"1 Boss vs 4 Players (Autobots / Decepticons)" },
+    { "SV",
+      L"\x042D\x0421\x041A\x0410\x041B\x0410\x0426\x0418\x042F",
+      L"ESCALATION",
+      L"\x041A\x043E\x043E\x043F\x0435\x0440\x0430\x0442\x0438\x0432\x043D\x043E\x0435 \x0432\x044B\x0436\x0438\x0432\x0430\x043D\x0438\x0435 \x043F\x0440\x043E\x0442\x0438\x0432 \x0432\x043E\x043B\x043D \x0432\x0440\x0430\x0433\x043E\x0432",
+      L"Co-op survival against waves of enemies" },
+    { "CP",
+      L"\x041A\x0410\x041C\x041F\x0410\x041D\x0418\x042F (\x041A\x041E\x041E\x041F)",
+      L"CAMPAIGN (CO-OP)",
+      L"\x0421\x043E\x0432\x043C\x0435\x0441\x0442\x043D\x043E\x0435 \x043F\x0440\x043E\x0445\x043E\x0436\x0434\x0435\x043D\x0438\x0435 \x0441\x044E\x0436\x0435\x0442\x043D\x043E\x0439 \x043A\x0430\x043C\x043F\x0430\x043D\x0438\x0438",
+      L"Play story campaign chapters together" },
+    { "CCP",
+      L"\x0421\x041E\x0420\x0415\x0412\x041D\x041E\x0412\x0410\x0422\x0415\x041B\x042C\x041D\x042B\x0419 \x041A\x041E\x041E\x041F",
+      L"COMPETITIVE CO-OP",
+      L"\x041A\x0430\x043C\x043F\x0430\x043D\x0438\x044F \x043D\x0430 \x043E\x0447\x043A\x0438 \x0441 \x0434\x0440\x0443\x0437\x044C\x044F\x043C\x0438",
+      L"Score-attack campaign with friends" },
+};
+static const int kCustomHostModeCount = (int)(sizeof(kCustomHostModes) / sizeof(kCustomHostModes[0]));
+static int g_gmNativeCount = 0;
+static std::wstring g_customHostDesc;
+
+static const CustomHostMode* FindCustomHostMode(const char* tag)
+{
+    if (!tag) return nullptr;
+    for (int i = 0; i < kCustomHostModeCount; ++i)
+        if (!_stricmp(kCustomHostModes[i].tag, tag)) return &kCustomHostModes[i];
+    return nullptr;
+}
+
+bool IsGameModes(const std::string& m)
+{
+    return ContainsCI(m, "<TnMenuItems:") && ContainsCI(m, "GameMode");
+}
+
+bool OnGmRowCount(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const Parm* ret = FnRet(kFnRowCount);
+    const std::string markup = StrArg(kFnRowCount, parms);
+    static std::string s_seen;
+    if (!markup.empty() && s_seen.find(markup + ";") == std::string::npos) {
+        s_seen += markup + ";";
+        Log("netui: GetCollectionRowCount(\"%s\")", markup.c_str());
+    }
+    if (!ret || !IsGameModes(markup)) return false;
+    CallOrigPe(obj, func, parms);
+    int& cnt = *(int*)((uint8_t*)parms + ret->off);
+    g_gmNativeCount = std::max(0, cnt);
+    cnt = g_gmNativeCount + kCustomHostModeCount;
+    Log("netui: Host Game modes: %d native + %d custom = %d", g_gmNativeCount, kCustomHostModeCount, cnt);
+    return true;
+}
+
+bool OnGmRowEnabled(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const Parm* ret = FnRet(kFnRowEnabled);
+    const Parm* rp = FnParm(kFnRowEnabled, nullptr, "IntProperty");
+    if (!ret || !rp || !IsGameModes(StrArg(kFnRowEnabled, parms))) return false;
+    const int row = *(int*)((uint8_t*)parms + rp->off);
+    if (row < g_gmNativeCount) return false;
+    {
+        RowSwap sw(parms, rp);
+        CallOrigPe(obj, func, parms);
+    }
+    SetBool((uint8_t*)parms, *ret, true);
+    return true;
+}
+
+bool OnGmReadColl(uintptr_t obj, uintptr_t func, void* parms)
+{
+    const Parm* ret = FnRet(kFnReadColl);
+    const Parm* rp = FnParm(kFnReadColl, nullptr, "IntProperty");
+    const Parm* tp = FnParm(kFnReadColl, nullptr, "NameProperty");
+    if (!ret || !rp || !tp || !IsGameModes(StrArg(kFnReadColl, parms))) return false;
+    const int row = *(int*)((uint8_t*)parms + rp->off);
+    if (row < g_gmNativeCount) return false;
+    const int ci = row - g_gmNativeCount;
+    if (ci < 0 || ci >= kCustomHostModeCount) return false;
+    char tag[64] = "";
+    FNameStr(*(uint32_t*)((uint8_t*)parms + tp->off), tag, sizeof tag);
+    {
+        RowSwap sw(parms, rp);
+        CallOrigPe(obj, func, parms);
+    }
+    const CustomHostMode& cm = kCustomHostModes[ci];
+    const bool en = NetUiUseEnglish();
+    if (!_stricmp(tag, "DisplayName") || !_stricmp(tag, "FriendlyName"))
+        SetRetStr(parms, ret, en ? cm.en : cm.ru);
+    else if (!_stricmp(tag, "SettingsConfigName") || !_stricmp(tag, "GameModeTag") || !_stricmp(tag, "Name") || !_stricmp(tag, "Tag"))
+        SetRetStr(parms, ret, W(cm.tag));
+    else if (!_stricmp(tag, "Description") || !_stricmp(tag, "FriendlyRules"))
+        SetRetStr(parms, ret, en ? cm.descEn : cm.descRu);
+    return true;
+}
+
+std::wstring ArgStrW(const void* parms, const Parm* p);
+
 bool OnReadValue(uintptr_t obj, uintptr_t func, void* parms)
 {
     const Parm* ret = FnRet(kFnReadValue);
-    if (!ret || g_descRow < 0 || _stricmp(StrArg(kFnReadValue, parms).c_str(), "<CurrentGame:GameModeFriendlyRules>"))
-        return false;
-    // the playlists menu's selectionUpdated: EditPlaylist(the row's id), then this as the row's description
-    const int row = g_descRow;
-    g_descRow = -1;
-    CallOrigPe(obj, func, parms);
-    if (row < (int)g_rows.size()) SetRetStr(parms, ret, g_rows[row].desc);
-    return true;
+    if (!ret) return false;
+    const std::string key = StrArg(kFnReadValue, parms);
+    if (!_stricmp(key.c_str(), "<CurrentGame:GameModeFriendlyRules>")) {
+        if (g_descRow >= 0) {
+            const int row = g_descRow;
+            g_descRow = -1;
+            CallOrigPe(obj, func, parms);
+            if (row < (int)g_rows.size()) SetRetStr(parms, ret, g_rows[row].desc);
+            return true;
+        }
+        if (!g_customHostDesc.empty()) {
+            CallOrigPe(obj, func, parms);
+            SetRetStr(parms, ret, g_customHostDesc);
+            return true;
+        }
+    }
+    // Catch any native string lookup returning "Закрытая игра" / "Private Match" / "Private Game"
+    if (ContainsCI(key, "<Strings:") || ContainsCI(key, "Private")) {
+        CallOrigPe(obj, func, parms);
+        std::wstring cur = ArgStrW(parms, ret);
+        if (RewritePrivateMatchStr(cur)) SetRetStr(parms, ret, cur);
+        return true;
+    }
+    return false;
 }
 
 // ---- Host Game settings (mc_menuMultiplayerGameModeSettings): its map row lists our maps for the mode ----
@@ -1610,16 +1834,30 @@ const wchar_t* const kTxtSrvPortsRu  = L"%d \u0438 %d";
 const wchar_t* const kTxtSrvPortsEn  = L"%d & %d";
 const wchar_t* const kTxtMapRu       = L"\u041A\u0430\u0440\u0442\u0430";
 const wchar_t* const kTxtMapEn       = L"Map";
+const wchar_t* const kTxtOptBossFacRu = L"\u0421\u0442\u043E\u0440\u043E\u043D\u0430 \x0414\x0435\x0441\x0442\x0440\x043E\x0435\x0440\x0430";
+const wchar_t* const kTxtOptBossFacEn = L"Destroyer Side";
+const wchar_t* const kTxtOptBossSelRu = L"\u0412\u044B\u0431\u043E\u0440 \u0431\u043E\u0441\u0441\u0430";
+const wchar_t* const kTxtOptBossSelEn = L"Boss Selection";
+const wchar_t* const kTxtBossFac0Ru   = L"\u0414\u0435\u0441\u0435\u043F\u0442\u0438\u043A\u043E\u043D vs \u0410\u0432\u0442\u043E\u0431\u043E\u0442\u044B";
+const wchar_t* const kTxtBossFac0En   = L"Decepticon vs Autobots";
+const wchar_t* const kTxtBossFac1Ru   = L"\u0410\u0432\u0442\u043E\u0431\u043E\u0442 vs \u0414\u0435\u0441\u0435\u043F\u0442\u0438\u043A\u043E\u043D\u044B";
+const wchar_t* const kTxtBossFac1En   = L"Autobot vs Decepticons";
+const wchar_t* const kTxtBossSel0Ru   = L"\u0412\u0441\u0435\u0433\u0434\u0430 \u0445\u043E\u0441\u0442";
+const wchar_t* const kTxtBossSel0En   = L"Always Host";
+const wchar_t* const kTxtBossSel1Ru   = L"\u0420\u043E\u0442\u0430\u0446\u0438\u044F \u0431\u043E\u0441\u0441\u0430";
+const wchar_t* const kTxtBossSel1En   = L"Boss Rotation";
 
-enum HostOpt { kOptNone = -1, kOptMaxPlayers, kOptAccess, kOptServer, kOptCount };
-const char* const kOptFields[kOptCount] = { "VrMaxPlayers", "VrAccess", "VrServerInfo" };
+enum HostOpt { kOptNone = -1, kOptMaxPlayers, kOptAccess, kOptBossFaction, kOptBossSelect, kOptServer, kOptCount };
+const char* const kOptFields[kOptCount] = { "VrMaxPlayers", "VrAccess", "VrBossFaction", "VrBossSelect", "VrServerInfo" };
 const wchar_t* OptHeader(HostOpt o)
 {
     switch (o) {
-    case kOptMaxPlayers: return NuTr(kTxtOptMaxRu, kTxtOptMaxEn);
-    case kOptAccess:     return NuTr(kTxtOptAccessRu, kTxtOptAccessEn);
-    case kOptServer:     return NuTr(kTxtOptServerRu, kTxtOptServerEn);
-    default:             return L"";
+    case kOptMaxPlayers:  return NuTr(kTxtOptMaxRu, kTxtOptMaxEn);
+    case kOptAccess:      return NuTr(kTxtOptAccessRu, kTxtOptAccessEn);
+    case kOptBossFaction: return NuTr(kTxtOptBossFacRu, kTxtOptBossFacEn);
+    case kOptBossSelect:  return NuTr(kTxtOptBossSelRu, kTxtOptBossSelEn);
+    case kOptServer:      return NuTr(kTxtOptServerRu, kTxtOptServerEn);
+    default:              return L"";
     }
 }
 const wchar_t* AccLabel(int i, bool en)
@@ -1629,6 +1867,8 @@ const wchar_t* AccLabel(int i, bool en)
     const int k = std::max(0, std::min(i, 2));
     return (en ? enL : ru)[k];
 }
+const wchar_t* BossFacLabel(int i, bool en) { return i ? (en ? kTxtBossFac1En : kTxtBossFac1Ru) : (en ? kTxtBossFac0En : kTxtBossFac0Ru); }
+const wchar_t* BossSelLabel(int i, bool en) { return i ? (en ? kTxtBossSel1En : kTxtBossSel1Ru) : (en ? kTxtBossSel0En : kTxtBossSel0Ru); }
 
 HostOpt OptOf(const std::string& m)
 {
@@ -1640,12 +1880,20 @@ HostOpt OptOf(const std::string& m)
 }
 
 int OptCap() { return NetModeMaxPlayers(g_hostMode); }
-int OptCount(HostOpt o) { return o == kOptMaxPlayers ? std::max(1, OptCap() - 1) : o == kOptAccess ? 3 : 1; }
+int OptCount(HostOpt o)
+{
+    if (o == kOptMaxPlayers) return std::max(1, OptCap() - 1);
+    if (o == kOptAccess) return 3;
+    if (o == kOptBossFaction || o == kOptBossSelect) return 2;
+    return 1;
+}
 
 std::wstring OptLabel(HostOpt o, int row)
 {
     if (o == kOptMaxPlayers) return std::to_wstring(std::max(0, row) + 2);
     if (o == kOptAccess) return AccLabel(row, NetUiUseEnglish());
+    if (o == kOptBossFaction) return BossFacLabel(row != 0, NetUiUseEnglish());
+    if (o == kOptBossSelect) return BossSelLabel(row != 0, NetUiUseEnglish());
     const NetHostInfo hi = NetGetHostInfo();
     wchar_t b[96];
     swprintf_s(b, NuTr(kTxtSrvPortsRu, kTxtSrvPortsEn), hi.gamePort, hi.queryPort);
@@ -1657,6 +1905,8 @@ int OptCurrent(HostOpt o)
     const NetHostOptions ho = NetGetHostOptions();
     if (o == kOptMaxPlayers) return std::max(0, (ho.maxPlayers > 0 ? std::min(ho.maxPlayers, OptCap()) : OptCap()) - 2);
     if (o == kOptAccess) return std::max(0, std::min(ho.access, 2));
+    if (o == kOptBossFaction) return ho.bossFaction ? 1 : 0;
+    if (o == kOptBossSelect) return ho.bossSelection ? 1 : 0;
     return 0;
 }
 
@@ -1776,6 +2026,10 @@ bool OnStoreFields(uintptr_t obj, uintptr_t func, void* parms)
     if (NetModeIsListen(g_hostMode)) {
         add(L"VrMaxPlayers");
         add(L"VrAccess");
+        if (NetModeIsBoss(g_hostMode)) {
+            add(L"VrBossFaction");
+            add(L"VrBossSelect");
+        }
         add(L"VrServerInfo");
     }
     if (v != was) SetRetStr(parms, ret, v);
@@ -1828,6 +2082,13 @@ bool OnWriteValue(void* parms)
                 k = raw.find(L"Steam, LAN") != std::wstring::npos ? 0 : raw.find(L"LAN") != std::wstring::npos ? 1
                   : raw.find(L"IP") != std::wstring::npos ? 2 : -1;
             if (k >= 0) ho.access = k;
+        } else if (opt == kOptBossFaction) {
+            int k = (raw.find(L"Autobot") != std::wstring::npos && raw.find(L"vs Decepticons") != std::wstring::npos) ||
+                    (val.find(L"\u0410\u0432\u0442\u043E\u0431\u043E\u0442 vs") != std::wstring::npos) ? 1 : 0;
+            ho.bossFaction = k;
+        } else if (opt == kOptBossSelect) {
+            int k = (raw.find(L"Rotation") != std::wstring::npos || val.find(L"\u0420\u043E\u0442\u0430\u0446\u0438\u044F") != std::wstring::npos) ? 1 : 0;
+            ho.bossSelection = k;
         } else {
             return true;   // the server row: nothing to set
         }
@@ -2165,6 +2426,13 @@ void PmHostTree(uintptr_t pc)
         const int acc = std::max(0, std::min(hi.access, 2));
         const int s = PmSub(st, NuTr(kTxtPmAccessRu, kTxtPmAccessEn) + std::wstring(AccLabel(acc, en)));
         for (int i = 0; i < 3; i++) PmAdd(s, Mark(i == acc, AccLabel(i, en)), "access " + std::to_string(i));
+    }
+    if (mode >= 0 && NetModeIsBoss(mode)) {
+        const NetHostOptions ho = NetGetHostOptions();
+        const int sf = PmSub(st, std::wstring(NuTr(kTxtOptBossFacRu, kTxtOptBossFacEn)) + L": " + BossFacLabel(ho.bossFaction, en));
+        for (int i = 0; i < 2; i++) PmAdd(sf, Mark(i == (ho.bossFaction ? 1 : 0), BossFacLabel(i, en)), "bossfac " + std::to_string(i));
+        const int sr = PmSub(st, std::wstring(NuTr(kTxtOptBossSelRu, kTxtOptBossSelEn)) + L": " + BossSelLabel(ho.bossSelection, en));
+        for (int i = 0; i < 2; i++) PmAdd(sr, Mark(i == (ho.bossSelection ? 1 : 0), BossSelLabel(i, en)), "bossrot " + std::to_string(i));
     }
     if (mode >= 0) PmAdd(st, NuTr(kTxtPmRestartRu, kTxtPmRestartEn), "restart");
     PmAdd(st, NuTr(kTxtPmDriverRu, kTxtPmDriverEn));
@@ -2745,6 +3013,14 @@ bool SrvRun(const std::string& cmd, uintptr_t cur)
         Log("netui: srv: mode %s on %s", NetModeTag(arg).c_str(), NetMapPackage(arg, nmap).c_str());
         NetUiSelect(arg, nmap);
         NetUiUpdateServer();
+    } else if (!_stricmp(c, "bossfac") && arg >= 0 && arg <= 1) {
+        o.bossFaction = arg;
+        NetSetHostOptions(o);
+        if (mode >= 0 && NetModeIsBoss(mode)) { NetUiSelect(mode, map); NetUiUpdateServer(); }
+    } else if (!_stricmp(c, "bossrot") && arg >= 0 && arg <= 1) {
+        o.bossSelection = arg;
+        NetSetHostOptions(o);
+        if (mode >= 0 && NetModeIsBoss(mode)) { NetUiSelect(mode, map); NetUiUpdateServer(); }
     } else if (!_stricmp(c, "restart") && mode >= 0) {
         Log("netui: srv: restart %s %s", hi.modeTag.c_str(), hi.mapPkg.c_str());
         NetUiSelect(mode, map);
@@ -3140,20 +3416,31 @@ bool NativeMenuCall(int fn, uintptr_t func, uintptr_t obj, void* parms)
     case kFnEditGameMode: {
         const std::string tag = StrArg(kFnEditGameMode, parms);
         g_hostMode = NetUiModeByTag(tag.c_str());
-        Log("netui: EditGameMode(\"%s\") -> mode %d", tag.c_str(), g_hostMode);
+        const CustomHostMode* cm = FindCustomHostMode(tag.c_str());
+        g_customHostDesc = cm ? (NetUiUseEnglish() ? cm->descEn : cm->descRu) : L"";
+        Log("netui: EditGameMode(\"%s\") -> mode %d%s", tag.c_str(), g_hostMode, cm ? " (custom)" : "");
         // a new mode's settings: its own player limit, time and points (the access choice stays)
         NetHostOptions ho = NetGetHostOptions();
         ho.maxPlayers = ho.timeLimit = ho.pointsToWin = 0;
         NetSetHostOptions(ho);
+        if (cm) {
+            // Initialize TnGameSettings using native "TDM" so the native settings panel opens cleanly for custom modes
+            const Parm* sp = FnParm(kFnEditGameMode, nullptr, "StrProperty");
+            if (sp) SetRetStr(parms, sp, L"TDM");
+            CallOrigPe(obj, func, parms);
+            return true;
+        }
         return false;   // the game's own: the mode's settings and description
     }
     case kFnWriteValue: return OnWriteValue(parms);
     case kFnRowCount:
-        return OnOptRowCount(obj, func, parms) || OnMapRowCount(obj, func, parms) || OnRowCount(obj, func, parms);
-    case kFnRowEnabled: return OnOptRowEnabled(obj, func, parms) || OnRowEnabled(obj, func, parms);
+        return OnOptRowCount(obj, func, parms) || OnMapRowCount(obj, func, parms) ||
+               OnGmRowCount(obj, func, parms) || OnRowCount(obj, func, parms);
+    case kFnRowEnabled:
+        return OnOptRowEnabled(obj, func, parms) || OnGmRowEnabled(obj, func, parms) || OnRowEnabled(obj, func, parms);
     case kFnReadColl:
         return OnGlReadColl(obj, func, parms) || OnOptReadColl(obj, func, parms) || OnMapReadColl(obj, func, parms) ||
-               OnReadColl(obj, func, parms);
+               OnGmReadColl(obj, func, parms) || OnReadColl(obj, func, parms);
     case kFnReadValue:
         return OnLangReadValue(parms) || OnGlReadValue(obj, func, parms) || OnOptReadValue(obj, func, parms) ||
                OnMapReadValue(obj, func, parms) || OnReadValue(obj, func, parms);
@@ -3263,7 +3550,28 @@ void NativeUiRefreshLanguage()
     g_slLang.store(-1, std::memory_order_relaxed);
 }
 
-void NativeUiSettingsTick() { SlTick(); }
+void NativeUiSettingsTick()
+{
+    SlTick();
+    SyncServerBrowserNative();
+}
+
+bool NativeUiIsJoinPending(std::wstring& whoOut, bool& failedOut)
+{
+    const DWORD now = GetTickCount();
+    const bool failed = g_joinFailUntil && (int)(now - g_joinFailUntil) < 0;
+    if (!g_pendSince && !failed) return false;
+    whoOut = g_joinWhoW;
+    failedOut = !g_pendSince && failed;
+    return true;
+}
+
+void NativeUiBeginJoinWatch(const std::wstring& who)
+{
+    g_joinWhoW = who;
+    g_joinFailUntil = 0;
+    NativeUiNoteJoin();
+}
 
 void NativeUiNoteJoin()
 {
@@ -3281,6 +3589,32 @@ void NativeUiStart()
 
 bool NativeUiCommand(const char* args)
 {
+    if (!_strnicmp(args, "sb", 2) && (args[2] == 0 || args[2] == ' ')) {
+        const char* p = args + 2;
+        while (*p == ' ') p++;
+        if (!_stricmp(p, "demo") || !_stricmp(p, "on")) {
+            ServerBrowserSetDemoMode(true);
+            Log("netui: sb demo ON");
+        } else if (!_stricmp(p, "off") || !_stricmp(p, "close")) {
+            ServerBrowserSetDemoMode(false);
+            Log("netui: sb demo OFF");
+        } else if (!_strnicmp(p, "tab ", 4)) {
+            ServerBrowserSetTab(atoi(p + 4));
+            Log("netui: sb tab -> %d", atoi(p + 4));
+        } else if (!_strnicmp(p, "sort ", 5)) {
+            ServerBrowserSetSort(atoi(p + 5));
+            Log("netui: sb sort -> %d", atoi(p + 5));
+        } else if (!_strnicmp(p, "lang ", 5)) {
+            g_cfg.english = !_stricmp(p + 5, "en") ? 1 : 0;
+            Log("netui: sb lang -> %s", g_cfg.english ? "en" : "ru");
+        } else if (!_strnicmp(p, "dump ", 5)) {
+            bool ok = ServerBrowserDumpBmp(p + 5);
+            Log("netui: sb dump %s -> %s", p + 5, ok ? "ok" : "FAIL");
+        } else {
+            Log("netui: sb usage: mp sb demo|off|tab <0..3>|sort <0..5>|lang en|ru|dump <path.bmp>");
+        }
+        return true;
+    }
     if (!_strnicmp(args, "vrsrv ", 6)) {   // the pause menu's server commands: list kick ban unban access max map mode ...
         if (!InstallPeHook()) return true;
         SrvQueue(args + 6);

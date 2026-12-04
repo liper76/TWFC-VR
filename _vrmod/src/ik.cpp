@@ -23,6 +23,7 @@
 // the game's animation and back. Bones are found by name, so other playable robots work too.
 #include "common.h"
 #include "net.h"
+#include "bossmode.h"
 #include "vrmath.h"
 #include "MinHook.h"
 #include <unordered_map>
@@ -289,14 +290,19 @@ static wchar_t g_character[64];
 static wchar_t g_vehicleName[64];
 static volatile bool g_vehicleIsJet = false;
 static volatile bool g_vehicleIsTank = false;
+static volatile bool g_isDestroyer = false;
+static float g_robotHeadAboveFeet = 0.0f;
 static std::mutex g_characterMx;
+
+inline float EffectiveWeaponScale() { return g_isDestroyer ? 1.0f : g_cfg.weaponScale; }
 
 static bool IsJetName(const wchar_t* s)
 {
     if (!s || !*s) return false;
     static const wchar_t* const kJets[] = {
         L"Jet", L"Plane", L"Starscream", L"Skywarp", L"Thundercracker", L"Slipstream",
-        L"Silverbolt", L"Jetfire", L"AirRaid", L"Air_Raid", L"Seeker", L"Flyer", L"Aerialbot"
+        L"Silverbolt", L"Jetfire", L"AirRaid", L"Air_Raid", L"Seeker", L"Flyer", L"Aerialbot",
+        L"Shockwave", L"Scientist", L"Sci_", L"Vortex", L"BlastOff", L"Ramjet", L"Dirge", L"Thrust", L"Sunstorm"
     };
     for (const wchar_t* kw : kJets) {
         size_t kl = wcslen(kw);
@@ -463,8 +469,24 @@ bool ResolveSkeleton(uint8_t* mesh)
             k.armsOk = false;
     }
     const wchar_t* who = NameOf(*(const unsigned*)(mesh + 4));
+    if (k.armsOk && k.head >= 0 && k.ankle[0] >= 0 && k.ankle[1] >= 0) {
+        Pose hP = RefCompPose(k, k.head);
+        Pose aL = RefCompPose(k, k.ankle[0]);
+        Pose aR = RefCompPose(k, k.ankle[1]);
+        float sL = k.legBind[0].ok ? k.legBind[0].soleH : 14.0f;
+        float sR = k.legBind[1].ok ? k.legBind[1].soleH : 14.0f;
+        float soleZ = fminf(aL.pos.z - sL, aR.pos.z - sR);
+        float fullH = hP.pos.z - soleZ;
+        if (fullH > 40.0f && fullH < 3000.0f) g_robotHeadAboveFeet = fullH;
+        if (who && wcsstr(who, L"SoldierTank") != nullptr) {
+            Log("ik: skeleton headAboveFeet=%.1f uu (headZ=%.1f soleZ=%.1f)", g_robotHeadAboveFeet, hP.pos.z, soleZ);
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(g_characterMx);
+        g_isDestroyer = (who && wcsstr(who, L"SoldierTank") != nullptr) ||
+                        (wcsstr(g_character, L"SoldierTank") != nullptr) ||
+                        BossModeIsDestroyerPawn((uintptr_t)g_pawn);
         if (k.armsOk && who) {
             wcsncpy_s(g_character, who, _TRUNCATE);
             g_vehicleName[0] = 0;
@@ -555,6 +577,39 @@ bool g_armWasHidden;
 uint8_t* g_armEntry;                 // its attachment entry (this frame)
 volatile bool g_armWanted;           // the right hand is empty (skeleton update, eye 0)
 volatile DWORD g_armWantedTick;
+// Destroyer articulated hands donor actor (positive-scale SkeletalMeshActorSpawnable driving L+R hands & fingers)
+struct DonorHandSkel {
+    void* mesh = nullptr;
+    int n = 0;
+    int parent[kMaxBones] = {};
+    Pose ref[kMaxBones] = {};
+    int elbow[2] = { -1, -1 }, hand[2] = { -1, -1 }, finger[2] = { -1, -1 }, thumb[2] = { -1, -1 };
+    int fingers[2][4][2] = {};
+    int pinky[2][2] = { { -1, -1 }, { -1, -1 } };
+    bool inHand[2][kMaxBones] = {};
+    float foreLen[2] = { 65.0f, 65.0f };
+    bool ok = false;
+};
+struct DonorHandActor {
+    uintptr_t actor = 0;
+    uint8_t* comp = nullptr;
+    uint8_t* pawn = nullptr;
+    void* skel = nullptr;
+    bool mirrorLtoR = false;
+    bool hidden = false;
+    uint32_t poseCalls = 0;
+    DonorHandSkel ds = {};
+};
+static DonorHandActor g_destLActor = {};
+static DonorHandActor g_destRActor = {};
+static bool          g_destHandShow[2] = { false, false };
+static Vec3          g_destHandPosW[2] = {};
+static Vec3          g_destElbowPosW[2] = {};
+static Vec3          g_destHandCtrlW[2][3] = {};
+static float         g_destHandScaleW[2] = { 1.0f, 1.0f };
+static float         g_destFingerCurls[2][4] = {};
+static bool          g_destHandsValid = false;
+
 unsigned g_armGameBone;              // where the game attaches it (for attaching it ourselves)
 float g_armGameLoc[3], g_armGameScale[3];
 int g_armGameRot[3];
@@ -955,7 +1010,7 @@ void UpdateGun(uint8_t* mesh)
             CaptureGun(r);
         }
         g_gun.lastSeen = now;
-        const float gunScaleLive = fmaxf(g_cfg.weaponScale * g_morphGunPhase, 0.001f);
+        const float gunScaleLive = fmaxf(EffectiveWeaponScale() * g_morphGunPhase, 0.001f);
         SetScale(r, (use || g_morphGunPhase > 0.01f) ? gunScaleLive : 0.001f);
         // muzzle flashes: particle systems attached to the gun, right at the eyes; also gives the weapon's names
         uint8_t* fx = *(uint8_t**)(found + kCompAttachments);
@@ -1018,20 +1073,54 @@ void UpdateGun(uint8_t* mesh)
 // ---------------------------------------------------------------------------------------------
 // Arms
 
+// Compose bind-pose transform in component space by walking parent chain from root.
+static Pose BindPoseCompSpace(int bone)
+{
+    int chain[32], len = 0;
+    for (int b = bone; b >= 0 && b < g_sk.n && len < 32; b = g_sk.parent[b]) chain[len++] = b;
+    Pose acc = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } }, { 0, 0, 0 } };
+    for (int i = len - 1; i >= 0; --i) acc = Compose(g_sk.ref[chain[i]], acc);
+    return acc;
+}
+
 // Robot hand axes for a controller: fingers along the controller's forward axis, thumb up and a little inward
-// (mirrored for the right hand), from the hand's own finger and thumb bones.
+// (mirrored for the right hand), from the hand's own finger and thumb bones (or bind-pose forearm/up when fingerless).
 void HandAxesFor(int side, const Pose* pose, const Vec3 ctrl[3], Vec3 out[3])
 {
     const Arm& a = g_sk.arm[side];
     Vec3 cur[3];
     UnitAxes(pose[a.hand], cur);
-    if (a.finger < 0 || a.thumb < 0) { for (int k = 0; k < 3; k++) out[k] = ctrl[k]; return; }
     Vec3 inward = Scale(ctrl[1], side ? -0.3f : 0.3f);   // ctrl[1] = right
     Vec3 fW = ctrl[0], tW = Norm(Add(ctrl[2], inward));
-    Vec3 fl = InFrame(Norm(Sub(pose[a.finger].pos, pose[a.hand].pos)), cur);
-    Vec3 tl = InFrame(Norm(Sub(pose[a.thumb].pos, pose[a.hand].pos)), cur);
+    Vec3 fl, tl;
+    if (a.finger < 0 || a.thumb < 0) {
+        Pose bh = BindPoseCompSpace(a.hand);
+        Pose be = (a.elbow >= 0) ? BindPoseCompSpace(a.elbow) : bh;
+        Vec3 bhAx[3];
+        UnitAxes(bh, bhAx);
+        Vec3 bindFore = Sub(bh.pos, be.pos);
+        bindFore = Len(bindFore) > 1e-3f ? Norm(bindFore) : Vec3{ 0, 0, -1 };
+        Vec3 rDir = (g_sk.arm[0].shoulder >= 0 && g_sk.arm[1].shoulder >= 0)
+            ? Norm(Sub(BindPoseCompSpace(g_sk.arm[1].shoulder).pos, BindPoseCompSpace(g_sk.arm[0].shoulder).pos))
+            : Vec3{ 0, 1, 0 };
+        Vec3 charFwd = Cross(rDir, Vec3{ 0, 0, 1 });
+        charFwd = Len(charFwd) > 1e-3f ? Norm(charFwd) : Vec3{ 1, 0, 0 };
+        Vec3 thumbRef = (fabsf(bindFore.z) > 0.45f) ? charFwd : Vec3{ 0, 0, 1 };
+        Vec3 tBind = Norm(Sub(thumbRef, Scale(bindFore, Dot(thumbRef, bindFore))));
+        fl = InFrame(bindFore, bhAx);
+        tl = InFrame(tBind, bhAx);
+        static void* s_loggedNoFing[2] = {};
+        if (s_loggedNoFing[side] != g_sk.mesh) {
+            s_loggedNoFing[side] = g_sk.mesh;
+            Log("ik: fingerless HandAxesFor side=%d fore=(%.2f %.2f %.2f) fl=(%.2f %.2f %.2f) tl=(%.2f %.2f %.2f)",
+                side, bindFore.x, bindFore.y, bindFore.z, fl.x, fl.y, fl.z, tl.x, tl.y, tl.z);
+        }
+    } else {
+        fl = InFrame(Norm(Sub(pose[a.finger].pos, pose[a.hand].pos)), cur);
+        tl = InFrame(Norm(Sub(pose[a.thumb].pos, pose[a.hand].pos)), cur);
+    }
     Vec3 a1 = Norm(fl), a2 = Norm(Sub(tl, Scale(a1, Dot(tl, a1)))), a3 = Cross(a1, a2);
-    Vec3 b1 = Norm(fW), b2 = Norm(Sub(tW, Scale(b1, Dot(tW, b1)))), b3 = Cross(b1, b2);
+    Vec3 b1 = Norm(fW), b2 = Norm(Sub(tW, Scale(b1, Dot(b1, tW)))), b3 = Cross(b1, b2);
     for (int j = 0; j < 3; j++) out[j] = Add(Add(Scale(b1, Comp(a1, j)), Scale(b2, Comp(a2, j))), Scale(b3, Comp(a3, j)));
     Orthonormalize(out);
 }
@@ -1082,7 +1171,9 @@ void SolveArm(int side, Pose* pose, Vec3 wrist, const Vec3 ctrl[3], const Vec3 h
     // the bind pose of the arm on the clavicle as the body has it
     Pose rs = Compose(g_sk.ref[a.shoulder], clav >= 0 ? pose[clav] : pose[a.shoulder]);
     Pose re = Compose(g_sk.ref[a.elbow], rs), rh = Compose(g_sk.ref[a.hand], re);
-    float l1 = Len(Sub(re.pos, rs.pos)), l2 = Len(Sub(rh.pos, re.pos));
+    const float L1_bind = Len(Sub(re.pos, rs.pos)), L2_bind = Len(Sub(rh.pos, re.pos));
+    const float armLenScale = fminf(fmaxf(g_cfg.armLength, 0.50f), 1.50f);
+    float l1 = L1_bind * armLenScale, l2 = L2_bind * armLenScale;
 
     // shrug: smoothstep lift of the clavicle when raising hand overhead (up to 18 deg)
     if (clav >= 0) {
@@ -1143,27 +1234,32 @@ void SolveArm(int side, Pose* pose, Vec3 wrist, const Vec3 ctrl[3], const Vec3 h
     BendFrame(Sub(H, E), hinge, fore1);
 
     Pose sh = rs, el = re;
-    float L1 = l1 / stretch, L2 = l2 / stretch;   // (the bind pose's lengths)
-    float stretch1 = stretch, stretch2 = fminf(fmaxf(Len(Sub(H, E)) / fmaxf(L2, 1e-3f), 0.6f), kMaxReach);
+    const float maxArmReach2 = holdAx ? (kMaxReach * armLenScale) : 1.55f;
+    float curForeLen = Len(Sub(H, E));
+    float stretch1 = l1 / fmaxf(L1_bind, 1e-3f);
+    float stretch2 = fminf(fmaxf(curForeLen / fmaxf(L2_bind, 1e-3f), 0.40f), maxArmReach2);
+    if (!holdAx && curForeLen > L2_bind * stretch2 + 1e-2f && curForeLen > 1e-3f) {
+        H = Add(E, Scale(Sub(H, E), (L2_bind * stretch2) / curForeLen));
+    }
     Vec3 foreDir = Sub(H, E);
     if (holdAx) {
         // the gun arm: the forearm turns into the gun from the elbow (the game hangs the gun on it, its back end
         // over the forearm) - fixed to it as the game has it, the wrist straight, the wrist at `wrist`, at the
         // gun's WeaponScale (the gun is drawn at it about the hand). The elbow goes where that puts it; the upper
-        // arm gives (0.6..kGunReach of its length) and beyond that it falls short of the gun, which stays on the
+        // arm gives (0.5..kGunReach of its length) and beyond that it falls short of the gun, which stays on the
         // controller.
         Vec3 rhAx[3];
         UnitAxes(rh, rhAx);
         Vec3 d = Norm(FromFrame(InFrame(Norm(Sub(rh.pos, re.pos)), rhAx), holdAx));   // the forearm, turned with the gun
         // (temporary, ElbowInGun*: the point the elbow goes for moved along the gun - forward, up, out - in drawn
         // forearm lengths, to calibrate where it goes into the gun)
-        float fl = L2 * g_cfg.weaponScale;
+        float fl = L2_bind * armLenScale * EffectiveWeaponScale();
         const float* eg = g_cfg.elbowInGun;
         Vec3 shift = Add(Add(Scale(ctrl[0], eg[0] * fl), Scale(ctrl[2], eg[1] * fl)), Scale(ctrl[1], (side ? 1.0f : -1.0f) * eg[2] * fl));
         Vec3 v = Sub(Add(Sub(wrist, Scale(d, fl)), shift), S);
         float len = Len(v);
-        float k = fminf(fmaxf(len, 0.6f * L1), kGunReach * L1);
-        g_gunArmDbg[0] = L1; g_gunArmDbg[1] = L2; g_gunArmDbg[2] = len; g_gunArmDbg[3] = k; g_gunArmDbg[4] = stretch;
+        float k = fminf(fmaxf(len, 0.5f * L1_bind * armLenScale), kGunReach * L1_bind * armLenScale);
+        g_gunArmDbg[0] = L1_bind * armLenScale; g_gunArmDbg[1] = L2_bind * armLenScale; g_gunArmDbg[2] = len; g_gunArmDbg[3] = k; g_gunArmDbg[4] = stretch;
         E = Add(S, Scale(len > 1e-3f ? Scale(v, 1.0f / len) : perp, k));
         foreDir = d;
         Vec3 dirN = Norm(Sub(H, S)), eN = Sub(E, S);
@@ -1172,8 +1268,8 @@ void SolveArm(int side, Pose* pose, Vec3 wrist, const Vec3 ctrl[3], const Vec3 h
         RotatePose(sh, FrameToFrame(up0, up1));
         RotatePose(el, FrameToFrame(rhAx, holdAx));
         el.pos = E;
-        stretch1 = k / fmaxf(L1, 1e-3f);
-        stretch2 = 1.0f;
+        stretch1 = k / fmaxf(L1_bind, 1e-3f);
+        stretch2 = armLenScale;
     } else {
         RotatePose(sh, FrameToFrame(up0, up1));
         RotatePose(el, FrameToFrame(fore0, fore1));
@@ -1203,9 +1299,9 @@ void SolveArm(int side, Pose* pose, Vec3 wrist, const Vec3 ctrl[3], const Vec3 h
     StretchThin(g_padFrame[side][0], Sub(E, S), 1.0f, thick);
     StretchThin(g_padFrame[side][1], foreDir, 1.0f, thick);
     if (holdAx)   // the elbow plates on the gun's back end, at its size
-        for (auto& ax : g_padFrame[side][1].ax) ax = Scale(ax, g_cfg.weaponScale);
+        for (auto& ax : g_padFrame[side][1].ax) ax = Scale(ax, EffectiveWeaponScale());
     g_padValid[side] = true;
-    g_foreExtra[side] = holdAx ? 0.0f : Len(foreDir) - L2;
+    g_foreExtra[side] = holdAx ? 0.0f : Len(foreDir) - (L2_bind * armLenScale);
 
     StretchThin(sh, Sub(E, S), stretch1, g_cfg.limbThickness * thick);
     StretchThin(el, foreDir, stretch2, thick);
@@ -1451,7 +1547,10 @@ void ApplyBoneworksVRIK(Pose* pose, int n, const Pose& compToWorld, const Pose& 
     const bool bonelabIK = g_cfg.physLocomotion != 0;
     const float wantAir = (inAir || climbing || legTuck > 0.04f) ? 1.0f : 0.0f;
     const float wantStand = (!stickMoving && wantAir < 0.5f) ? 1.0f : 0.0f;
-    if (dt > 0.0f) {
+    if (IKIsDestroyer() && wantStand > 0.5f) {
+        g_vrikAirW = 0.0f;
+        g_vrikStandW = 1.0f;
+    } else if (dt > 0.0f) {
         g_vrikAirW += (wantAir - g_vrikAirW) * fminf(dt / (climbing ? 0.045f : 0.09f), 1.0f);
         g_vrikStandW += (wantStand - g_vrikStandW) * fminf(dt / 0.13f, 1.0f);
         if (g_vrikAirW < 0.004f && wantAir == 0.0f) g_vrikAirW = 0.0f;
@@ -1464,7 +1563,18 @@ void ApplyBoneworksVRIK(Pose* pose, int n, const Pose& compToWorld, const Pose& 
     float hipSpanW = Len(Sub(T1W, T0W));
     const float stanceHalfW = fmaxf(hipSpanW * 0.58f, leg * scale * 0.145f);
     const float soleH0 = g_sk.legBind[0].ok ? g_sk.legBind[0].soleH : 14.0f;
-    const float baseFloorZ = fminf(animAnkleW[0].z, animAnkleW[1].z) - soleH0 * scale;
+    float baseFloorZ = fminf(animAnkleW[0].z, animAnkleW[1].z) - soleH0 * scale;
+    if (IKIsDestroyer() && !inAir) {
+        Vec3f plLoc = {};
+        if (ReadActorLocation(g_pawn, plLoc)) {
+            float fpA[3] = { plLoc.x, plLoc.y, plLoc.z }, fpB[3] = { plLoc.x, plLoc.y, plLoc.z - 800.0f };
+            float fhp[3] = {}, fhn[3] = {}, fht = 1.0f;
+            if (WorldWallSweep(pawnU, fpA, fpB, 14.0f, fhp, fhn, &fht) && fht > 0.03f && fhn[2] >= 0.70f)
+                baseFloorZ = fminf(fmaxf(fhp[2], plLoc.z - 560.0f), plLoc.z - 420.0f);
+            else
+                baseFloorZ = plLoc.z - 500.0f;
+        }
+    }
 
     // Terrain raycast cache (35 ms / 6 uu XY)
     struct FloorSample { void* pawn; float x, y, z; Vec3 nrm; DWORD tick; };
@@ -1737,31 +1847,36 @@ void CrouchLeg(int side, Pose* pose, Vec3 ankle, Vec3 fwd, bool* driven)
 
 // Fingers of a hand: from the bind pose (open hand) bent towards the palm by curl[] (0..1: index, middle, ring, thumb).
 static void ApplyFingerCurl(const int fb[4][2], const Pose* ref, const int* parent, int n, int hand,
-                            float palmSign, Pose* pose, const float curl[4], bool* driven)
+                            float palmSign, Pose* pose, const float curl[4], bool* driven,
+                            const int* pinky = nullptr)
 {
-    if (hand < 0 || hand >= n || fb[0][0] < 0 || fb[1][0] < 0 || fb[2][0] < 0 || fb[3][0] < 0) return;
-    for (int f = 0; f < 4; f++) if (fb[f][0] >= n || parent[fb[f][0]] != hand) return;
+    if (hand < 0 || hand >= n || fb[0][0] < 0 || fb[1][0] < 0 || fb[3][0] < 0) return;
     // in the hand's own frame: along the fingers, across the knuckles, and the palm normal
     Vec3 along = Norm(ref[fb[1][0]].pos);
-    Vec3 across = Norm(Sub(ref[fb[0][0]].pos, ref[fb[2][0]].pos));
+    Vec3 across = (fb[2][0] >= 0 && fb[2][0] < n)
+        ? Norm(Sub(ref[fb[0][0]].pos, ref[fb[2][0]].pos))
+        : Norm(Sub(ref[fb[0][0]].pos, ref[fb[1][0]].pos));
     Vec3 palm = Norm(Cross(along, across));
     if (Dot(palm, ref[fb[3][0]].pos) < 0.0f) palm = Scale(palm, -1.0f);
     palm = Scale(palm, palmSign < 0 ? -1.0f : 1.0f);
     const float kBase = 75.0f * 0.0174533f, kTip = 85.0f * 0.0174533f, kThumbBase = 35.0f * 0.0174533f, kThumbTip = 50.0f * 0.0174533f;
     // straight fingers: the bind pose has them spread and drooping (a pointing finger looked crooked), so each
     // finger is first laid flat along the hand (wrist -> middle knuckle), its tip in line with its base
-    auto boneDir = [&](int f) { return fb[f][1] >= 0 ? Norm(DirTo(ref[fb[f][0]], ref[fb[f][1]].pos)) : along; };
+    auto boneDir = [&](int a1, int a2) { return a2 >= 0 && a2 < n ? Norm(DirTo(ref[a1], ref[a2].pos)) : along; };
     Vec3 straight = Norm(Sub(along, Scale(palm, Dot(along, palm))));
-    for (int f = 0; f < 4; f++) {
-        int b1 = fb[f][0], b2 = fb[f][1];
+    for (int f = 0; f < 5; f++) {
+        int b1 = (f < 4) ? fb[f][0] : (pinky ? pinky[0] : -1);
+        int b2 = (f < 4) ? fb[f][1] : (pinky ? pinky[1] : -1);
         if (b1 < 0 || b1 >= n) continue;
-        float c = fminf(fmaxf(curl[f], 0.0f), 1.0f);
-        Vec3 dir = f == 3 ? boneDir(3) : straight;
+        int p1 = (parent[b1] >= 0 && parent[b1] < n) ? parent[b1] : hand;
+        float c = fminf(fmaxf(curl[f < 4 ? f : 2], 0.0f), 1.0f);
+        Vec3 bdir = boneDir(b1, b2);
+        Vec3 dir = f == 3 ? bdir : straight;
         Vec3 axis = Norm(Cross(dir, palm));   // turning dir about it moves it towards the palm
         Pose l1 = ref[b1];
-        if (f != 3) RotatePose(l1, RotFromTo(boneDir(f), straight));
+        if (f != 3) RotatePose(l1, RotFromTo(bdir, straight));
         RotatePose(l1, AxisAngle(axis, c * (f == 3 ? kThumbBase : kBase)));
-        pose[b1] = Compose(l1, pose[hand]);
+        pose[b1] = Compose(l1, pose[p1]);
         if (driven) driven[b1] = true;
         if (b2 < 0 || b2 >= n || parent[b2] != b1) continue;
         Vec3 u[3];
@@ -1789,8 +1904,8 @@ void SolveGunArm(Pose* pose, Vec3 target, const Vec3 ctrl[3])
     const Arm& a = g_sk.arm[g_gunSide];
     bool mirrored = g_gunSide != g_gun.origSide;   // (taken into the other hand)
     Pose handInGun = Inverse(g_gun.inHand);
-    // the gun is drawn at WeaponScale about its origin: the hand stays on its grip
-    Vec3 hp = Scale(handInGun.pos, g_cfg.weaponScale);
+    // the gun is drawn at EffectiveWeaponScale() about its origin: the hand stays on its grip
+    Vec3 hp = Scale(handInGun.pos, EffectiveWeaponScale());
     if (mirrored) hp.y = -hp.y;
     Vec3 holdAx[3], handAx[3];
     HandAxesFor(g_gunSide, pose, ctrl, handAx);
@@ -1809,7 +1924,7 @@ void SolveGunArm(Pose* pose, Vec3 target, const Vec3 ctrl[3])
 Pose GunInComponent()
 {
     Pose g = g_gun.pose;
-    for (auto& a : g.ax) a = Scale(a, g_gun.size * g_cfg.weaponScale);
+    for (auto& a : g.ax) a = Scale(a, g_gun.size * EffectiveWeaponScale());
     return g;
 }
 
@@ -1911,13 +2026,13 @@ void PlaceBelt(uint8_t* comp, const Pose* pose, const Pose& compToWorld)
             Log("ik: belt model %p drawn %.1f %.1f %.1f from its origin (radius %.0f), centred", belt, centre.x, centre.y, centre.z, b[6] / ms);
         } else if (frames > 200) frames = -1;   // no bounds: its origin then
     }
-    float size = g_beltSize > 0.0f ? g_beltSize : g_cfg.weaponScale;
+    float size = g_beltSize > 0.0f ? g_beltSize : EffectiveWeaponScale();
     uint8_t* att = *(uint8_t**)(comp + kCompAttachments);
     int count = *(int*)(comp + kCompAttachments + 4);
     for (int i = 0; att && i < count && i < 64; i++) {
         uint8_t* e = att + i * 0x30;
         if (*(uint8_t**)e != belt) continue;
-        float ws = g_cfg.worldScale;
+        float ws = fmaxf(CameraEffectiveWorldScale(), 50.0f);
         const float* b = g_cfg.beltOffset;   // right, up, forward (m) -> Unreal x forward, y right, z up
         Vec3 at = Add(g_viewPos, YawRotate({ b[2] * ws, b[0] * ws, b[1] * ws }, g_bodyYaw + g_headYaw));
         Pose hips = Compose(pose[g_sk.hips], compToWorld);
@@ -1979,7 +2094,12 @@ void OnSkelPose(uint8_t* comp)
         int n = *(int*)(comp + kCompSpaceBases + 4);
         if (!bases || n != g_sk.n) return;
         g_poseTick = GetTickCount();
-        if (!g_sk.armsOk) { LetGoAll(false); return; }   // vehicle form: drawn as the game poses it
+        if (!g_sk.armsOk) {
+            g_destHandsValid = false;
+            g_destHandShow[0] = g_destHandShow[1] = false;
+            LetGoAll(false);
+            return;
+        }   // vehicle form: drawn as the game poses it
 
         // ---- 1. frame ----
         Pose compToWorld = PredictComponentToWorld(comp);
@@ -2114,15 +2234,19 @@ void OnSkelPose(uint8_t* comp)
             float speed = dt > 1e-3f ? hypotf(headW.x - lastHead.x, headW.y - lastHead.y) / dt : 0.0f;
             lastHead = headW;
             walkSpeed += (speed - walkSpeed) * (1.0f - expf(-dt * 10.0f));
-            bool walking = walkSpeed > 0.6f * g_cfg.worldScale;
+            const float curWs = fmaxf(CameraEffectiveWorldScale(), 50.0f);
+            bool walking = walkSpeed > 0.6f * curWs;
+            const bool lockHeadOnly = IKIsDestroyer();
             Vec3 sum = {};
             int count = 0, ahead = 0;
-            for (int s = 0; s < 2; s++) {
-                if (!g_hand[s].valid) continue;
-                Vec3 d = Sub(g_hand[s].localPos, { g_headOffset.x, g_headOffset.y, g_hand[s].localPos.z });
-                sum = Add(sum, d);
-                count++;
-                if (d.x * cosf(g_headYaw) + d.y * sinf(g_headYaw) > 0.3f * g_cfg.worldScale) ahead++;
+            if (!lockHeadOnly) {
+                for (int s = 0; s < 2; s++) {
+                    if (!g_hand[s].valid) continue;
+                    Vec3 d = Sub(g_hand[s].localPos, { g_headOffset.x, g_headOffset.y, g_hand[s].localPos.z });
+                    sum = Add(sum, d);
+                    count++;
+                    if (d.x * cosf(g_headYaw) + d.y * sinf(g_headYaw) > 0.3f * curWs) ahead++;
+                }
             }
             float off = remainderf(g_headYaw - pelvisYaw, pi2);
             if (CameraIsClimbing()) {
@@ -2141,7 +2265,7 @@ void OnSkelPose(uint8_t* comp)
             }
             float a = fabsf(off);
             float target = pelvisYaw + copysignf(a < 30.0f * deg ? 0.12f * a : 0.12f * 30.0f * deg + 0.45f * (a - 30.0f * deg), off);
-            if (count && sum.x * sum.x + sum.y * sum.y > 1e-6f) {
+            if (!lockHeadOnly && count && sum.x * sum.x + sum.y * sum.y > 1e-6f) {
                 float handYaw = atan2f(sum.y, sum.x);
                 // hands far behind (reloading over the shoulder...) do not twist the body round
                 if (fabsf(remainderf(handYaw - g_headYaw, pi2)) < 1.6f) target = handYaw;
@@ -2161,7 +2285,7 @@ void OnSkelPose(uint8_t* comp)
             float turn = remainderf(g_bodyYaw + pelvisYaw - meshYaw, 6.2831853f);
             Vec3 shift = {};
             const float worldS = fmaxf(CameraEffectiveWorldScale(), 50.0f);
-            Vec3 neckBackW = YawRotate({ -0.07f * worldS, 0.0f, 0.0f }, g_bodyYaw + g_headYaw);
+            Vec3 neckBackW = YawRotate({ (IKIsDestroyer() ? -0.16f : -0.07f) * worldS, 0.0f, 0.0f }, g_bodyYaw + g_headYaw);
             if (g_cfg.bodyFollowHead) {
                 Vec3 w = Add(YawRotate({ g_headOffset.x, g_headOffset.y, 0.0f }, g_bodyYaw), neckBackW);
                 shift = DirTo(worldToComp, w);
@@ -2221,7 +2345,7 @@ void OnSkelPose(uint8_t* comp)
             if (g_cfg.autoScale && g_robotEye > 10.0f) {
                 float wsEye = g_robotEye / userEye;
                 float wsSpan = (g_robotSpan > 40.0f && g_cfg.userArmSpan > 0.9f) ? (g_robotSpan / g_cfg.userArmSpan) : wsEye;
-                float ws = fminf(fmaxf(fminf(wsEye, wsSpan * 0.95f), 110.0f), 210.0f);
+                float ws = fminf(fmaxf(fminf(wsEye, wsSpan * 0.95f), 110.0f), IKIsDestroyer() ? 1400.0f : 210.0f);
                 static float logged;
                 if (fabsf(ws - logged) > logged * 0.03f) {
                     Log("ik: robot eye height %.0f units, player %.2f m (span %.2f m) -> world scale %.0f (arm span %.0f)",
@@ -2301,7 +2425,7 @@ void OnSkelPose(uint8_t* comp)
                         Vec3 go = inAim(g_gun.pose.pos), el = inAim(pose[g_sk.arm[s].elbow].pos);
                         Log("armdump aim: fwd %.2f %.2f %.2f right %.2f %.2f %.2f up %.2f %.2f %.2f | gun origin %.1f %.1f %.1f (k %.2f), elbow %.1f %.1f %.1f",
                             ctrl[0].x, ctrl[0].y, ctrl[0].z, ctrl[1].x, ctrl[1].y, ctrl[1].z, ctrl[2].x, ctrl[2].y, ctrl[2].z,
-                            go.x, go.y, go.z, g_gun.size * g_cfg.weaponScale, el.x, el.y, el.z);
+                            go.x, go.y, go.z, g_gun.size * EffectiveWeaponScale(), el.x, el.y, el.z);
                         Log("armdump aim: upper arm %.1f forearm %.1f, shoulder to the elbow wanted %.1f got %.1f (stretch %.2f)",
                             g_gunArmDbg[0], g_gunArmDbg[1], g_gunArmDbg[2], g_gunArmDbg[3], g_gunArmDbg[4]);
                         for (int f = 0; f < 4; f++)
@@ -2332,7 +2456,7 @@ void OnSkelPose(uint8_t* comp)
                         // (set for the right hand: mirrored across for a gun in the left)
                         float f[3];
                         IKForegrip(f);
-                        float k = g_cfg.worldScale / fmaxf(Len(compToWorld.ax[0]), 1e-3f);
+                        float k = fmaxf(CameraEffectiveWorldScale(), 50.0f) / fmaxf(Len(compToWorld.ax[0]), 1e-3f);
                         target = Add(gunTarget, Scale(Add(Add(Scale(gunCtrl[1], f[0]), Scale(gunCtrl[2], f[1])), Scale(gunCtrl[0], -f[2])), k));
                     } else if (s == support && VRTwoHanded() && gunArm && g_gun.hasGrip) {   // other hand on the gun's front grip
                         target = PointTo(GunInComponent(), g_gun.grip);   // (posed with the gun arm)
@@ -2438,7 +2562,12 @@ void OnSkelPose(uint8_t* comp)
             if (p >= 0 && changed[p]) { pose[i] = Compose(Compose(anim[i], Inverse(anim[p])), pose[p]); changed[i] = true; }
             int cubeFace = -1;
             bool cubeHide = CameraCubemapOverride(cubeFace);
-            bool hide = cubeHide || (!showFullBody && (i == g_sk.head || (g_sk.group[i] == 1 && g_cfg.showBody < 2) || (g_sk.group[i] == 2 && g_cfg.showBody == 0)));
+            // Destroyer uses a single welded 26-bone mesh: collapsing torso spine bones (group == 1)
+            // while Clavicle stays at 1.0 tears triangles across the shoulders. Hide only the head
+            // and raise/advance the camera above the collar.
+            const bool destHide = g_isDestroyer && (i == g_sk.head);
+            bool hide = cubeHide || (!showFullBody && (destHide || i == g_sk.head ||
+                (!g_isDestroyer && ((g_sk.group[i] == 1 && g_cfg.showBody < 2) || (g_sk.group[i] == 2 && g_cfg.showBody == 0)))));
             if (hide) { for (auto& a : pose[i].ax) a = Scale(a, 1e-4f); changed[i] = true; }
         }
         {
@@ -2602,6 +2731,61 @@ void OnSkelPose(uint8_t* comp)
                 Log("armdump att %p (%ls) bone %d loc %.1f %.1f %.1f scale %.2f moved %d sized %d comp scale %.3f", r.comp,
                     SkelName(r.comp), BoneIndex(r.bone), r.loc[0], r.loc[1], r.loc[2], r.scale[0], r.moved, r.sized,
                     *(float*)(r.comp + kCompScale));
+            }
+        }
+        bool showDonor[2] = { false, false };
+        if (g_isDestroyer && g_pawn && !IKPawnIsVehicle() && g_cfg.handIK && ikWeight >= 0.95f &&
+            g_destLActor.comp && g_destLActor.ds.ok && g_sk.arm[0].hand >= 0 && g_sk.arm[1].hand >= 0) {
+            const uint8_t* lsk = (const uint8_t*)g_destLActor.skel;
+            const wchar_t* lnm = lsk ? NameOf(*(const unsigned*)(lsk + 4)) : nullptr;
+            const bool leftIsWeaponArm = (lnm && wcsstr(lnm, L"WeaponArm") != nullptr);
+            showDonor[0] = g_hand[0].valid && melee != 0 && !(g_gunSide == 0 && gunArm);
+            showDonor[1] = g_hand[1].valid && melee != 1 && VRRightEmpty() && !gunArm &&
+                           ((g_destRActor.comp && g_destRActor.ds.ok) || (!leftIsWeaponArm && g_destLActor.ds.hand[1] >= 0));
+        }
+        g_destHandsValid = (showDonor[0] || showDonor[1]);
+        for (int s = 0; s < 2; ++s) {
+            g_destHandShow[s] = showDonor[s];
+            if (!showDonor[s]) continue;
+            const Arm& a = g_sk.arm[s];
+            g_destHandPosW[s] = PointTo(compToWorld, pose[a.hand].pos);
+            g_destElbowPosW[s] = (a.elbow >= 0) ? PointTo(compToWorld, pose[a.elbow].pos) : g_destHandPosW[s];
+            for (int k = 0; k < 3; ++k) g_destHandCtrlW[s][k] = Norm(g_hand[s].ax[k]);
+            float destForeW = (a.elbow >= 0)
+                ? Len(Sub(RefCompPose(g_sk, a.hand).pos, RefCompPose(g_sk, a.elbow).pos)) * Len(compToWorld.ax[0])
+                : (144.0f * Len(compToWorld.ax[0]));
+            float donorFore = (s == 1 && g_destRActor.comp && g_destRActor.ds.ok)
+                ? g_destRActor.ds.foreLen[g_destRActor.mirrorLtoR ? 0 : 1]
+                : g_destLActor.ds.foreLen[s];
+            if (donorFore < 20.0f && g_destLActor.ds.foreLen[0] >= 20.0f) donorFore = g_destLActor.ds.foreLen[0];
+            donorFore = fmaxf(donorFore, 20.0f);
+            float baseRatio = fminf(fmaxf(destForeW / donorFore, 1.0f), 11.0f);
+            g_destHandScaleW[s] = baseRatio * fminf(fmaxf(g_cfg.handScale * 1.45f, 0.72f), 1.50f);
+
+            float curl[4] = {};
+            if (g_cfg.fingerPoses) {
+                VRFingerCurls(s, curl);
+                if (s == (1 - g_gunSide) && VRTwoHanded() && gunArm) { curl[0] = 0.55f; curl[1] = curl[2] = 0.75f; curl[3] = 0.8f; }
+                else if (GrenadeHand() == s || melee == s) { curl[0] = 0.85f; curl[1] = curl[2] = 0.95f; curl[3] = 0.9f; }
+            }
+            memcpy(g_destFingerCurls[s], curl, sizeof(curl));
+
+            // Tuck Destroyer's collapsed wrist-blend vertices back into the forearm cuff (after g_destHandPosW
+            // was recorded at the real unshifted wrist) so no wrist spikes poke past the purple cuff,
+            // then collapse Destroyer's fingerless mitten hand axes + non-weapon hand children.
+            if (a.elbow >= 0) {
+                Vec3 foreDir = Sub(pose[a.elbow].pos, pose[a.hand].pos);
+                float fl = Len(foreDir);
+                if (fl > 5.0f) pose[a.hand].pos = Add(pose[a.hand].pos, Scale(foreDir, fminf(30.0f, fl * 0.25f) / fl));
+            }
+            for (auto& ax : pose[a.hand].ax) ax = Scale(ax, 1e-4f);
+            changed[a.hand] = true;
+            for (int i = 0; i < n; ++i) {
+                if (i != a.weapon && inHand[i] == (s + 1)) {
+                    pose[i].pos = pose[a.hand].pos;
+                    for (auto& ax : pose[i].ax) ax = Scale(ax, 1e-4f);
+                    changed[i] = true;
+                }
             }
         }
         if (eye == 0) g_armDump = 0;
@@ -3882,13 +4066,698 @@ static void HookSkelRemoteStep(uint8_t* comp)
     OnRemotePawnSmooth(comp);
 }
 
+static bool WcsContainsI(const wchar_t* hay, const wchar_t* needle)
+{
+    if (!hay || !needle || !*needle) return false;
+    for (const wchar_t* p = hay; *p; ++p) {
+        const wchar_t* a = p;
+        const wchar_t* b = needle;
+        while (*a && *b && towlower(*a) == towlower(*b)) { ++a; ++b; }
+        if (!*b) return true;
+    }
+    return false;
+}
+
+static void RotatePoseAroundPoint(Pose& p, const Vec3& pivot, const Mat3& rot)
+{
+    auto mulV = [&](const Vec3& v) -> Vec3 {
+        return { rot.m[0][0] * v.x + rot.m[0][1] * v.y + rot.m[0][2] * v.z,
+                 rot.m[1][0] * v.x + rot.m[1][1] * v.y + rot.m[1][2] * v.z,
+                 rot.m[2][0] * v.x + rot.m[2][1] * v.y + rot.m[2][2] * v.z };
+    };
+    for (int k = 0; k < 3; ++k) p.ax[k] = mulV(p.ax[k]);
+    Vec3 d = Sub(p.pos, pivot);
+    p.pos = Add(pivot, mulV(d));
+}
+
+static void ApplyDestroyerSkeletonOverrides(uint8_t* comp)
+{
+    if (!comp) return;
+    __try {
+        uint8_t* owner = *(uint8_t**)(comp + kCompOwner);
+        uint8_t* mesh = *(uint8_t**)(comp + kCompSkelMesh);
+        if (!owner || !mesh || !BossModeIsDestroyerPawn((uintptr_t)owner)) return;
+
+        float* bases = *(float**)(comp + kCompSpaceBases);
+        int n = *(int*)(comp + kCompSpaceBases + 4);
+        uint8_t* refBones = *(uint8_t**)(mesh + kMeshRefSkeleton);
+        int refN = *(int*)(mesh + kMeshRefSkeleton + 4);
+        if (!bases || !refBones || n <= 0 || n > kMaxBones || refN < n) return;
+
+        // In Destroyer Tank form, decouple turret (bone[2] C_Cannon_XB + its descendants) from hull (C_Body_XB)
+        // Skip while Robot->Tank reverse transform is actively folding!
+        float turYawW = 0.0f, turPitchW = 0.0f;
+        if (IKPawnIsVehicle() && !BossModeReverseTfActive() && CameraGetDestroyerTankTurret(turYawW, turPitchW)) {
+            int cannonIdx = -1;
+            for (int i = 0; i < n; ++i) {
+                const wchar_t* bn = NameOf(*(unsigned*)(refBones + i * kMeshBoneSize));
+                if (bn && WcsContainsI(bn, L"C_Cannon")) { cannonIdx = i; break; }
+            }
+            int pRot[3] = {};
+            if (cannonIdx >= 0 && ReadActorRotation(owner, pRot)) {
+                bool isTur[kMaxBones] = {};
+                isTur[cannonIdx] = true;
+                for (int i = 0; i < n; ++i) {
+                    int p = i;
+                    for (int hop = 0; hop < 16 && p >= 0 && p < n; ++hop) {
+                        if (p == cannonIdx) { isTur[i] = true; break; }
+                        int par = *(const int*)(refBones + p * kMeshBoneSize + 0x34);
+                        if (par == p || par < 0) break;
+                        p = par;
+                    }
+                }
+                const float pawnYawW = (float)pRot[1] * 0.000095873799f;   // 2*pi / 65536
+                Vec3 hullRightW = { -sinf(pawnYawW), cosf(pawnYawW), 0.0f };
+                Vec3 hullUpW    = { 0.0f, 0.0f, 1.0f };
+                Pose compL2W = Load((const float*)(comp + kCompLocalToWorld));
+                Vec3 l2wN[3] = { Norm(compL2W.ax[0]), Norm(compL2W.ax[1]), Norm(compL2W.ax[2]) };
+                Vec3 cUp    = Norm(InFrame(hullUpW, l2wN));
+                Vec3 cRight = Norm(InFrame(hullRightW, l2wN));
+
+                static uint8_t* s_logTurComp = nullptr;
+                if (s_logTurComp != comp) {
+                    s_logTurComp = comp;
+                    Log("ik: dest tank turret basis cUp=(%.2f %.2f %.2f) cRight=(%.2f %.2f %.2f) pawnYaw=%.1f compAx0=(%.2f %.2f %.2f)",
+                        cUp.x, cUp.y, cUp.z, cRight.x, cRight.y, cRight.z,
+                        pawnYawW * 57.29578f, l2wN[0].x, l2wN[0].y, l2wN[0].z);
+                }
+
+                float dYaw = WrapPi(turYawW - pawnYawW);
+                float dPitch = fminf(fmaxf(turPitchW, -15.0f * 0.0174533f), 35.0f * 0.0174533f);
+                Pose pivotP = Load(bases + cannonIdx * 16);
+                Vec3 pivot = pivotP.pos;
+                Mat3 rotYaw = AxisAngle(cUp, dYaw);
+                Vec3 turRightC = Norm(Mul(rotYaw, cRight));
+                Mat3 rotPit = AxisAngle(turRightC, -dPitch);
+                Mat3 rotBoth = Mul(rotPit, rotYaw);
+                for (int i = 0; i < n; ++i) {
+                    if (!isTur[i]) continue;
+                    Pose bi = Load(bases + i * 16);
+                    Vec3 dp = Sub(bi.pos, pivot);
+                    bi.pos = Add(pivot, Mul(rotBoth, dp));
+                    for (int k = 0; k < 3; ++k) bi.ax[k] = Mul(rotBoth, bi.ax[k]);
+                    Store(bi, bases + i * 16);
+                }
+            }
+        }
+
+        // Destructible Robot frontal armor plates (bits 0..4) — Tank turret is rotated cleanly above
+        const uint8_t mask = BossModeArmorIntactMask();
+        if (mask != 0x1Fu) {
+            static uint8_t s_loggedBroken = 0;
+            for (int i = 0; i < n; ++i) {
+                const wchar_t* bn = NameOf(*(unsigned*)(refBones + i * kMeshBoneSize));
+                if (!bn) continue;
+                if (WcsContainsI(bn, L"Spine") || WcsContainsI(bn, L"Head") || WcsContainsI(bn, L"Pelvis") ||
+                    WcsContainsI(bn, L"Clavicle") || WcsContainsI(bn, L"UpperArm") || WcsContainsI(bn, L"Forearm") ||
+                    WcsContainsI(bn, L"Hand") || WcsContainsI(bn, L"Thigh") || WcsContainsI(bn, L"Calf") ||
+                    WcsContainsI(bn, L"Foot") || WcsContainsI(bn, L"Neck") || WcsContainsI(bn, L"Lumbar"))
+                    continue;
+                int bit = -1;
+                if (WcsContainsI(bn, L"Armor_C") || (WcsContainsI(bn, L"Chest") && !WcsContainsI(bn, L"L_") && !WcsContainsI(bn, L"R_")))
+                    bit = 0;
+                else if (WcsContainsI(bn, L"L_Shoulder") || WcsContainsI(bn, L"L_Pauldron") || WcsContainsI(bn, L"Armor_L"))
+                    bit = 1;
+                else if (WcsContainsI(bn, L"R_Shoulder") || WcsContainsI(bn, L"R_Pauldron") || WcsContainsI(bn, L"Armor_R"))
+                    bit = 2;
+                else if (WcsContainsI(bn, L"L_Chest") || WcsContainsI(bn, L"L_ArmArmor") || WcsContainsI(bn, L"L_Shield"))
+                    bit = 3;
+                else if (WcsContainsI(bn, L"R_Chest") || WcsContainsI(bn, L"R_ArmArmor") || WcsContainsI(bn, L"R_Shield"))
+                    bit = 4;
+
+                if (bit >= 0 && !(mask & (1u << bit))) {
+                    Pose bi = Load(bases + i * 16);
+                    for (int k = 0; k < 3; ++k) bi.ax[k] = Scale(bi.ax[k], 1e-4f);
+                    Store(bi, bases + i * 16);
+                    if (!(s_loggedBroken & (1u << bit))) {
+                        s_loggedBroken |= (1u << bit);
+                        Log("boss: armor plate bit %d collapsed on bone %ls", bit, bn);
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static uint8_t* s_retiredDonorComps[16] = {};
+static int      s_retiredDonorHead = 0;
+
+static void CollapseDonorComp(uint8_t* comp)
+{
+    if (!comp || !IsLiveObject((uintptr_t)comp)) return;
+    float* bases = *(float**)(comp + kCompSpaceBases);
+    int n = *(int*)(comp + kCompSpaceBases + 4);
+    if (bases && n > 0 && n <= kMaxBones) {
+        Pose p = {};
+        p.pos = { 0.0f, 0.0f, -50000.0f };
+        p.ax[0] = { 1e-4f, 0, 0 }; p.ax[1] = { 0, 1e-4f, 0 }; p.ax[2] = { 0, 0, 1e-4f };
+        for (int i = 0; i < n; ++i) Store(p, bases + i * 16);
+    }
+    float bnd[7] = { 0.0f, 0.0f, -50000.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+    memcpy(comp + kCompBounds, bnd, sizeof(bnd));
+}
+
+static void SetDonorActorHidden(uintptr_t actor, bool hidden)
+{
+    if (!actor || !IsLiveObject(actor)) return;
+    static uintptr_t s_fnSetHidden = 0;
+    if (!s_fnSetHidden || !IsLiveObject(s_fnSetHidden)) {
+        uintptr_t fnCls = FindObject("Function", FindObject("Class"));
+        s_fnSetHidden = fnCls ? FindObject("Engine.Actor.SetHidden", fnCls) : 0;
+    }
+    if (s_fnSetHidden && EngineFuncParmsSize(s_fnSetHidden) <= 8) {
+        alignas(16) uint8_t buf[8] = {};
+        uint32_t v = hidden ? 1u : 0u;
+        memcpy(buf, &v, 4);
+        EngineProcessEvent(actor, s_fnSetHidden, buf);
+    }
+}
+
+static void DestroyDonorActor(DonorHandActor& ha)
+{
+    static int oHidden = -2, oCompHid = -2;
+    static uint32_t mHidden = 0, mCompHid = 0;
+    if (oHidden == -2) {
+        oHidden  = PropOffset("Engine.Actor.bHidden", &mHidden);
+        oCompHid = PropOffset("Engine.PrimitiveComponent.HiddenGame", &mCompHid);
+    }
+    if (ha.comp && IsLiveObject((uintptr_t)ha.comp)) {
+        s_retiredDonorComps[s_retiredDonorHead] = ha.comp;
+        s_retiredDonorHead = (s_retiredDonorHead + 1) & 15;
+        *(uint32_t*)(ha.comp + kCompFlags) |= kHiddenGame;
+        if (oCompHid >= 0 && mCompHid) *(volatile uint32_t*)(ha.comp + oCompHid) |= mCompHid;
+        CollapseDonorComp(ha.comp);
+    }
+    if (ha.actor && IsLiveObject(ha.actor)) {
+        SetDonorActorHidden(ha.actor, true);
+        *(volatile uint32_t*)(ha.actor + 0x78u) |= 4u;
+        if (oHidden >= 0 && mHidden) *(volatile uint32_t*)(ha.actor + oHidden) |= mHidden;
+        float banish[3] = { 0.0f, 0.0f, -50000.0f };
+        MoveActorTo((void*)ha.actor, banish, true);
+
+        uintptr_t fnCls = FindObject("Function", FindObject("Class"));
+        uintptr_t fnDestroy = fnCls ? FindObject("Engine.Actor.Destroy", fnCls) : 0;
+        if (!fnDestroy && fnCls) fnDestroy = FindObject("Engine.Actor.DestroyActor", fnCls);
+        if (fnDestroy && EngineFuncParmsSize(fnDestroy) <= 16) {
+            alignas(16) uint8_t buf[16] = {};
+            EngineProcessEvent(ha.actor, fnDestroy, buf);
+        }
+    }
+    ha = {};
+}
+
+static void DestroyDestHandsActor()
+{
+    DestroyDonorActor(g_destLActor);
+    DestroyDonorActor(g_destRActor);
+    g_destHandsValid = false;
+    g_destHandShow[0] = g_destHandShow[1] = false;
+}
+
+static bool ParseDonorHandSkel(uint8_t* donorMesh, DonorHandSkel& ds, int sideMask)
+{
+    if (!donorMesh) return false;
+    if (ds.mesh == donorMesh) return ds.ok;
+    ds = {};
+    ds.mesh = donorMesh;
+    uint8_t* bones = *(uint8_t**)(donorMesh + kMeshRefSkeleton);
+    int n = *(int*)(donorMesh + kMeshRefSkeleton + 4);
+    if (!bones || n <= 8 || n > kMaxBones) return false;
+    ds.n = n;
+    memset(ds.fingers, 0xFF, sizeof(ds.fingers));
+    memset(ds.pinky, 0xFF, sizeof(ds.pinky));
+    static const wchar_t* sidePfx[2] = { L"L_", L"R_" };
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* b = bones + i * kMeshBoneSize;
+        ds.parent[i] = *(const int*)(b + 0x34);
+        if (ds.parent[i] < 0 || ds.parent[i] >= i) ds.parent[i] = -1;
+        ds.ref[i] = RefLocal(b);
+        const wchar_t* nm = NameOf(*(const unsigned*)b);
+        if (!nm) continue;
+        for (int s = 0; s < 2; ++s) {
+            if (!Starts(nm, sidePfx[s])) continue;
+            const wchar_t* r = nm + 2;
+            if (Starts(r, L"Arm03_Elbow_XB")) ds.elbow[s] = i;
+            if (Starts(r, L"Arm04_Hand_XB"))  ds.hand[s] = i;
+            if (Starts(r, L"Finger03_Middle01")) ds.finger[s] = i;
+            if (Starts(r, L"Finger01_Thumb01"))  ds.thumb[s] = i;
+            if (Starts(r, L"Finger05_Pinky0") && (r[15] == L'1' || r[15] == L'2')) {
+                ds.pinky[s][r[15] - L'1'] = i;
+                continue;
+            }
+            if (Starts(r, L"Finger04_Pinky0") && (r[15] == L'1' || r[15] == L'2')) {
+                int j = r[15] - L'1';
+                if (ds.fingers[s][2][j] < 0) ds.fingers[s][2][j] = i;
+                else ds.pinky[s][j] = i;
+                continue;
+            }
+            struct FMap { const wchar_t* pfx; int f; };
+            static const FMap kFMaps[] = {
+                { L"Finger02_Index0",  0 },
+                { L"Finger03_Middle0", 1 },
+                { L"Finger04_Ring0",   2 },
+                { L"Finger01_Thumb0",  3 },
+            };
+            for (const auto& fm : kFMaps) {
+                size_t fl = wcslen(fm.pfx);
+                if (Starts(r, fm.pfx) && (r[fl] == L'1' || r[fl] == L'2')) {
+                    ds.fingers[s][fm.f][r[fl] - L'1'] = i;
+                    break;
+                }
+            }
+        }
+    }
+    for (int s = 0; s < 2; ++s) {
+        if (!(sideMask & (1 << s))) continue;
+        if (ds.hand[s] < 0 || ds.finger[s] < 0 || ds.thumb[s] < 0) return false;
+    }
+
+    auto donorRefComp = [&](int idx) -> Pose {
+        int chain[64], cn = 0;
+        for (int b = idx; b >= 0 && b < n && cn < 64; b = ds.parent[b]) chain[cn++] = b;
+        Pose p = { { { 1,0,0 }, { 0,1,0 }, { 0,0,1 } }, {} };
+        for (int k = cn - 1; k >= 0; --k) p = Compose(ds.ref[chain[k]], p);
+        return p;
+    };
+    for (int s = 0; s < 2; ++s) {
+        if (ds.hand[s] < 0) continue;
+        ds.inHand[s][ds.hand[s]] = true;
+        for (int i = ds.hand[s] + 1; i < n; ++i) {
+            int p = ds.parent[i];
+            if (p >= 0 && ds.inHand[s][p]) ds.inHand[s][i] = true;
+        }
+        if (ds.elbow[s] >= 0) {
+            Pose he = donorRefComp(ds.elbow[s]);
+            Pose hh = donorRefComp(ds.hand[s]);
+            float fl = Len(Sub(hh.pos, he.pos));
+            if (fl > 5.0f && fl < 400.0f) ds.foreLen[s] = fl;
+        }
+    }
+    ds.ok = true;
+    const wchar_t* dnm = NameOf(*(const unsigned*)(donorMesh + 4));
+    Log("ik: parsed donor '%ls' mask=%d (L fore=%.1f h=%d i=%d/%d m=%d r=%d p=%d/%d t=%d | R fore=%.1f h=%d i=%d/%d m=%d r=%d p=%d/%d t=%d)",
+        dnm ? dnm : L"?", sideMask,
+        ds.foreLen[0], ds.hand[0], ds.fingers[0][0][0], ds.fingers[0][0][1], ds.fingers[0][1][0], ds.fingers[0][2][0], ds.pinky[0][0], ds.pinky[0][1], ds.fingers[0][3][0],
+        ds.foreLen[1], ds.hand[1], ds.fingers[1][0][0], ds.fingers[1][0][1], ds.fingers[1][1][0], ds.fingers[1][2][0], ds.pinky[1][0], ds.pinky[1][1], ds.fingers[1][3][0]);
+    if (ds.hand[0] >= 0) {
+        std::string list;
+        for (int i = ds.hand[0]; i < n; ++i) {
+            if (!ds.inHand[0][i]) continue;
+            const wchar_t* bnm = NameOf(*(const unsigned*)(bones + i * kMeshBoneSize));
+            char tmp[96];
+            snprintf(tmp, sizeof tmp, "%d:%ls(p%d) ", i, bnm ? bnm : L"?", ds.parent[i]);
+            if (list.size() + strlen(tmp) < 420) list += tmp;
+        }
+        Log("ik: donor L inHand bones: %s", list.c_str());
+    }
+    return true;
+}
+
+static void EnsureOneDonorActor(DonorHandActor& ha, uint8_t* pawn, uint8_t* mainMesh, uint8_t* donorSkel,
+                                int sideMask, bool mirrorY, const char* tag)
+{
+    if (!pawn || !mainMesh || !donorSkel) {
+        DestroyDonorActor(ha);
+        return;
+    }
+
+    static uintptr_t s_cls = 0, s_defActor = 0, s_defSmc = 0;
+    static int oSmc = -2, oDrawScale = -2, oDrawScale3D = -2, oCollide = -2, oBlock = -2, oLife = -2;
+    static int oHidden = -2, oStatic = -2;
+    static int oCompTrans = -2, oCompRot = -2, oCompScale = -2, oCompScale3D = -2;
+    static int oCompHid = -2, oOwnerNoSee = -2, oOnlyOwner = -2, oBoundsScale = -2;
+    static int oUpdNotRend = -2, oNoSkelUpd = -2, oForceRef = -2, oFixedBnd = -2;
+    static uint32_t mCollide = 0, mBlock = 0, mHidden = 0, mStatic = 0;
+    static uint32_t mCompHid = 0, mOwnerNoSee = 0, mOnlyOwner = 0;
+    static uint32_t mUpdNotRend = 0, mNoSkelUpd = 0, mForceRef = 0, mFixedBnd = 0;
+    if (oSmc == -2) {
+        oSmc         = PropOffset("Engine.SkeletalMeshActor.SkeletalMeshComponent");
+        oDrawScale   = PropOffset("Engine.Actor.DrawScale");
+        oDrawScale3D = PropOffset("Engine.Actor.DrawScale3D");
+        oCollide     = PropOffset("Engine.Actor.bCollideActors", &mCollide);
+        oBlock       = PropOffset("Engine.Actor.bBlockActors", &mBlock);
+        oHidden      = PropOffset("Engine.Actor.bHidden", &mHidden);
+        oStatic      = PropOffset("Engine.Actor.bStatic", &mStatic);
+        oLife        = PropOffset("Engine.Actor.LifeSpan");
+        oCompTrans   = PropOffset("Engine.ActorComponent.Translation");
+        if (oCompTrans < 0) oCompTrans = PropOffset("Engine.PrimitiveComponent.Translation");
+        oCompRot     = PropOffset("Engine.ActorComponent.Rotation");
+        if (oCompRot < 0) oCompRot = PropOffset("Engine.PrimitiveComponent.Rotation");
+        oCompScale   = PropOffset("Engine.ActorComponent.Scale");
+        oCompScale3D = PropOffset("Engine.PrimitiveComponent.Scale3D");
+        if (oCompScale3D < 0) oCompScale3D = PropOffset("Engine.ActorComponent.Scale3D");
+        oCompHid     = PropOffset("Engine.PrimitiveComponent.HiddenGame", &mCompHid);
+        oOwnerNoSee  = PropOffset("Engine.PrimitiveComponent.bOwnerNoSee", &mOwnerNoSee);
+        oOnlyOwner   = PropOffset("Engine.PrimitiveComponent.bOnlyOwnerSee", &mOnlyOwner);
+        oBoundsScale = PropOffset("Engine.PrimitiveComponent.BoundsScale");
+        oUpdNotRend  = PropOffset("Engine.SkeletalMeshComponent.bUpdateSkelWhenNotRendered", &mUpdNotRend);
+        oNoSkelUpd   = PropOffset("Engine.SkeletalMeshComponent.bNoSkeletonUpdate", &mNoSkelUpd);
+        oForceRef    = PropOffset("Engine.SkeletalMeshComponent.bForceRefpose", &mForceRef);
+        oFixedBnd    = PropOffset("Engine.SkeletalMeshComponent.bComponentUseFixedSkelBounds", &mFixedBnd);
+    }
+
+    if (ha.actor && (!IsLiveObject(ha.actor) || ha.pawn != pawn || ha.skel != donorSkel || ha.mirrorLtoR != mirrorY))
+        DestroyDonorActor(ha);
+
+    const int trackSide = mirrorY ? 1 : 0;
+    Vec3f targetLoc = {};
+    if (g_destHandsValid && g_destHandShow[trackSide] && Len(g_destHandPosW[trackSide]) > 1.0f) {
+        targetLoc = { g_destHandPosW[trackSide].x, g_destHandPosW[trackSide].y, g_destHandPosW[trackSide].z };
+    } else if (ReadActorLocation(pawn, targetLoc)) {
+        targetLoc.z += 900.0f;
+    }
+
+    if (!ha.actor) {
+        if (!s_cls || !IsLiveObject(s_cls)) {
+            s_cls = FindObject("Engine.SkeletalMeshActorSpawnable");
+            s_defActor = s_cls ? FindObject("Engine.Default__SkeletalMeshActorSpawnable") : 0;
+            s_defSmc = s_defActor ? FindObject("Engine.Default__SkeletalMeshActorSpawnable.SkeletalMeshComponent0") : 0;
+            if (!s_cls) {
+                s_cls = FindObject("Engine.SkeletalMeshActor");
+                s_defActor = s_cls ? FindObject("Engine.Default__SkeletalMeshActor") : 0;
+                s_defSmc = s_defActor ? FindObject("Engine.Default__SkeletalMeshActor.SkeletalMeshComponent0") : 0;
+            }
+        }
+        if (!s_cls || oSmc < 0) return;
+
+        int rot[3] = {}; ReadActorRotation(pawn, rot);
+        uint32_t origDefMesh = (s_defSmc) ? *(uint32_t*)(s_defSmc + kCompSkelMesh) : 0;
+        float origDefDs3[3] = { 1.0f, 1.0f, 1.0f };
+        float origDefBndScale = 1.0f;
+        const bool tweakDefDs3 = (mirrorY && s_defActor && oDrawScale3D >= 0);
+        const bool tweakDefBnd = (s_defSmc && oBoundsScale >= 0);
+        if (tweakDefDs3) {
+            memcpy(origDefDs3, (const void*)(s_defActor + oDrawScale3D), 12);
+            float mirDs3[3] = { 1.0f, -1.0f, 1.0f };
+            memcpy((void*)(s_defActor + oDrawScale3D), mirDs3, 12);
+        }
+        if (tweakDefBnd) {
+            origDefBndScale = *(const float*)(s_defSmc + oBoundsScale);
+            *(volatile float*)(s_defSmc + oBoundsScale) = 20.0f;
+        }
+        if (s_defSmc) *(volatile uint32_t*)(s_defSmc + kCompSkelMesh) = (uint32_t)(uintptr_t)donorSkel;
+        uintptr_t act = EngineSpawnActor(s_cls, &targetLoc.x, rot, 0, true);
+        if (s_defSmc) *(volatile uint32_t*)(s_defSmc + kCompSkelMesh) = origDefMesh;
+        if (tweakDefBnd) *(volatile float*)(s_defSmc + oBoundsScale) = origDefBndScale;
+        if (tweakDefDs3) memcpy((void*)(s_defActor + oDrawScale3D), origDefDs3, 12);
+        if (!act || !IsLiveObject(act)) {
+            static bool s_spawnFail = false;
+            if (!s_spawnFail) {
+                s_spawnFail = true;
+                Log("ik: WARNING failed to spawn SkeletalMeshActor (%s, cls=%08X)", tag, (unsigned)s_cls);
+            }
+            return;
+        }
+        *(volatile uint32_t*)(act + 0x78u) &= ~1u;   // clear bStatic
+        if (oStatic >= 0 && mStatic)   *(volatile uint32_t*)(act + oStatic) &= ~mStatic;
+        if (oHidden >= 0 && mHidden)   *(volatile uint32_t*)(act + oHidden) &= ~mHidden;
+        if (oLife >= 0) *(volatile float*)(act + oLife) = 0.0f;
+        if (oCollide >= 0 && mCollide) *(volatile uint32_t*)(act + oCollide) &= ~mCollide;
+        if (oBlock >= 0 && mBlock)     *(volatile uint32_t*)(act + oBlock) &= ~mBlock;
+        if (oDrawScale >= 0) *(volatile float*)(act + oDrawScale) = 1.0f;
+        if (oDrawScale3D >= 0) {
+            float ds3[3] = { 1.0f, mirrorY ? -1.0f : 1.0f, 1.0f };
+            memcpy((void*)(act + oDrawScale3D), ds3, 12);
+        }
+        uint8_t* mcomp = *(uint8_t**)(act + oSmc);
+        if (!mcomp || !IsLiveObject((uintptr_t)mcomp)) return;
+        if (*(uint8_t**)(mcomp + kCompSkelMesh) != donorSkel)
+            *(uint8_t**)(mcomp + kCompSkelMesh) = donorSkel;
+        if (oBoundsScale >= 0) *(volatile float*)(mcomp + oBoundsScale) = 20.0f;
+        if (oCompHid >= 0 && mCompHid)       *(volatile uint32_t*)(mcomp + oCompHid) &= ~mCompHid;
+        if (oOwnerNoSee >= 0 && mOwnerNoSee) *(volatile uint32_t*)(mcomp + oOwnerNoSee) &= ~mOwnerNoSee;
+        if (oOnlyOwner >= 0 && mOnlyOwner)   *(volatile uint32_t*)(mcomp + oOnlyOwner) &= ~mOnlyOwner;
+        if (oUpdNotRend >= 0 && mUpdNotRend) *(volatile uint32_t*)(mcomp + oUpdNotRend) |= mUpdNotRend;
+        if (oNoSkelUpd >= 0 && mNoSkelUpd)   *(volatile uint32_t*)(mcomp + oNoSkelUpd) &= ~mNoSkelUpd;
+        if (oForceRef >= 0 && mForceRef)     *(volatile uint32_t*)(mcomp + oForceRef) &= ~mForceRef;
+        if (oFixedBnd >= 0 && mFixedBnd)     *(volatile uint32_t*)(mcomp + oFixedBnd) &= ~mFixedBnd;
+        ha.actor = act;
+        ha.comp = mcomp;
+        ha.pawn = pawn;
+        ha.skel = donorSkel;
+        ha.mirrorLtoR = mirrorY;
+        ha.hidden = false;
+        ha.poseCalls = 0;
+        ParseDonorHandSkel(donorSkel, ha.ds, sideMask);
+        Log("ik: spawned Destroyer articulated hands[%s] mirrorY=%d actor=%08X comp=%p mesh=%p at (%.0f,%.0f,%.0f)",
+            tag, mirrorY ? 1 : 0, (unsigned)act, mcomp, donorSkel, targetLoc.x, targetLoc.y, targetLoc.z);
+    }
+
+    if (!ha.actor || !ha.comp || !IsLiveObject(ha.actor) || !IsLiveObject((uintptr_t)ha.comp))
+        return;
+
+    if (ha.hidden) {
+        SetDonorActorHidden(ha.actor, false);
+        ha.hidden = false;
+    }
+    *(uint32_t*)(ha.comp + kCompFlags) &= ~kHiddenGame;
+    *(volatile uint32_t*)(ha.actor + 0x78u) &= ~5u;   // clear bStatic + bHidden fallback
+    if (oStatic >= 0 && mStatic)   *(volatile uint32_t*)(ha.actor + oStatic) &= ~mStatic;
+    if (oHidden >= 0 && mHidden)   *(volatile uint32_t*)(ha.actor + oHidden) &= ~mHidden;
+    if (oCompHid >= 0 && mCompHid) *(volatile uint32_t*)(ha.comp + oCompHid) &= ~mCompHid;
+    if (oOwnerNoSee >= 0 && mOwnerNoSee) *(volatile uint32_t*)(ha.comp + oOwnerNoSee) &= ~mOwnerNoSee;
+    if (oOnlyOwner >= 0 && mOnlyOwner)   *(volatile uint32_t*)(ha.comp + oOnlyOwner) &= ~mOnlyOwner;
+    if (oDrawScale >= 0) *(float*)(ha.actor + oDrawScale) = 1.0f;
+    if (oDrawScale3D >= 0) {
+        float ds3[3] = { 1.0f, mirrorY ? -1.0f : 1.0f, 1.0f };
+        memcpy((void*)(ha.actor + oDrawScale3D), ds3, 12);
+    }
+    if (oCompScale >= 0) *(float*)(ha.comp + oCompScale) = 1.0f;
+    *(float*)(ha.comp + kCompScale) = 1.0f;
+    if (oBoundsScale >= 0) *(float*)(ha.comp + oBoundsScale) = 20.0f;
+    if (oCompScale3D >= 0) {
+        float cs3[3] = { 1.0f, 1.0f, 1.0f };
+        memcpy(ha.comp + oCompScale3D, cs3, 12);
+    }
+    if (oUpdNotRend >= 0 && mUpdNotRend) *(volatile uint32_t*)(ha.comp + oUpdNotRend) |= mUpdNotRend;
+    if (oNoSkelUpd >= 0 && mNoSkelUpd)   *(volatile uint32_t*)(ha.comp + oNoSkelUpd) &= ~mNoSkelUpd;
+    if (oForceRef >= 0 && mForceRef)     *(volatile uint32_t*)(ha.comp + oForceRef) &= ~mForceRef;
+    if (oFixedBnd >= 0 && mFixedBnd)     *(volatile uint32_t*)(ha.comp + oFixedBnd) &= ~mFixedBnd;
+    if (oCompTrans >= 0) { float z3[3] = {}; memcpy(ha.comp + oCompTrans, z3, 12); }
+    if (oCompRot >= 0)   { int r3[3] = {};   memcpy(ha.comp + oCompRot, r3, 12); }
+
+    MoveActorTo((void*)ha.actor, &targetLoc.x, true);
+    int rot[3] = {};
+    if (ReadActorRotation(pawn, rot)) memcpy((void*)(ha.actor + kActorRotation), rot, 12);
+    float bnd[7] = { targetLoc.x, targetLoc.y, targetLoc.z, 900.0f, 900.0f, 900.0f, 1560.0f };
+    memcpy(ha.comp + kCompBounds, bnd, sizeof(bnd));
+}
+
+static void EnsureDestroyerHandsComp(uint8_t* pawn, uint8_t* mainMesh, bool show)
+{
+    const bool aut = BossModeBossIsAutobot();
+    uint8_t* leftSkel = show ? (uint8_t*)EngineFindArticulatedHandDonorMesh(aut) : (uint8_t*)g_destLActor.skel;
+    if (!pawn || !mainMesh || !leftSkel || !show) {
+        g_destHandsValid = false;
+        g_destHandShow[0] = g_destHandShow[1] = false;
+        if (!pawn || !mainMesh) {
+            if (g_destLActor.actor || g_destRActor.actor) DestroyDestHandsActor();
+            return;
+        }
+        auto hideKeepHooked = [](DonorHandActor& ha) {
+            if (ha.comp && IsLiveObject((uintptr_t)ha.comp)) {
+                *(uint32_t*)(ha.comp + kCompFlags) |= kHiddenGame;
+                CollapseDonorComp(ha.comp);
+            }
+            if (ha.actor && IsLiveObject(ha.actor) && !ha.hidden) {
+                SetDonorActorHidden(ha.actor, true);
+                ha.hidden = true;
+            }
+        };
+        hideKeepHooked(g_destLActor);
+        hideKeepHooked(g_destRActor);
+        return;
+    }
+    uint8_t* rightSkel = (uint8_t*)EngineFindRightArmHandDonorMesh((uintptr_t)leftSkel, aut);
+    const wchar_t* lnm = NameOf(*(const unsigned*)(leftSkel + 4));
+    const bool leftIsWeaponArm = (lnm && wcsstr(lnm, L"WeaponArm") != nullptr);
+    if (!rightSkel && leftIsWeaponArm) {
+        EnsureOneDonorActor(g_destLActor, pawn, mainMesh, leftSkel, 1, false, "L");
+        EnsureOneDonorActor(g_destRActor, pawn, mainMesh, leftSkel, 1, true, "R_mirror");
+    } else if (rightSkel) {
+        EnsureOneDonorActor(g_destLActor, pawn, mainMesh, leftSkel, 1, false, "L");
+        EnsureOneDonorActor(g_destRActor, pawn, mainMesh, rightSkel, 2, false, "R");
+    } else {
+        EnsureOneDonorActor(g_destLActor, pawn, mainMesh, leftSkel, 3, false, "LR");
+        DestroyDonorActor(g_destRActor);
+    }
+}
+
+static void PoseDestroyerHandsComp(DonorHandActor& ha, int sideMask)
+{
+    uint8_t* comp = ha.comp;
+    const DonorHandSkel& ds = ha.ds;
+    if (!comp) return;
+    __try {
+        float* bases = *(float**)(comp + kCompSpaceBases);
+        int n = *(int*)(comp + kCompSpaceBases + 4);
+        if (!bases || n <= 0 || n > kMaxBones) return;
+        bool anySide = false;
+        if (ha.mirrorLtoR) {
+            anySide = g_destHandShow[1];
+        } else {
+            for (int s = 0; s < 2; ++s) {
+                if ((sideMask & (1 << s)) && g_destHandShow[s]) anySide = true;
+            }
+        }
+        if (!g_destHandsValid || !ds.ok || n != ds.n || !anySide || ha.hidden) {
+            CollapseDonorComp(comp);
+            return;
+        }
+
+        Pose handsL2W = Load((const float*)(comp + kCompLocalToWorld));
+        Pose handsInv = Inverse(handsL2W);
+        float hScale = fmaxf(Len(handsL2W.ax[0]), 1e-3f);
+        float detSign = Dot(handsL2W.ax[0], Cross(handsL2W.ax[1], handsL2W.ax[2])) / (hScale * hScale * hScale);
+
+        int fallbackSide = ha.mirrorLtoR ? 1 : (((sideMask & 1) && g_destHandShow[0]) ? 0 : 1);
+        Vec3 collapsePos = PointTo(handsInv, g_destHandPosW[fallbackSide]);
+        static Pose dpose[kMaxBones];
+        for (int i = 0; i < n; ++i) {
+            dpose[i].pos = collapsePos;
+            dpose[i].ax[0] = { 1e-4f, 0, 0 };
+            dpose[i].ax[1] = { 0, 1e-4f, 0 };
+            dpose[i].ax[2] = { 0, 0, 1e-4f };
+        }
+
+        auto donorRefComp = [&](int idx) -> Pose {
+            int chain[64], cn = 0;
+            for (int b = idx; b >= 0 && b < n && cn < 64; b = ds.parent[b]) chain[cn++] = b;
+            Pose p = { { { 1,0,0 }, { 0,1,0 }, { 0,0,1 } }, {} };
+            for (int k = cn - 1; k >= 0; --k) p = Compose(ds.ref[chain[k]], p);
+            return p;
+        };
+
+        ++ha.poseCalls;
+        static float s_lastLoggedCurl[2] = { -10.0f, -10.0f };
+
+        for (int loopIdx = 0; loopIdx < 2; ++loopIdx) {
+            if (ha.mirrorLtoR && loopIdx > 0) break;
+            const int srcSide  = ha.mirrorLtoR ? 1 : loopIdx;
+            const int boneSide = ha.mirrorLtoR ? 0 : loopIdx;
+            if (!ha.mirrorLtoR && !(sideMask & (1 << loopIdx))) continue;
+            if (!g_destHandShow[srcSide]) continue;
+            const int hb = ds.hand[boneSide];
+            const int fb = ds.finger[boneSide];
+            const int tb = ds.thumb[boneSide];
+            if (hb < 0 || fb < 0 || tb < 0 || hb >= n) continue;
+
+            Pose rH = donorRefComp(hb);
+            Pose rF = donorRefComp(fb);
+            Pose rT = donorRefComp(tb);
+            Vec3 cur[3]; UnitAxes(rH, cur);
+
+            // Compute inward thumb tilt in world space BEFORE mapping into possibly-mirrored component space
+            Vec3 fWorld = g_destHandCtrlW[srcSide][0];
+            Vec3 inwardW = Scale(g_destHandCtrlW[srcSide][1], srcSide ? -0.3f : 0.3f);
+            Vec3 tWorld = Norm(Add(g_destHandCtrlW[srcSide][2], inwardW));
+            Vec3 fC = Norm(DirTo(handsInv, fWorld));
+            Vec3 tC = Norm(DirTo(handsInv, tWorld));
+            Vec3 fl = InFrame(Norm(Sub(rF.pos, rH.pos)), cur);
+            Vec3 tl = InFrame(Norm(Sub(rT.pos, rH.pos)), cur);
+            Vec3 a1 = Norm(fl), a2 = Norm(Sub(tl, Scale(a1, Dot(tl, a1)))), a3 = Norm(Cross(a1, a2));
+            Vec3 b1 = Norm(fC), b2 = Norm(Sub(tC, Scale(b1, Dot(tC, b1)))), b3 = Norm(Cross(b1, b2));
+            Vec3 wantAx[3];
+            for (int j = 0; j < 3; ++j)
+                wantAx[j] = Add(Add(Scale(b1, Comp(a1, j)), Scale(b2, Comp(a2, j))), Scale(b3, Comp(a3, j)));
+            Orthonormalize(wantAx);
+
+            dpose[hb].pos = PointTo(handsInv, g_destHandPosW[srcSide]);
+            SetAxes(dpose[hb], wantAx, g_destHandScaleW[srcSide] / hScale);
+
+            // On mirrored right hand (from WeaponArm left donor), also pose donor forearm to bridge Destroyer's right elbow->wrist
+            if (ha.mirrorLtoR) {
+                const int eb = ds.elbow[0];
+                if (eb >= 0 && eb < n) {
+                    Pose rE = donorRefComp(eb);
+                    Pose eInH = Compose(rE, Inverse(rH));
+                    Pose ePose = Compose(eInH, dpose[hb]);
+                    Vec3 elbowC = PointTo(handsInv, g_destElbowPosW[srcSide]);
+                    Vec3 handC  = dpose[hb].pos;
+                    Vec3 curFore = Sub(handC, ePose.pos);
+                    Vec3 wantFore = Sub(handC, elbowC);
+                    if (Len(curFore) > 1.0f && Len(wantFore) > 1.0f) {
+                        RotatePose(ePose, RotFromTo(Norm(curFore), Norm(wantFore)));
+                        StretchThin(ePose, Norm(wantFore), Len(wantFore) / Len(curFore), 1.0f);
+                        ePose.pos = elbowC;
+                        dpose[eb] = ePose;
+                        for (int i = eb + 1; i < n; ++i) {
+                            if (ds.parent[i] == eb && i != hb && !ds.inHand[0][i])
+                                dpose[i] = Compose(ds.ref[i], dpose[eb]);
+                        }
+                    }
+                }
+            }
+
+            for (int i = hb + 1; i < n; ++i) {
+                if (!ds.inHand[boneSide][i]) continue;
+                int p = ds.parent[i];
+                if (p >= 0 && p < n) dpose[i] = Compose(ds.ref[i], dpose[p]);
+            }
+            bool fDriven[kMaxBones] = {};
+            ApplyFingerCurl(ds.fingers[boneSide], ds.ref, ds.parent, n,
+                            hb, (float)g_cfg.fingerPalmSign, dpose, g_destFingerCurls[srcSide], fDriven,
+                            ds.pinky[boneSide]);
+            for (int i = hb + 1; i < n; ++i) {
+                if (!ds.inHand[boneSide][i] || fDriven[i]) continue;
+                int p = ds.parent[i];
+                if (p >= hb && p < n && fDriven[p]) {
+                    dpose[i] = Compose(ds.ref[i], dpose[p]);
+                    fDriven[i] = true;
+                }
+            }
+        }
+
+        for (int i = 0; i < n; ++i) Store(dpose[i], bases + i * 16);
+
+        const Vec3& bw = g_destHandPosW[fallbackSide];
+        float bnd[7] = { bw.x, bw.y, bw.z, 900.0f, 900.0f, 900.0f, 1560.0f };
+        memcpy(comp + kCompBounds, bnd, sizeof(bnd));
+
+        for (int loopIdx = 0; loopIdx < 2; ++loopIdx) {
+            if (ha.mirrorLtoR && loopIdx > 0) break;
+            const int srcSide  = ha.mirrorLtoR ? 1 : loopIdx;
+            const int boneSide = ha.mirrorLtoR ? 0 : loopIdx;
+            if (!ha.mirrorLtoR && !(sideMask & (1 << loopIdx))) continue;
+            if (!g_destHandShow[srcSide]) continue;
+            if (s_lastLoggedCurl[srcSide] < -5.0f ||
+                fabsf(g_destFingerCurls[srcSide][1] - s_lastLoggedCurl[srcSide]) > 0.35f ||
+                g_armDump) {
+                s_lastLoggedCurl[srcSide] = g_destFingerCurls[srcSide][1];
+                int i0 = ds.fingers[boneSide][0][0], i1 = ds.fingers[boneSide][0][1];
+                Vec3 p0Ax = (i0 >= 0 && i0 < n) ? Norm(dpose[i0].ax[0]) : Vec3{};
+                Vec3 p1Ax = (i1 >= 0 && i1 < n) ? Norm(dpose[i1].ax[0]) : Vec3{};
+                Log("ik: destHand[%d] mirror=%d calls=%u det=%.2f curl=(%.2f,%.2f,%.2f,%.2f) l2w=(%.0f,%.0f,%.0f) bndR=%.0f flg=%X ax1=(%.2f,%.2f,%.2f) ax2=(%.2f,%.2f,%.2f)",
+                    srcSide, ha.mirrorLtoR ? 1 : 0, ha.poseCalls, detSign,
+                    g_destFingerCurls[srcSide][0], g_destFingerCurls[srcSide][1], g_destFingerCurls[srcSide][2], g_destFingerCurls[srcSide][3],
+                    handsL2W.pos.x, handsL2W.pos.y, handsL2W.pos.z, ((const float*)(comp + kCompBounds))[6], *(const uint32_t*)(comp + kCompFlags),
+                    p0Ax.x, p0Ax.y, p0Ax.z, p1Ax.x, p1Ax.y, p1Ax.z);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 int __fastcall HookSkelUpdate(void* self, void* edx, uint8_t* comp, void* arg)
 {
     int r = g_origSkelUpdate(self, edx, comp, arg);
     LogExtraSkelProtected(comp);
+    if (comp && comp == g_destLActor.comp) {
+        PoseDestroyerHandsComp(g_destLActor, g_destRActor.comp ? 1 : 3);
+        return r;
+    }
+    if (comp && comp == g_destRActor.comp) {
+        PoseDestroyerHandsComp(g_destRActor, 2);
+        return r;
+    }
+    if (comp) {
+        for (uint8_t* rc : s_retiredDonorComps) {
+            if (rc == comp) { CollapseDonorComp(comp); return r; }
+        }
+    }
     OnSkelPose(comp);
     if (comp && comp == g_armComp && g_armOurs && !g_armBindOff) ArmModelBindPose(comp);
     HookSkelRemoteStep(comp);
+    ApplyDestroyerSkeletonOverrides(comp);
     return r;
 }
 
@@ -3996,6 +4865,7 @@ void IKSetBelt(void* comp, float size) { g_beltSize = size; g_beltComp = comp; }
 
 float IKRobotArmSpan() { return g_robotSpan; }
 float IKRobotEyeHeight() { return g_robotEye; }
+float IKRobotHeadAboveFeet() { return g_robotHeadAboveFeet; }
 
 void* IKPawn() { return g_pawn && GetTickCount() - g_inputTick < 250 ? g_pawn : nullptr; }
 
@@ -4028,7 +4898,7 @@ bool IKForegrip(float out[3])
     if (!g_pawn || GetTickCount() - g_poseTick > 500 || !g_gun.comp || !g_gun.hasGrip) { have = false; return false; }
     if (g_gunWorldValid && !VRTwoHanded()) {
         Vec3 p = PointTo(g_gunWorld, g_gun.grip);
-        Vec3 d = Scale(Sub(p, g_gripWorld), 1.0f / g_cfg.worldScale);
+        Vec3 d = Scale(Sub(p, g_gripWorld), 1.0f / fmaxf(CameraEffectiveWorldScale(), 50.0f));
         float fwd = Dot(d, g_ctrlWorld[0]), right = Dot(d, g_ctrlWorld[1]), up = Dot(d, g_ctrlWorld[2]);
         last[0] = right; last[1] = up; last[2] = -fwd;
         have = true;
@@ -4113,6 +4983,12 @@ void IKArmModelUpdate(void* pawnArg, bool allowed)
     uint8_t* pawn = (uint8_t*)pawnArg;
     __try {
         uint8_t* mesh = pawn ? *(uint8_t**)(pawn + kPawnMesh) : nullptr;
+        if (g_isDestroyer) {
+            bool showDonorAny = pawn && mesh && !IKPawnIsVehicle() && !BossModeIsInTank();
+            EnsureDestroyerHandsComp(pawn, mesh, showDonorAny);
+        } else if (g_destLActor.actor || g_destRActor.actor || !pawn) {
+            DestroyDestHandsActor();
+        }
         static uint8_t* compPawn;   // the pawn g_armComp belongs to (kept while out of first person for a moment)
         if (pawn != g_armPawn || mesh != g_armMesh) {
             if (g_armOurs && (!pawn || pawn == g_armPawn)) ReleaseArmModel();
@@ -4124,7 +5000,7 @@ void IKArmModelUpdate(void* pawnArg, bool allowed)
             g_armMesh = mesh;
         }
         if (!pawn || !mesh) return;
-        bool want = allowed && ArmWanted() && !WeaponsIsMeleeComp(g_armComp) && !WeaponsIsFlipped(g_armComp);
+        bool want = allowed && !g_isDestroyer && ArmWanted() && !WeaponsIsMeleeComp(g_armComp) && !WeaponsIsFlipped(g_armComp);
         if (want && !g_armComp && !g_armSearched && pawn == g_pawn && g_sk.mesh) {
             g_armSearched = true;
             g_armComp = FindArmModel(pawn, mesh);
@@ -4203,8 +5079,26 @@ std::wstring IKVehicleName()
     return g_vehicleName;
 }
 
-bool IKVehicleIsJet() { return g_vehicleIsJet; }
+bool IKVehicleIsJet()
+{
+    if (g_vehicleIsJet) return true;
+    // Fallback: detect any flying vehicle/jet (including Escalation/MP custom Scientist classes) via UE3 AActor.Physics == PHYS_Flying (4)
+    if (IKPawnIsVehicle() && g_pawn && GetTickCount() - g_poseTick < 1000) {
+        static int s_physOff = -2;
+        if (s_physOff == -2) s_physOff = PropOffset("Engine.Actor.Physics");
+        if (s_physOff > 0) {
+            uint8_t phys = 0;
+            if (ReadMem((uintptr_t)g_pawn + s_physOff, &phys, 1) && phys == 4) return true;
+        }
+    }
+    return false;
+}
 bool IKVehicleIsTank() { return g_vehicleIsTank; }
+bool IKIsDestroyer()
+{
+    if (g_isDestroyer) return true;
+    return g_pawn && GetTickCount() - g_poseTick < 1000 && BossModeIsDestroyerPawn((uintptr_t)g_pawn);
+}
 
 void IKDebugBones()
 {

@@ -9,6 +9,7 @@
 // refuses their detach (USkeletalMeshComponent::DetachComponent) until the weapon is put away; then it detaches
 // them itself. Each swing is a normal melee attack of the game.
 #include "common.h"
+#include "bossmode.h"
 #include "MinHook.h"
 
 namespace {
@@ -67,6 +68,7 @@ int g_tries;
 DWORD g_pressAt;
 void* g_pressFrom;
 volatile long g_pressNext, g_pressMelee;   // button presses wanted by the game thread (read by VR input)
+volatile long g_detonateReq = 0;           // off-hand LT request to detonate sticky grenades
 
 // melee weapon in a hand
 volatile long g_meleeHand = -1;      // asked for
@@ -360,6 +362,7 @@ static bool OffWheelClass(const wchar_t* cls)
 static bool IsVehicleWeaponClass(const wchar_t* cls)
 {
     if (!cls) return false;
+    if (wcsstr(cls, L"TankRobot")) return false;   // Destroyer Robot weapons (TnWeaponTankRobot*) stay on robot wheel!
     static const wchar_t* const kinds[] = { L"Vehicle", L"Plane", L"Jet", L"Tank", L"Car", L"Truck", L"Buggy", L"Chopper" };
     for (const wchar_t* k : kinds)
         if (wcsstr(cls, k)) return true;
@@ -802,6 +805,162 @@ void WeaponsUpdate(void* pawnPtr)
         // the arm model on the empty right hand (ik.cpp; not while the right hand takes the melee weapon)
         IKArmModelUpdate(mesh && g_origDetach ? pawn : nullptr, g_meleeHand != 1);
         if (!pawn || !mesh || !g_origDetach) { g_onTurret = false; g_carryingTurret = false; return; }
+        if (InterlockedExchange(&g_detonateReq, 0) != 0) {
+            static uintptr_t fnSrvDetGren = 0, fnPcSrvDet = 0, glCls = 0, gbProjCls = 0;
+            static uint16_t szDetGren = 0, szPcDet = 0;
+            static int oOwner = -2, oDel = -2;
+            static uint32_t mDel = 0;
+            if (oOwner == -2) {
+                oOwner = PropOffset("Engine.Actor.Owner");
+                oDel   = PropOffset("Engine.Actor.bDeleteMe", &mDel);
+            }
+            uintptr_t fnCls = FindObject("Function", FindObject("Class"));
+            if (fnCls) {
+                if (!fnSrvDetGren || !IsLiveObject(fnSrvDetGren)) {
+                    fnSrvDetGren = FindObject("TransGame.TnWeaponGrenadeLauncherBase.ServerDetonateGrenades", fnCls);
+                    if (fnSrvDetGren) szDetGren = EngineFuncParmsSize(fnSrvDetGren);
+                }
+                if (!fnPcSrvDet || !IsLiveObject(fnPcSrvDet)) {
+                    fnPcSrvDet = FindObject("TransGame.TnPlayerController.ServerDetonate", fnCls);
+                    if (fnPcSrvDet) szPcDet = EngineFuncParmsSize(fnPcSrvDet);
+                }
+            }
+            if (!glCls || !IsLiveObject(glCls)) glCls = FindObject("TransGame.TnWeaponGrenadeLauncherBase");
+            if (!gbProjCls || !IsLiveObject(gbProjCls)) gbProjCls = FindObject("TransGame.TnProjectileGrenadeBase");
+            alignas(16) uint8_t buf[64] = {};
+            int firedWep = 0, firedProj = 0;
+            auto tryWep = [&](uint8_t* w) {
+                if (!w || !IsLiveObject((uintptr_t)w)) return;
+                const wchar_t* cls = NameOf(*(unsigned*)(w + 4));
+                bool isGL = (glCls && IsA((uintptr_t)w, glCls)) ||
+                            (cls && (wcsstr(cls, L"GrenadeLauncher") || wcsstr(cls, L"Sticky")));
+                if (isGL && fnSrvDetGren && szDetGren <= sizeof(buf)) {
+                    EngineProcessEvent((uintptr_t)w, fnSrvDetGren, buf);
+                    ++firedWep;
+                }
+            };
+            uint8_t* curW = *(uint8_t**)(pawn + kPawnWeapon);
+            if (curW) tryWep(curW);
+            uint8_t* inv = *(uint8_t**)(pawn + kPawnInvManager);
+            for (uint8_t* w = inv ? *(uint8_t**)(inv + kInvChain) : nullptr; w; w = *(uint8_t**)(w + kInvChain)) {
+                if (w != curW) tryWep(w);
+            }
+            uintptr_t pc = (uintptr_t)GamePlayerController();
+            if (firedWep > 0 && pc && IsLiveObject(pc) && fnPcSrvDet && szPcDet <= sizeof(buf)) {
+                EngineProcessEvent(pc, fnPcSrvDet, buf);
+            }
+
+            // Scan live level actors for sticky/grenade/mine projectiles fired by this pawn (e.g. Destroyer TnProjectileGrenadeLauncher)
+            uint8_t* world = *(uint8_t**)kGWorld;
+            uint8_t** levels = world ? *(uint8_t***)(world + kWorldLevels) : nullptr;
+            int levelCount = world ? *(int*)(world + kWorldLevels + 4) : 0;
+            static uintptr_t s_loggedProjCls = 0;
+            static int oExploded = -2, oTimers = -2, oLife = -2;
+            static uint32_t mExploded = 0;
+            if (oExploded == -2) {
+                oExploded = PropOffset("HM_Engine.HmProjectile.bExploded", &mExploded);
+                oTimers   = PropOffset("Engine.Actor.Timers");
+                oLife     = PropOffset("Engine.Actor.LifeSpan");
+            }
+            int firedTimers = 0;
+            for (int l = 0; levels && l < levelCount && l < 64; ++l) {
+                uint8_t* level = levels[l];
+                if (!level) continue;
+                uint8_t** actors = *(uint8_t***)(level + kLevelActors);
+                int count = *(int*)(level + kLevelActors + 4);
+                for (int i = 0; actors && i < count && i < 20000; ++i) {
+                    uint8_t* a = actors[i];
+                    if (!a || !IsLiveObject((uintptr_t)a)) continue;
+                    if (oDel >= 0 && mDel && (*(uint32_t*)(a + oDel) & mDel)) continue;
+                    if (oExploded >= 0 && mExploded && (*(uint32_t*)(a + oExploded) & mExploded)) continue;
+                    const wchar_t* nm = NameOf(*(unsigned*)(a + 4));
+                    uintptr_t pCls = ObjClass((uintptr_t)a);
+                    bool isSticky = (gbProjCls && IsA((uintptr_t)a, gbProjCls)) ||
+                                    (nm && (wcsstr(nm, L"GrenadeLauncher") || wcsstr(nm, L"Sticky") || wcsstr(nm, L"Grenade")));
+                    if (!isSticky) continue;
+                    uint8_t* inst = *(uint8_t**)(a + 0x94);
+                    uint8_t* own  = (oOwner >= 0) ? *(uint8_t**)(a + oOwner) : nullptr;
+                    if (inst != pawn && own != pawn && (!curW || own != curW)) continue;
+
+                    static const char* const kDetNames[] = {
+                        "ServerDetonate", "Detonate", "DetonateGrenade", "BlowUp", "FuseExpired", "Explode"
+                    };
+                    uintptr_t fnDet = 0;
+                    const char* usedFn = nullptr;
+                    for (const char* fn : kDetNames) {
+                        uintptr_t f = EngineFindFunctionOnClass(pCls, fn);
+                        if (f && EngineFuncParmsSize(f) <= sizeof(buf)) {
+                            fnDet = f;
+                            usedFn = fn;
+                            break;
+                        }
+                    }
+                    bool called = false;
+                    if (fnDet) {
+                        memset(buf, 0, sizeof(buf));
+                        uint16_t psz = EngineFuncParmsSize(fnDet);
+                        if (psz >= 12) {
+                            int oHL = EngineFuncParamOffset(fnDet, "HitLocation");
+                            int oHN = EngineFuncParamOffset(fnDet, "HitNormal");
+                            const float* loc = (const float*)(a + kActorLocation);
+                            if (oHL >= 0 && (size_t)(oHL + 12) <= sizeof(buf)) memcpy(buf + oHL, loc, 12);
+                            else if (psz >= 24) memcpy(buf, loc, 12);
+                            float up[3] = { 0.0f, 0.0f, 1.0f };
+                            if (oHN >= 0 && (size_t)(oHN + 12) <= sizeof(buf)) memcpy(buf + oHN, up, 12);
+                            else if (psz >= 24) memcpy(buf + 12, up, 12);
+                        }
+                        called = EngineProcessEvent((uintptr_t)a, fnDet, buf);
+                    }
+
+                    struct { uintptr_t data; uint32_t num; uint32_t max; } tmArr = {};
+                    int tHit = 0;
+                    if (oTimers >= 0 && ReadMem((uintptr_t)a + oTimers, &tmArr, sizeof tmArr)) {
+                        if (pCls && s_loggedProjCls != pCls) {
+                            s_loggedProjCls = pCls;
+                            uint32_t tw[12] = {};
+                            if (tmArr.data >= 0x10000 && tmArr.num > 0) ReadMem(tmArr.data, tw, sizeof tw);
+                            Log("weapons: sticky proj cls=%08X (%ls) chosenFn=%s timers=%u w=%08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X",
+                                (unsigned)pCls, nm ? nm : L"?", usedFn ? usedFn : "none", tmArr.num,
+                                tw[0], tw[1], tw[2], tw[3], tw[4], tw[5], tw[6], tw[7], tw[8], tw[9], tw[10], tw[11]);
+                        }
+                        if (tmArr.data >= 0x10000 && tmArr.num > 0 && tmArr.max >= tmArr.num && tmArr.num <= 32) {
+                            uint32_t maxWords = tmArr.num * 10u;
+                            if (maxWords > 128u) maxWords = 128u;
+                            for (uint32_t k = 0; k + 1u < maxWords; ++k) {
+                                float v = 0.0f, c = 0.0f;
+                                ReadMem(tmArr.data + k * 4u, &v, 4);
+                                ReadMem(tmArr.data + (k + 1u) * 4u, &c, 4);
+                                if (isfinite(v) && isfinite(c) && v > 0.20f && v <= 30.0f && c >= 0.0f && c < v) {
+                                    float trig = v + 0.05f;
+                                    memcpy((void*)(tmArr.data + (k + 1u) * 4u), &trig, 4);
+                                    ++tHit;
+                                }
+                            }
+                        }
+                    } else if (pCls && s_loggedProjCls != pCls) {
+                        s_loggedProjCls = pCls;
+                        Log("weapons: sticky proj cls=%08X (%ls) chosenFn=%s (no timers)",
+                            (unsigned)pCls, nm ? nm : L"?", usedFn ? usedFn : "none");
+                    }
+                    firedTimers += tHit;
+
+                    if (oLife >= 0) {
+                        float ls = 0.0f;
+                        if (ReadMem((uintptr_t)a + oLife, &ls, 4) && (ls > 0.05f || (ls == 0.0f && tHit == 0))) {
+                            float soon = 0.02f;
+                            memcpy((void*)(a + oLife), &soon, 4);
+                        }
+                    }
+                    (void)called;
+                    ++firedProj;
+                }
+            }
+            if (firedWep > 0 || firedProj > 0) {
+                VRHaptic(VRGunHand() == 0 ? 1 : 0, 0.45f, 0.05f);
+                VRSound(kSndPop);
+                Log("weapons: sticky detonate invoked (wep=%d proj=%d timers=%d)", firedWep, firedProj, firedTimers);
+            }
+        }
         UpdateTurrets(pawn, now);
         bool vehicle = IKPawnIsVehicle();
         if (vehicle) RedirectVehicleProjectiles(pawn, now);
@@ -1186,4 +1345,9 @@ bool WeaponsWantPress(bool melee)
 bool WeaponsIsMeleeComp(void* comp)
 {
     return g_meleeState != kIdle && Contains((void* const*)g_kept, g_keptCount, comp);
+}
+
+void WeaponsRequestDetonate()
+{
+    InterlockedExchange(&g_detonateReq, 1);
 }

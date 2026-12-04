@@ -1,6 +1,7 @@
 // Engine patches for the retail TWFC.exe build (PE timestamp 1274231782, base 0x10900000).
 #include "common.h"
 #include "net.h"
+#include "bossmode.h"
 #include "MinHook.h"
 #include <stdio.h>
 #include <intrin.h>
@@ -39,7 +40,8 @@ static float g_gameNear = 100.0f, g_wantNear = 100.0f;
 static void UpdateNearClip()
 {
     const float farZ = 100000.0f;
-    float n = g_cfg.nearClip > 0.0f ? g_cfg.nearClip : 100.0f;
+    float baseNear = g_cfg.nearClip > 0.0f ? g_cfg.nearClip : 100.0f;
+    float n = (IKIsDestroyer() || BossModeLocalIsBoss()) ? fmaxf(baseNear, 55.0f) : baseNear;
     g_projM22 = farZ / (farZ - n);
     g_projM32 = -n * farZ / (farZ - n);
     g_wantNear = n;
@@ -583,6 +585,8 @@ static void __stdcall HookDrawViewport(void* viewport)
                 cleared = true;
             } __except (EXCEPTION_EXECUTE_HANDLER) {}
             IKOnDrawViewportPass(0);
+            CameraRecordRenderedPov(0, &g_frameView->x, &g_frameView->pitch, g_frameView->fov);
+            CameraRecordRenderedPov(1, &g_frameView->x, &g_frameView->pitch, g_frameView->fov);
             g_origDrawViewport(viewport);
             if (cleared) __try { *(uint32_t*)(cam + 0x1D4) = savedFlags; } __except (EXCEPTION_EXECUTE_HANDLER) {}
             return;
@@ -613,6 +617,7 @@ static void __stdcall HookDrawViewport(void* viewport)
     // Pass 1: Left Eye
     g_inStereoPair = true;
     IKOnDrawViewportPass(1);
+    CameraRecordRenderedPov(0, &left.x, &left.pitch, left.fov);
     { LARGE_INTEGER t0 = PerfNow(); g_origDrawViewport(viewport); PerfAddSince(kPerfEye0, t0); }
 
     // Pass 2: Right Eye (same world state, separate FSceneViewState for per-eye motion blur & occlusion queries)
@@ -621,6 +626,7 @@ static void __stdcall HookDrawViewport(void* viewport)
         if (haveCamFlags) __try { *(uint32_t*)(cam + 0x1D4) = savedCamFlags; } __except (EXCEPTION_EXECUTE_HANDLER) {}
         return;
     }
+    CameraRecordRenderedPov(1, &right.x, &right.pitch, right.fov);
     uint8_t* lp = GetLocalPlayer0();
     void* savedVS = nullptr;
     float savedLastLoc[3] = {};

@@ -1,6 +1,7 @@
 // TWFC VR mod - entry point. Loaded by the game as xinput1_3.dll (proxy).
 #include "common.h"
 #include "net.h"
+#include "bossmode.h"
 #include "default_ini.h"
 #include <stdio.h>
 #include <stdarg.h>
@@ -170,6 +171,7 @@ static void LoadConfig()
     g_cfg.limbThickness = IniFloat(ini, L"VR", L"LimbThickness", g_cfg.limbThickness);
     g_cfg.legThickness = IniFloat(ini, L"VR", L"LegThickness", g_cfg.legThickness);
     g_cfg.armSize = IniFloat(ini, L"VR", L"ArmSize", g_cfg.armSize);
+    g_cfg.armLength = IniFloat(ini, L"VR", L"ArmLength", g_cfg.armLength);
     g_cfg.handScale = IniFloat(ini, L"VR", L"HandScale", g_cfg.handScale);
     g_cfg.weaponScale = IniFloat(ini, L"VR", L"WeaponScale", g_cfg.weaponScale);
     {
@@ -260,6 +262,8 @@ static void LoadConfig()
     g_cfg.buttonHints = (int)IniFloat(ini, L"HUD", L"ButtonHints", (float)g_cfg.buttonHints);
     g_cfg.controlHints = (int)IniFloat(ini, L"HUD", L"ControlHints", (float)g_cfg.controlHints);
     g_cfg.promptIcons = (int)IniFloat(ini, L"HUD", L"PromptIcons", (float)g_cfg.promptIcons);
+    g_cfg.controllerIcons = (int)IniFloat(ini, L"HUD", L"ControllerIcons", (float)g_cfg.controllerIcons);
+    if (g_cfg.controllerIcons < 0 || g_cfg.controllerIcons >= kCtrlCount) g_cfg.controllerIcons = 0;
     g_cfg.wristMenu = (int)IniFloat(ini, L"HUD", L"WristMenu", IniFloat(ini, L"VR", L"WristMenu", (float)g_cfg.wristMenu));
     g_cfg.holoWeaponSelect = (int)IniFloat(ini, L"Input", L"HoloWeaponSelect", (float)g_cfg.holoWeaponSelect);
     g_cfg.subtitleLayer = (int)IniFloat(ini, L"HUD", L"SubtitleLayer", (float)g_cfg.subtitleLayer);
@@ -372,6 +376,7 @@ static DWORD WINAPI InitThread(LPVOID)
         GfxInstall();
         GameInstallMovieHook();
         NetStart();
+        BossModeInstall();
     }
     FocusStart();
     if (g_cfg.debugAutomation) DebugStart();
@@ -412,7 +417,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
             g_flatMode = true;
             g_cfg.renderWidth = 0;
             g_cfg.renderHeight = 0;
-            g_cfg.alwaysFocused = 0;
+            wchar_t multiEnv[16] = {};
+            if (!(GetEnvironmentVariableW(L"TWFCVR_MULTI", multiEnv, 16) > 0 && multiEnv[0] == L'1'))
+                g_cfg.alwaysFocused = 0;
         }
         VRRenderSizeStart();  // (before the game reads the size)
         RegistryInstallHooks();

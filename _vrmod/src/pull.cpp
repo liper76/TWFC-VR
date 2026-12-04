@@ -12,6 +12,7 @@
 #include "common.h"
 #include "vrmath.h"
 #include "net.h"
+#include "bossmode.h"
 #include <math.h>
 #include <string.h>
 #include <algorithm>
@@ -282,22 +283,31 @@ bool PickupShown(uint8_t* a)
 uintptr_t FindActorRBComp(uintptr_t actor)
 {
     if (!actor || !IsLiveObject(actor)) return 0;
-    // Check Pawn.Mesh first for dead ragdoll pawns
-    uintptr_t mesh = ReadU32(actor + 0x3F4);
-    if (mesh && IsLiveObject(mesh) && EngineRBGetBody(mesh)) return mesh;
-    uintptr_t data = ReadU32(actor + 0x50);
-    uint32_t n = ReadU32(actor + 0x54);
-    if (!data || n > 64) return 0;
-    for (uint32_t i = 0; i < n && i < 32; ++i) {
-        uintptr_t c = ReadU32(data + i * 4);
-        if (!c || !IsLiveObject(c)) continue;
-        if (EngineRBIsDynamic(c)) return c;
+    // Check Pawn.Mesh first ONLY for Pawn subclasses (do not read +0x3F4 on smaller Actors like KActor)
+    char cn[64] = "";
+    if (ObjName(ObjClass(actor), cn, sizeof cn) && strstr(cn, "Pawn")) {
+        uintptr_t mesh = ReadU32(actor + 0x3F4);
+        if (mesh && IsLiveObject(mesh) && EngineRBGetBody(mesh)) return mesh;
     }
-    // Second pass: any component with an NxActor (e.g., multi-bone SkeletalMeshComponent ragdoll)
-    for (uint32_t i = 0; i < n && i < 32; ++i) {
-        uintptr_t c = ReadU32(data + i * 4);
-        if (!c || !IsLiveObject(c)) continue;
-        if (EngineRBGetBody(c)) return c;
+    static int oComps = -2;
+    if (oComps == -2) oComps = PropOffset("Engine.Actor.Components");
+    const int offs[2] = { (oComps >= 0) ? oComps : 0x44, 0x50 };
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1 && offs[1] == offs[0]) break;
+        uintptr_t data = ReadU32(actor + offs[pass]);
+        uint32_t n = ReadU32(actor + offs[pass] + 4);
+        if (!data || n > 64) continue;
+        for (uint32_t i = 0; i < n && i < 32; ++i) {
+            uintptr_t c = ReadU32(data + i * 4);
+            if (!c || !IsLiveObject(c)) continue;
+            if (EngineRBIsDynamic(c)) return c;
+        }
+        // Second check: any component with an NxActor (e.g., multi-bone SkeletalMeshComponent ragdoll)
+        for (uint32_t i = 0; i < n && i < 32; ++i) {
+            uintptr_t c = ReadU32(data + i * 4);
+            if (!c || !IsLiveObject(c)) continue;
+            if (EngineRBGetBody(c)) return c;
+        }
     }
     return 0;
 }
@@ -307,20 +317,26 @@ bool ActorBounds(uintptr_t actor, Vec3f& orig, Vec3f& ext, float& rad)
     Vec3f loc = {};
     if (!ReadActorLocation((void*)actor, loc)) return false;
     orig = loc; ext = { 24.0f, 24.0f, 24.0f }; rad = 32.0f;
-    uintptr_t data = ReadU32(actor + 0x50);
-    uint32_t n = ReadU32(actor + 0x54);
-    if (!data || n > 64) return true;
-    for (uint32_t i = 0; i < n && i < 32; ++i) {
-        uintptr_t c = ReadU32(data + i * 4);
-        if (!c || !IsLiveObject(c)) continue;
-        char cn[64] = {};
-        if (!ObjName(ObjClass(c), cn, sizeof cn) || !strstr(cn, "MeshComponent")) continue;
-        float b[7] = {};
-        if (ReadMem(c + 0xBC, b, sizeof b) && isfinite(b[0]) && b[6] > 2.0f && b[6] < 600.0f) {
-            orig = { b[0], b[1], b[2] };
-            ext = { fmaxf(fabsf(b[3]), 8.0f), fmaxf(fabsf(b[4]), 8.0f), fmaxf(fabsf(b[5]), 8.0f) };
-            rad = b[6];
-            return true;
+    static int oComps = -2;
+    if (oComps == -2) oComps = PropOffset("Engine.Actor.Components");
+    const int offs[2] = { (oComps >= 0) ? oComps : 0x44, 0x50 };
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1 && offs[1] == offs[0]) break;
+        uintptr_t data = ReadU32(actor + offs[pass]);
+        uint32_t n = ReadU32(actor + offs[pass] + 4);
+        if (!data || n > 64) continue;
+        for (uint32_t i = 0; i < n && i < 32; ++i) {
+            uintptr_t c = ReadU32(data + i * 4);
+            if (!c || !IsLiveObject(c)) continue;
+            char cn[64] = {};
+            if (!ObjName(ObjClass(c), cn, sizeof cn) || !strstr(cn, "MeshComponent")) continue;
+            float b[7] = {};
+            if (ReadMem(c + 0xBC, b, sizeof b) && isfinite(b[0]) && b[6] > 2.0f && b[6] < 600.0f) {
+                orig = { b[0], b[1], b[2] };
+                ext = { fmaxf(fabsf(b[3]), 8.0f), fmaxf(fabsf(b[4]), 8.0f), fmaxf(fabsf(b[5]), 8.0f) };
+                rad = b[6];
+                return true;
+            }
         }
     }
     return true;
@@ -574,23 +590,46 @@ void ScanPhysNear(uintptr_t pawn, float ws, bool log)
     uint8_t* world = *(uint8_t**)kGWorld;
     uint8_t** levels = world ? *(uint8_t***)(world + kWorldLevels) : nullptr;
     int levelCount = world ? *(int*)(world + kWorldLevels + 4) : 0;
+    uint8_t* pLevel = world ? *(uint8_t**)(world + 0x40) : nullptr;
     int myTeam = EnginePawnTeamId(pawn);
 
-    for (int l = 0; levels && l < levelCount && l < 64; ++l) {
-        uint8_t* level = levels[l];
+    uint8_t* scanLevels[65] = {};
+    int scanN = 0;
+    bool seenP = false;
+    for (int l = 0; levels && l < levelCount && scanN < 64; ++l) {
+        if (!levels[l]) continue;
+        scanLevels[scanN++] = levels[l];
+        if (levels[l] == pLevel) seenP = true;
+    }
+    if (pLevel && !seenP && scanN < 65) scanLevels[scanN++] = pLevel;
+
+    for (int l = 0; l < scanN; ++l) {
+        uint8_t* level = scanLevels[l];
         if (!level) continue;
         uint8_t** actors = *(uint8_t***)(level + kLevelActors);
         int count = *(int*)(level + kLevelActors + 4);
-        for (int i = 0; actors && i < count && i < 20000 && g_physNearN < kMaxPhysNear; ++i) {
+        for (int i = 0; actors && i < count && i < 50000 && g_physNearN < kMaxPhysNear; ++i) {
             uintptr_t a = (uintptr_t)actors[i];
             if (!a || a == pawn || !IsLiveObject(a)) continue;
-            if (ReadU32(a + kActorFlags1) & 1u) continue;   // skip bStatic
+            uint32_t f1 = ReadU32(a + kActorFlags1);
+            char cn[96] = {};
+            if (!ObjName(ObjClass(a), cn, sizeof cn)) continue;
+            const bool isKActor = strstr(cn, "KActor") != nullptr;
+            if (f1 & 1u) {
+                if (log && isKActor) Log("pullphys: skip KActor %08X (%s) flags1=%08X (bStatic)", (unsigned)a, cn, f1);
+                continue;   // skip bStatic
+            }
             Vec3f loc = {};
             if (!ReadMem(a + kActorLocation, &loc, 12)) continue;
             float dx = loc.x - me.x, dy = loc.y - me.y, dz = loc.z - me.z;
-            if (dx * dx + dy * dy + dz * dz > maxR2) continue;
-            char cn[96] = {};
-            if (!ObjName(ObjClass(a), cn, sizeof cn)) continue;
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 > maxR2) {
+                if (log && isKActor) {
+                    Log("pullphys: skip KActor %08X (%s) dist=%.0f > %.0f loc=(%.0f,%.0f,%.0f) me=(%.0f,%.0f,%.0f)",
+                        (unsigned)a, cn, sqrtf(d2), maxR, loc.x, loc.y, loc.z, me.x, me.y, me.z);
+                }
+                continue;
+            }
             if (strstr(cn, "Pickup") || strstr(cn, "Weapon") || strstr(cn, "Volume") ||
                 strstr(cn, "Trigger") || strstr(cn, "Camera") || strstr(cn, "Controller")) continue;
 
@@ -609,10 +648,15 @@ void ScanPhysNear(uintptr_t pawn, float ws, bool log)
                     else if (strstr(cn, "Player")) friendly = !(EngineIsMultiplayer(pawn) && EngineIsPvpFreeForAll(pawn));
                     if (!friendly) kind = kPhysEnemy;
                 }
-            } else if (strstr(cn, "KActor") || strstr(cn, "SpawnedChunk") || strstr(cn, "FracturedStaticMeshPart") ||
+            } else if (isKActor || strstr(cn, "SpawnedChunk") || strstr(cn, "FracturedStaticMeshPart") ||
                        strstr(cn, "TnThrowable") || strstr(cn, "RigidBody") || strstr(cn, "RB_") || strstr(cn, "KAsset")) {
                 rbComp = FindActorRBComp(a);
-                if (rbComp && EngineRBIsDynamic(rbComp)) kind = kPhysChunk;
+                bool dyn = rbComp && EngineRBIsDynamic(rbComp);
+                if (dyn) kind = kPhysChunk;
+                else if (log && isKActor) {
+                    Log("pullphys: skip KActor %08X (%s) flags1=%08X dist=%.0f rb=%08X dyn=%d",
+                        (unsigned)a, cn, f1, sqrtf(d2), (unsigned)rbComp, dyn ? 1 : 0);
+                }
             } else if (strstr(cn, "Destruct") || strstr(cn, "FracturedStaticMeshActor")) {
                 kind = kPhysDestruct;
             }
@@ -621,10 +665,10 @@ void ScanPhysNear(uintptr_t pawn, float ws, bool log)
             ActorBounds(a, bO, bE, bR);
             g_physNear[g_physNearN++] = { a, rbComp, kind, loc, bO, bE, bR };
             if (log) Log("pullphys: near [%d] %08X %-26s dist=%.0f rb=%08X",
-                         (int)kind, (unsigned)a, cn, sqrtf(dx * dx + dy * dy + dz * dz), (unsigned)rbComp);
+                         (int)kind, (unsigned)a, cn, sqrtf(d2), (unsigned)rbComp);
         }
     }
-    if (log) Log("pullphys: scanned %d nearby physical/destructible/enemy actors", g_physNearN);
+    if (log) Log("pullphys: scanned %d nearby physical/destructible/enemy actors (levels=%d)", g_physNearN, scanN);
 }
 
 bool Listed(uint8_t* a)
@@ -967,6 +1011,18 @@ void UpdatePhysGrabsAndThrows(uintptr_t pawn, float ws, float dt, DWORD now)
             gr.grabAt = now;
             Mat3 hInv = Transpose3(hrot);
 
+            if (e.kind == kPhysEnemy) {
+                if (BossModeTryGrabHunter(e.actor, &e.loc.x)) {
+                    Vec3f relW = { e.loc.x - hp[0], e.loc.y - hp[1], e.loc.z - hp[2] };
+                    Vec3 lp = Mul(hInv, Vec3{ relW.x, relW.y, relW.z });
+                    gr.localPos = { lp.x, lp.y, lp.z };
+                    gr.rbComp = 0;
+                    VRHaptic(h, 0.70f, 0.08f);
+                    return;
+                }
+                gr = {};
+                return;
+            }
             if (e.kind == kPhysRagdoll && gr.rbComp) {
                 uint32_t bFN = 0; float bW[3] = {}, bQ[4] = { 0, 0, 0, 1 }; char bNm[64] = "";
                 if (EngineFindClosestRBBone(gr.rbComp, hp, bFN, bW, bQ, bNm, sizeof bNm)) {
@@ -1027,6 +1083,34 @@ void UpdatePhysGrabsAndThrows(uintptr_t pawn, float ws, float dt, DWORD now)
             continue;
         }
         if (gr.actor) {
+            if (gr.kind == kPhysEnemy) {
+                if (!haveHand || !BossModeIsGrabbingHunterNow()) {
+                    BossModeUpdateHeldHunter(hp, nullptr, false);
+                    gr = {};
+                    continue;
+                }
+                if (!gripHeld) {
+                    Vec3f linV = {}, angV = {};
+                    ComputeThrowVel(h, linV, angV);
+                    BossModeUpdateHeldHunter(hp, &linV.x, false);
+                    VRHaptic(h, 0.65f, 0.09f);
+                    gr = {};
+                    continue;
+                }
+                Vec3 offW = Mul(hrot, Vec3{ gr.localPos.x, gr.localPos.y, gr.localPos.z });
+                Vec3f tgt = { hp[0] + offW.x, hp[1] + offW.y, hp[2] + offW.z };
+                Vec3f pLoc = {};
+                if (ReadActorLocation((void*)pawn, pLoc)) {
+                    float dx = tgt.x - pLoc.x, dy = tgt.y - pLoc.y;
+                    float hd = hypotf(dx, dy);
+                    if (hd < 120.0f) {
+                        if (hd > 1.0f) { tgt.x = pLoc.x + dx / hd * 120.0f; tgt.y = pLoc.y + dy / hd * 120.0f; }
+                        else { tgt.x = pLoc.x + 120.0f; }
+                    }
+                }
+                BossModeUpdateHeldHunter(&tgt.x, nullptr, true);
+                continue;
+            }
             if (!SameActor(gr.actor, gr.cls, gr.name0) || !haveHand) { gr = {}; continue; }
             if (gr.isStrainRip) {
                 if (!gripHeld) { gr = {}; continue; }
@@ -1107,13 +1191,16 @@ void UpdatePhysGrabsAndThrows(uintptr_t pawn, float ws, float dt, DWORD now)
             continue;
         }
 
-        // Fresh close-range physical grab attempt on PhysX chunk / ragdoll / destructible
+        // Fresh close-range physical grab attempt on PhysX chunk / ragdoll / destructible (or Hunter for Destroyer Boss)
         if (gripEdge && haveHand && !g_fly.actor) {
+            const bool canGrabEnemy = BossModeCanGrabHunters();
             int bestIdx = -1;
-            float bestD = 0.34f * ws;
+            float bestD = (canGrabEnemy ? 0.95f : 0.34f) * ws;
             for (int i = 0; i < g_physNearN; ++i) {
                 const auto& e = g_physNear[i];
-                if (e.kind != kPhysChunk && e.kind != kPhysRagdoll && e.kind != kPhysDestruct) continue;
+                bool okKind = (e.kind == kPhysChunk || e.kind == kPhysRagdoll || e.kind == kPhysDestruct) ||
+                              (canGrabEnemy && e.kind == kPhysEnemy);
+                if (!okKind) continue;
                 if (!IsLiveObject(e.actor)) continue;
                 float d = PointToAABB(hpos, e.bOrig, e.bExt);
                 if (d < bestD) { bestD = d; bestIdx = i; }

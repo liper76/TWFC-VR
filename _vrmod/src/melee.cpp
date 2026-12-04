@@ -5,6 +5,7 @@
 // - Supports both held melee weapons (axe/mace/sword) and fast bare-hand strikes, plus destructible props.
 // - Per-target 260 ms hit cooldown prevents multi-frame damage spam from a single swing.
 #include "common.h"
+#include "bossmode.h"
 #include <math.h>
 #include <string.h>
 
@@ -376,8 +377,10 @@ bool ApplyPhysicalMeleeHit(void* player, uint8_t* target, const float hitPos[3],
         } else { dir[0] = 1.0f; dir[1] = 0.0f; }
     }
     const bool isPlayerTarget = (EnginePawnPlayerNameHash((uintptr_t)target) != 0);
-    const float kMomH = isPlayerTarget ? 16000.0f : 45000.0f;
-    const float kMomZ = isPlayerTarget ? 5000.0f  : 25000.0f;
+    float bossDmg = 0.0f, bossKb = 0.0f;
+    float kbScale = BossModeWantMeleeBoost(bossDmg, bossKb) ? 2.2f : 1.0f;
+    const float kMomH = (isPlayerTarget ? 16000.0f : 45000.0f) * kbScale;
+    const float kMomZ = (isPlayerTarget ? 5000.0f  : 25000.0f) * kbScale;
     float mom[3] = { dir[0] * kMomH, dir[1] * kMomH, kMomZ };
     uintptr_t hcomp = TargetHitComponent((uintptr_t)target, true);
     uintptr_t dtCls = MeleeDamageTypeClass();
@@ -422,8 +425,9 @@ bool MeleeContact(int hand, bool swinging, DWORD now)
     void* player = IKPawn();
     float pos[3], fwd[3], rel[3];
     if (!player || !IKHandWorld(hand, pos, fwd, rel)) { g_prevValid[hand] = false; return false; }
+    const bool isBoss = BossModeLocalIsBoss();
     const float ws = fmaxf(g_cfg.worldScale, 50.0f);
-    const float reach = g_cfg.meleeReach * ws;
+    const float reach = g_cfg.meleeReach * (isBoss ? 1.9f : 1.0f) * ws;
     float head[3] = { pos[0] + fwd[0] * reach, pos[1] + fwd[1] * reach, pos[2] + fwd[2] * reach };
     float prev[3] = { head[0], head[1], head[2] };
     if (g_prevValid[hand]) memcpy(prev, g_prevHead[hand], sizeof(prev));
@@ -473,8 +477,8 @@ bool MeleeContact(int hand, bool swinging, DWORD now)
     else { swingDir[0] = fwd[0]; swingDir[1] = fwd[1]; swingDir[2] = fwd[2]; }
 
     const int kSteps = 8;
-    const float radius = g_cfg.meleeHitRadius;
-    const float halfHeight = g_cfg.meleeHitRadius * 2.0f;
+    const float radius = g_cfg.meleeHitRadius * (isBoss ? 1.6f : 1.0f);
+    const float halfHeight = radius * 2.0f;
     uint8_t* bestEnemy = nullptr;
     float bestDist2 = 1e30f;
     float bestHitPt[3] = {};
@@ -510,6 +514,8 @@ bool MeleeContact(int hand, bool swinging, DWORD now)
         g_target = bestEnemy;
         g_targetAt = now;
         float dmg = fminf(fmaxf(75.0f + swingLen * 0.25f, 75.0f), 100.0f);
+        float bossDmg = 0.0f, bossKb = 0.0f;
+        if (BossModeWantMeleeBoost(bossDmg, bossKb)) dmg = bossDmg;
         if (ApplyPhysicalMeleeHit(player, bestEnemy, bestHitPt, swingDir, dmg, hand)) {
             VRSound(kSndTake);
             return false;   // Physical hit landed cleanly
