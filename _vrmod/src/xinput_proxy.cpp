@@ -108,9 +108,8 @@ static void RouteTurning(DWORD user, XINPUT_STATE* st)
     if (CameraOwnsTurning()) {
         st->Gamepad.sThumbRX = 0;
         st->Gamepad.sThumbRY = 0;
-        // Non-tank vehicles steer toward LEFT controller ONLY while boosting (LT),
-        // while normal driving follows HEAD gaze without firing sideways dragging the vehicle.
-        if (IKPawnIsVehicle() && !IKVehicleIsTank() && st->Gamepad.bLeftTrigger > 30)
+        // Ground cars steer toward LEFT controller while boosting (LT); Jets steer smoothly via GameSetAim (no double-drive sThumbRX spin!).
+        if (IKPawnIsVehicle() && !IKVehicleIsTank() && !IKVehicleIsJet() && st->Gamepad.bLeftTrigger > 30)
             st->Gamepad.sThumbRX = (SHORT)(CameraVehicleSteer() * 32767.0f);
     }
     // walk where the head looks: rotate the left stick by the head-vs-aim yaw (stick x = right, y = forward)

@@ -363,8 +363,8 @@ static void QueryVehicleCameraOffsets(bool chase, float& outFwd, float& outUp)
         return;
     }
     if (s_hasSeat) { outFwd = s_seat[0]; outUp = s_seat[1]; return; }
-    // Smart default for flying jets/seekers vs ground cars/tanks
-    if (IKVehicleIsJet()) { outFwd = 170.0f; outUp = 100.0f; return; }
+    // Smart default for flying jets/seekers vs ground cars/tanks (close dorsal cockpit, no long nose lever arm)
+    if (IKVehicleIsJet()) { outFwd = 45.0f; outUp = 95.0f; return; }
     outFwd = g_cfg.vehicleEyeForward;
     outUp  = g_cfg.vehicleEyeHeight;
 }
@@ -2615,21 +2615,14 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
                 g_seatPitch = (short)(uint16_t)rot[0] * kUURotToRad;
                 g_seatYaw = rot[1] * kUURotToRad;
             }
-            // Stage 3.9: smooth cockpit hull-yaw seat lock in 1P vehicle form + flying jet pitch anchor
-            float wantVehLock = (vehicle && !chase && !adjusting) ? 1.0f : 0.0f;
+            // Ground cars/tanks in 1P cockpit: smooth hull-yaw lock. Flying jets: keep rock-solid horizon-locked
+            // camera with ZERO hull-yaw/pitch lever-arm swing (prevents jet camera spin feedback loop!).
+            float wantVehLock = (vehicle && !chase && !curIsJet && !adjusting) ? 1.0f : 0.0f;
             g_vehSeatLock += (wantVehLock - g_vehSeatLock) * kt;
             if (fabsf(wantVehLock - g_vehSeatLock) < 0.002f) g_vehSeatLock = wantVehLock;
             if (vehicle && gotRot) g_vehHullYaw = rot[1] * kUURotToRad;
-            if (curIsJet && gotRot && !adjusting) {
-                float rawPitch = fminf(fmaxf((short)(uint16_t)rot[0] * kUURotToRad, -1.13f), 1.13f);
-                if (!g_jetAnchorValid) g_jetHullPitch = rawPitch;
-                else g_jetHullPitch += (rawPitch - g_jetHullPitch) * (1.0f - expf(-pdt / 0.055f));
-                g_jetAnchorValid = true;
-                g_jetChaseMode = chase;
-            } else {
-                g_jetAnchorValid = false;
-                g_jetHullPitch = 0.0f;
-            }
+            g_jetAnchorValid = false;
+            g_jetHullPitch = 0.0f;
 
             // Stage 3.3: Physical HMD + right-stick virtual crouch
             if (!vehicle && !onTurret && !g_plClimbing.load(std::memory_order_relaxed)) {
@@ -3027,7 +3020,18 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
         };
 
         int steerP = 0, steerY = 0, shotP = 0, shotY = 0;
-        rayToRot(steerRayO, steerDir, g_chaseValid && hasPawnLoc ? vehTop : steerRayO, steerP, steerY);
+        // Direct unit-vector steering (never use right-hand dHit parallax in rayToRot, which flips 180 deg near walls!)
+        {
+            float sFlat = sqrtf(steerDir.x * steerDir.x + steerDir.y * steerDir.y);
+            int rawP = (int)(atan2f(steerDir.z, fmaxf(sFlat, 1e-4f)) / kUURotToRad);
+            if (isJet) {
+                // Clamp jet pitch to [-58, +58] deg so looking up/down never hits UE3 Euler gimbal lock & yaw flip
+                if (rawP > 10560) rawP = 10560;
+                if (rawP < -10560) rawP = -10560;
+            }
+            steerP = rawP & 0xFFFF;
+            steerY = (int)(atan2f(steerDir.y, steerDir.x) / kUURotToRad) & 0xFFFF;
+        }
         rayToRot(shotRayO, shotDir, vehTop, shotP, shotY);
 
         // Redirect vehicle hitscan traces dead onto the right-hand reticle target, AND use a 180 ms fire window
@@ -3074,8 +3078,10 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
             g_vehicleSteerTick = GetTickCount();
         } __except (EXCEPTION_EXECUTE_HANDLER) { g_vehicleSteer = 0.0f; }
 
-        // Keep left-stick driving aligned with steerY (HEAD while cruising, LEFT hand while boosting) even while shooting sideways
-        if (!isTank) {
+        // Keep left-stick driving aligned with steerY for ground cars; Jets move natively relative to nose (no L-stick rotation!)
+        if (isJet) {
+            g_moveYawDelta = 0.0f;
+        } else if (!isTank) {
             int dSteer = (short)(uint16_t)((steerY - aimY) & 0xFFFF);
             g_moveYawDelta = dSteer * kUURotToRad;
         } else {

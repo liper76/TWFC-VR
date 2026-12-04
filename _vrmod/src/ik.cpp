@@ -294,7 +294,8 @@ static bool IsJetName(const wchar_t* s)
     if (!s || !*s) return false;
     static const wchar_t* const kJets[] = {
         L"Jet", L"Plane", L"Starscream", L"Skywarp", L"Thundercracker", L"Slipstream",
-        L"Silverbolt", L"Jetfire", L"AirRaid", L"Air_Raid", L"Seeker", L"Flyer", L"Aerialbot"
+        L"Silverbolt", L"Jetfire", L"AirRaid", L"Air_Raid", L"Seeker", L"Flyer", L"Aerialbot",
+        L"Shockwave", L"Scientist", L"Sci_", L"Vortex", L"BlastOff", L"Ramjet", L"Dirge", L"Thrust", L"Sunstorm"
     };
     for (const wchar_t* kw : kJets) {
         size_t kl = wcslen(kw);
@@ -3861,7 +3862,22 @@ std::wstring IKVehicleName()
     return g_vehicleName;
 }
 
-bool IKVehicleIsJet() { return g_vehicleIsJet; }
+bool IKVehicleIsJet()
+{
+    if (g_vehicleIsJet) return true;
+    // Fallback: detect any flying vehicle/jet (including Escalation/MP custom Scientist classes) via UE3 AActor.Physics == PHYS_Flying (4)
+    if (IKPawnIsVehicle() && g_pawn && GetTickCount() - g_poseTick < 1000) {
+        static int s_physOff = -2;
+        if (s_physOff == -2) s_physOff = PropOffset("Engine.Actor.Physics");
+        if (s_physOff > 0) {
+            __try {
+                uint8_t phys = *(const uint8_t*)((const uint8_t*)g_pawn + s_physOff);
+                if (phys == 4) return true;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+    }
+    return false;
+}
 bool IKVehicleIsTank() { return g_vehicleIsTank; }
 
 void IKDebugBones()
