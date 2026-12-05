@@ -668,6 +668,41 @@ void ScanPhysNear(uintptr_t pawn, float ws, bool log)
                          (int)kind, (unsigned)a, cn, sqrtf(d2), (unsigned)rbComp);
         }
     }
+    // Guarantee every live enemy Pawn (Robot or Vehicle form) is included via WorldInfo.PawnList
+    {
+        static int oWi = -2, oPawnList = -2, oNextPawn = -2, oDel = -2;
+        static uint32_t mDel = 0;
+        if (oWi == -2) {
+            oWi = PropOffset("Engine.Actor.WorldInfo");
+            oPawnList = PropOffset("Engine.WorldInfo.PawnList");
+            oNextPawn = PropOffset("Engine.Pawn.NextPawn");
+            oDel = PropOffset("Engine.Actor.bDeleteMe", &mDel);
+        }
+        uintptr_t wi = (oWi >= 0) ? ReadU32(pawn + oWi) : 0;
+        if (wi && IsLiveObject(wi) && oPawnList >= 0 && oNextPawn >= 0) {
+            int guard = 0;
+            for (uintptr_t p = ReadU32(wi + oPawnList); p && guard < 256 && g_physNearN < kMaxPhysNear; p = ReadU32(p + oNextPawn), ++guard) {
+                if (p == pawn || !IsLiveObject(p)) continue;
+                if (oDel >= 0 && mDel && (ReadU32(p + oDel) & mDel)) continue;
+                bool dup = false;
+                for (int k = 0; k < g_physNearN; ++k) if (g_physNear[k].actor == p) { dup = true; break; }
+                if (dup) continue;
+                Vec3f loc = {};
+                if (!ReadMem(p + kActorLocation, &loc, 12)) continue;
+                float dx = loc.x - me.x, dy = loc.y - me.y, dz = loc.z - me.z;
+                if (dx * dx + dy * dy + dz * dz > maxR2) continue;
+                float hp = 0.0f;
+                EngineReadPawnHealth(p, hp);
+                if (hp <= 0.0f) continue;
+                int ot = EnginePawnTeamId(p);
+                bool friendly = (myTeam >= 0 && ot >= 0) ? (myTeam == ot) : false;
+                if (friendly) continue;
+                Vec3f bO = loc, bE = { 60, 60, 60 }; float bR = 80.0f;
+                ActorBounds(p, bO, bE, bR);
+                g_physNear[g_physNearN++] = { p, FindActorRBComp(p), kPhysEnemy, loc, bO, bE, bR };
+            }
+        }
+    }
     if (log) Log("pullphys: scanned %d nearby physical/destructible/enemy actors (levels=%d)", g_physNearN, scanN);
 }
 
@@ -767,7 +802,7 @@ void UpdatePickupProps(uint8_t* pawn, float dt, DWORD now)
     bool gripEdge[2] = { gripNow[0] && !s_prevGrip[0], gripNow[1] && !s_prevGrip[1] };
     s_prevGrip[0] = gripNow[0];
     s_prevGrip[1] = gripNow[1];
-    const float ws = fmaxf(g_cfg.worldScale, 50.0f);
+    const float ws = fmaxf(CameraEffectiveWorldScale(), 50.0f);
 
     // Close-range re-grab from floor & Left<->Right hand transfer
     for (int h = 0; h < 2; ++h) {
@@ -1195,16 +1230,28 @@ void UpdatePhysGrabsAndThrows(uintptr_t pawn, float ws, float dt, DWORD now)
         if (gripEdge && haveHand && !g_fly.actor) {
             const bool canGrabEnemy = BossModeCanGrabHunters();
             int bestIdx = -1;
-            float bestD = (canGrabEnemy ? 0.95f : 0.34f) * ws;
+            float bestD = 0.34f * ws;
+            const float enemyReach = fmaxf(0.55f * ws, 360.0f);
+            int bestEnemyIdx = -1;
+            float bestEnemyD = enemyReach;
             for (int i = 0; i < g_physNearN; ++i) {
                 const auto& e = g_physNear[i];
                 bool okKind = (e.kind == kPhysChunk || e.kind == kPhysRagdoll || e.kind == kPhysDestruct) ||
                               (canGrabEnemy && e.kind == kPhysEnemy);
                 if (!okKind) continue;
                 if (!IsLiveObject(e.actor)) continue;
-                float d = PointToAABB(hpos, e.bOrig, e.bExt);
-                if (d < bestD) { bestD = d; bestIdx = i; }
+                float dBox = PointToAABB(hpos, e.bOrig, e.bExt);
+                if (e.kind == kPhysEnemy && canGrabEnemy) {
+                    float dLoc = sqrtf((hpos.x - e.loc.x) * (hpos.x - e.loc.x) +
+                                       (hpos.y - e.loc.y) * (hpos.y - e.loc.y) +
+                                       (hpos.z - e.loc.z) * (hpos.z - e.loc.z));
+                    float d = std::min(dBox, dLoc);
+                    if (d < bestEnemyD) { bestEnemyD = d; bestEnemyIdx = i; }
+                } else if (dBox < bestD) {
+                    bestD = dBox; bestIdx = i;
+                }
             }
+            if (bestEnemyIdx >= 0) bestIdx = bestEnemyIdx;
             if (bestIdx >= 0) {
                 const auto& e = g_physNear[bestIdx];
                 if (e.kind == kPhysDestruct) {
@@ -1449,7 +1496,7 @@ void PullUpdate(void* pawnPtr)
     double nowSec = g_qpcFreq.QuadPart ? (double)t.QuadPart / (double)g_qpcFreq.QuadPart : now * 0.001;
     float dt = g_prevT.QuadPart && g_qpcFreq.QuadPart ? fminf((float)(t.QuadPart - g_prevT.QuadPart) / g_qpcFreq.QuadPart, 0.1f) : 0.011f;
     g_prevT = t;
-    const float ws = fmaxf(g_cfg.worldScale, 50.0f);
+    const float ws = fmaxf(CameraEffectiveWorldScale(), 50.0f);
 
     // Record both hands into the QPC throwing trajectory ring buffer
     for (int h = 0; h < 2; ++h) {
@@ -1593,7 +1640,7 @@ void PullDebugPhys(const char* arg)
     char cmd[32] = {};
     if (arg) sscanf_s(arg, "%31s", cmd, 32u);
     void* pawn = IKPawn();
-    const float ws = fmaxf(g_cfg.worldScale, 50.0f);
+    const float ws = fmaxf(CameraEffectiveWorldScale(), 50.0f);
     if (!cmd[0] || !_stricmp(cmd, "status")) {
         int activeProps = 0;
         for (int i = 0; i < kMaxPickupProps; ++i) if (g_pickupProps[i].actor) activeProps++;

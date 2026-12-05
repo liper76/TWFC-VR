@@ -59,7 +59,7 @@ static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
     bool handled = false;
     if (ServerBrowserIsOpen() && ServerBrowserHandleWndMsg(h, msg, w, l)) {
         t_inGameWndProc--;
-        return 0;
+        return (msg == WM_SETCURSOR) ? TRUE : 0;
     }
     switch (msg) {
     case WM_ACTIVATEAPP:

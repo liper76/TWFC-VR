@@ -1005,14 +1005,24 @@ void GfxLogMovies();
 
 std::string g_pendingClientTravel;
 std::string g_pendingServerTravel;
+bool g_pendingDestroyerPreload = false;
 
 void DrainTravelQueue()
 {
     std::string ct, st;
+    bool preDest = false;
     {
         std::lock_guard<std::mutex> g(g_lock);
         ct.swap(g_pendingClientTravel);
         st.swap(g_pendingServerTravel);
+        preDest = g_pendingDestroyerPreload;
+        g_pendingDestroyerPreload = false;
+    }
+    if (ct.empty() && st.empty() && !preDest) return;
+    if (preDest && EngineReady()) {
+        bool decOk = EngineDestroyerLoaded(false) || EnginePreloadDestroyer(false, true);
+        bool autOk = EngineDestroyerLoaded(true)  || EnginePreloadDestroyer(true, true);
+        Log("gfx: preloaded Destroyer assets before travel (dec=%d aut=%d)", decOk ? 1 : 0, autOk ? 1 : 0);
     }
     if (ct.empty() && st.empty()) return;
     uintptr_t pc = (uintptr_t)GamePlayerController();
@@ -1054,6 +1064,12 @@ void GfxQueueServerTravel(const char* url)
     if (!url || !*url) return;
     std::lock_guard<std::mutex> g(g_lock);
     g_pendingServerTravel = url;
+}
+
+void GfxQueueDestroyerPreload()
+{
+    std::lock_guard<std::mutex> g(g_lock);
+    g_pendingDestroyerPreload = true;
 }
 
 bool GfxOverlayMenuActive()

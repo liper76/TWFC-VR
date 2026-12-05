@@ -2873,6 +2873,9 @@ void OnSkelPose(uint8_t* comp)
             showDonor[1] = g_hand[1].valid && melee != 1 && VRRightEmpty() && !gunArm &&
                            ((g_destRActor.comp && g_destRActor.ds.ok) || (!leftIsWeaponArm && g_destLActor.ds.hand[1] >= 0));
         }
+        Vec3 rawHandPosC[2] = {};
+        if (g_sk.arm[0].hand >= 0 && g_sk.arm[0].hand < n) rawHandPosC[0] = pose[g_sk.arm[0].hand].pos;
+        if (g_sk.arm[1].hand >= 0 && g_sk.arm[1].hand < n) rawHandPosC[1] = pose[g_sk.arm[1].hand].pos;
         g_destHandsValid = (showDonor[0] || showDonor[1]);
         for (int s = 0; s < 2; ++s) {
             g_destHandShow[s] = showDonor[s];
@@ -2931,9 +2934,11 @@ void OnSkelPose(uint8_t* comp)
         if (g_isDestroyer && g_pawn && !IKPawnIsVehicle() && g_cfg.handIK && ikWeight >= 0.95f &&
             g_destRArmMirror.comp && g_sk.arm[1].shoulder >= 0 && g_sk.arm[1].elbow >= 0 && g_sk.arm[1].hand >= 0) {
             const Arm& ra = g_sk.arm[1];
+            Pose rawRHand = pose[ra.hand];
+            rawRHand.pos = rawHandPosC[1];
             g_destRArmUpperW = Compose(pose[ra.shoulder], compToWorld);
             g_destRArmElbowW = Compose(pose[ra.elbow], compToWorld);
-            g_destRArmHandW  = Compose(pose[ra.hand],  compToWorld);
+            g_destRArmHandW  = Compose(rawRHand,  compToWorld);
             g_destRArmPoleW  = Norm(DirTo(compToWorld, g_lastArmPoleC[1]));
             g_destRArmValid  = true;
             // When empty-handed, collapse native right shoulder+elbow+hand so mirrored left arm replaces them cleanly.
@@ -4568,9 +4573,11 @@ static void EnsureOneDonorActor(DonorHandActor& ha, uint8_t* pawn, uint8_t* main
     static int oHidden = -2, oStatic = -2;
     static int oCompTrans = -2, oCompRot = -2, oCompScale = -2, oCompScale3D = -2;
     static int oCompHid = -2, oOwnerNoSee = -2, oOnlyOwner = -2, oBoundsScale = -2;
+    static int oAllowCullVol = -2, oCachedMaxDraw = -2, oLdMaxDraw = -2, oUseAsOcc = -2, oIgnOwnerHid = -2;
     static int oUpdNotRend = -2, oNoSkelUpd = -2, oForceRef = -2, oFixedBnd = -2, oNeedsReatt = -2;
     static uint32_t mCollide = 0, mBlock = 0, mHidden = 0, mStatic = 0;
     static uint32_t mCompHid = 0, mOwnerNoSee = 0, mOnlyOwner = 0;
+    static uint32_t mAllowCullVol = 0, mUseAsOcc = 0, mIgnOwnerHid = 0;
     static uint32_t mUpdNotRend = 0, mNoSkelUpd = 0, mForceRef = 0, mFixedBnd = 0, mNeedsReatt = 0;
     if (oSmc == -2) {
         oSmc         = PropOffset("Engine.SkeletalMeshActor.SkeletalMeshComponent");
@@ -4592,6 +4599,11 @@ static void EnsureOneDonorActor(DonorHandActor& ha, uint8_t* pawn, uint8_t* main
         oOwnerNoSee  = PropOffset("Engine.PrimitiveComponent.bOwnerNoSee", &mOwnerNoSee);
         oOnlyOwner   = PropOffset("Engine.PrimitiveComponent.bOnlyOwnerSee", &mOnlyOwner);
         oBoundsScale = PropOffset("Engine.PrimitiveComponent.BoundsScale");
+        oAllowCullVol  = PropOffset("Engine.PrimitiveComponent.bAllowCullDistanceVolume", &mAllowCullVol);
+        oCachedMaxDraw = PropOffset("Engine.PrimitiveComponent.CachedMaxDrawDistance");
+        oLdMaxDraw     = PropOffset("Engine.PrimitiveComponent.LDMaxDrawDistance");
+        oUseAsOcc      = PropOffset("Engine.PrimitiveComponent.bUseAsOccluder", &mUseAsOcc);
+        oIgnOwnerHid   = PropOffset("Engine.PrimitiveComponent.bIgnoreOwnerHidden", &mIgnOwnerHid);
         oUpdNotRend  = PropOffset("Engine.SkeletalMeshComponent.bUpdateSkelWhenNotRendered", &mUpdNotRend);
         oNoSkelUpd   = PropOffset("Engine.SkeletalMeshComponent.bNoSkeletonUpdate", &mNoSkelUpd);
         oForceRef    = PropOffset("Engine.SkeletalMeshComponent.bForceRefpose", &mForceRef);
@@ -4602,14 +4614,9 @@ static void EnsureOneDonorActor(DonorHandActor& ha, uint8_t* pawn, uint8_t* main
     if (ha.actor && (!IsLiveObject(ha.actor) || ha.pawn != pawn || ha.skel != donorSkel || ha.mirrorLtoR != mirrorY))
         DestroyDonorActor(ha);
 
-    const int trackSide = mirrorY ? 1 : 0;
     const bool isMirrorOwnArm = (tag && !strcmp(tag, "R_arm_mirror"));
     Vec3f targetLoc = {};
-    if (!isMirrorOwnArm && g_destHandsValid && g_destHandShow[trackSide] && Len(g_destHandPosW[trackSide]) > 1.0f) {
-        targetLoc = { g_destHandPosW[trackSide].x, g_destHandPosW[trackSide].y, g_destHandPosW[trackSide].z };
-    } else if (ReadActorLocation(pawn, targetLoc)) {
-        if (!isMirrorOwnArm) targetLoc.z += 900.0f;
-    }
+    ReadActorLocation(pawn, targetLoc);
 
     if (!ha.actor) {
         static uintptr_t s_clsSkelMesh = 0;
@@ -4642,11 +4649,18 @@ static void EnsureOneDonorActor(DonorHandActor& ha, uint8_t* pawn, uint8_t* main
         }
         if (tweakDefBnd) {
             origDefBndScale = *(const float*)(s_defSmc + oBoundsScale);
-            *(volatile float*)(s_defSmc + oBoundsScale) = 100.0f;
+            *(volatile float*)(s_defSmc + oBoundsScale) = 1000.0f;
+        }
+        uint32_t origDefFixed = 0;
+        const bool tweakDefFixed = (s_defSmc && oFixedBnd >= 0 && mFixedBnd);
+        if (tweakDefFixed) {
+            origDefFixed = *(const uint32_t*)(s_defSmc + oFixedBnd);
+            *(volatile uint32_t*)(s_defSmc + oFixedBnd) = origDefFixed | mFixedBnd;
         }
         if (s_defSmc) *(volatile uint32_t*)(s_defSmc + kCompSkelMesh) = (uint32_t)(uintptr_t)donorSkel;
         uintptr_t act = EngineSpawnActor(s_cls, &targetLoc.x, rot, 0, true);
         if (s_defSmc) *(volatile uint32_t*)(s_defSmc + kCompSkelMesh) = origDefMesh;
+        if (tweakDefFixed) *(volatile uint32_t*)(s_defSmc + oFixedBnd) = origDefFixed;
         if (tweakDefBnd) *(volatile float*)(s_defSmc + oBoundsScale) = origDefBndScale;
         if (tweakDefDs3) memcpy((void*)(s_defActor + oDrawScale3D), origDefDs3, 12);
         if (!act || !IsLiveObject(act)) {
@@ -4673,14 +4687,19 @@ static void EnsureOneDonorActor(DonorHandActor& ha, uint8_t* pawn, uint8_t* main
         if (!mcomp || !IsLiveObject((uintptr_t)mcomp)) return;
         if (*(uint8_t**)(mcomp + kCompSkelMesh) != donorSkel)
             *(uint8_t**)(mcomp + kCompSkelMesh) = donorSkel;
-        if (oBoundsScale >= 0) *(volatile float*)(mcomp + oBoundsScale) = 100.0f;
+        if (oBoundsScale >= 0) *(volatile float*)(mcomp + oBoundsScale) = 1000.0f;
+        if (oAllowCullVol >= 0 && mAllowCullVol) *(volatile uint32_t*)(mcomp + oAllowCullVol) &= ~mAllowCullVol;
+        if (oCachedMaxDraw >= 0) *(volatile float*)(mcomp + oCachedMaxDraw) = 0.0f;
+        if (oLdMaxDraw >= 0)     *(volatile float*)(mcomp + oLdMaxDraw) = 0.0f;
+        if (oUseAsOcc >= 0 && mUseAsOcc)         *(volatile uint32_t*)(mcomp + oUseAsOcc) &= ~mUseAsOcc;
+        if (oIgnOwnerHid >= 0 && mIgnOwnerHid)   *(volatile uint32_t*)(mcomp + oIgnOwnerHid) |= mIgnOwnerHid;
         if (oCompHid >= 0 && mCompHid)       *(volatile uint32_t*)(mcomp + oCompHid) &= ~mCompHid;
         if (oOwnerNoSee >= 0 && mOwnerNoSee) *(volatile uint32_t*)(mcomp + oOwnerNoSee) &= ~mOwnerNoSee;
         if (oOnlyOwner >= 0 && mOnlyOwner)   *(volatile uint32_t*)(mcomp + oOnlyOwner) &= ~mOnlyOwner;
         if (oUpdNotRend >= 0 && mUpdNotRend) *(volatile uint32_t*)(mcomp + oUpdNotRend) |= mUpdNotRend;
         if (oNoSkelUpd >= 0 && mNoSkelUpd)   *(volatile uint32_t*)(mcomp + oNoSkelUpd) &= ~mNoSkelUpd;
         if (oForceRef >= 0 && mForceRef)     *(volatile uint32_t*)(mcomp + oForceRef) &= ~mForceRef;
-        if (oFixedBnd >= 0 && mFixedBnd)     *(volatile uint32_t*)(mcomp + oFixedBnd) &= ~mFixedBnd;
+        if (oFixedBnd >= 0 && mFixedBnd)     *(volatile uint32_t*)(mcomp + oFixedBnd) |= mFixedBnd;
         ha.actor = act;
         ha.comp = mcomp;
         ha.pawn = pawn;
@@ -4721,7 +4740,12 @@ static void EnsureOneDonorActor(DonorHandActor& ha, uint8_t* pawn, uint8_t* main
     }
     if (oCompScale >= 0) *(float*)(ha.comp + oCompScale) = 1.0f;
     *(float*)(ha.comp + kCompScale) = 1.0f;
-    if (oBoundsScale >= 0) *(float*)(ha.comp + oBoundsScale) = 100.0f;
+    if (oBoundsScale >= 0) *(float*)(ha.comp + oBoundsScale) = 1000.0f;
+    if (oAllowCullVol >= 0 && mAllowCullVol) *(volatile uint32_t*)(ha.comp + oAllowCullVol) &= ~mAllowCullVol;
+    if (oCachedMaxDraw >= 0) *(volatile float*)(ha.comp + oCachedMaxDraw) = 0.0f;
+    if (oLdMaxDraw >= 0)     *(volatile float*)(ha.comp + oLdMaxDraw) = 0.0f;
+    if (oUseAsOcc >= 0 && mUseAsOcc)         *(volatile uint32_t*)(ha.comp + oUseAsOcc) &= ~mUseAsOcc;
+    if (oIgnOwnerHid >= 0 && mIgnOwnerHid)   *(volatile uint32_t*)(ha.comp + oIgnOwnerHid) |= mIgnOwnerHid;
     if (oCompScale3D >= 0) {
         float cs3[3] = { 1.0f, 1.0f, 1.0f };
         memcpy(ha.comp + oCompScale3D, cs3, 12);
@@ -4729,20 +4753,21 @@ static void EnsureOneDonorActor(DonorHandActor& ha, uint8_t* pawn, uint8_t* main
     if (oUpdNotRend >= 0 && mUpdNotRend) *(volatile uint32_t*)(ha.comp + oUpdNotRend) |= mUpdNotRend;
     if (oNoSkelUpd >= 0 && mNoSkelUpd)   *(volatile uint32_t*)(ha.comp + oNoSkelUpd) &= ~mNoSkelUpd;
     if (oForceRef >= 0 && mForceRef)     *(volatile uint32_t*)(ha.comp + oForceRef) &= ~mForceRef;
-    if (oFixedBnd >= 0 && mFixedBnd)     *(volatile uint32_t*)(ha.comp + oFixedBnd) &= ~mFixedBnd;
+    if (oFixedBnd >= 0 && mFixedBnd)     *(volatile uint32_t*)(ha.comp + oFixedBnd) |= mFixedBnd;
     if (oCompTrans >= 0) { float z3[3] = {}; memcpy(ha.comp + oCompTrans, z3, 12); }
     if (oCompRot >= 0)   { int r3[3] = {};   memcpy(ha.comp + oCompRot, r3, 12); }
 
     Vec3f curActLoc = {};
     const bool needMove = !ReadActorLocation((void*)ha.actor, curActLoc) ||
-        hypotf(curActLoc.x - targetLoc.x, curActLoc.y - targetLoc.y) > 3500.0f ||
-        fabsf(curActLoc.z - targetLoc.z) > 3500.0f;
+        hypotf(curActLoc.x - targetLoc.x, curActLoc.y - targetLoc.y) > 450.0f ||
+        fabsf(curActLoc.z - targetLoc.z) > 250.0f;
     if (needMove) {
         MoveActorTo((void*)ha.actor, &targetLoc.x, true);
+        if (oNeedsReatt >= 0 && mNeedsReatt) *(volatile uint32_t*)(ha.comp + oNeedsReatt) |= mNeedsReatt;
         if (isMirrorOwnArm) PoseDestroyerRightArmMirror(ha);
         else PoseDestroyerHandsComp(ha, sideMask);
     }
-    float bnd[7] = { targetLoc.x, targetLoc.y, targetLoc.z, 4000.0f, 4000.0f, 4000.0f, 7000.0f };
+    float bnd[7] = { targetLoc.x, targetLoc.y, targetLoc.z, 8000.0f, 8000.0f, 8000.0f, 14000.0f };
     memcpy(ha.comp + kCompBounds, bnd, sizeof(bnd));
 }
 
@@ -4952,7 +4977,20 @@ static void PoseDestroyerRightArmMirror(DonorHandActor& ha)
             mpose[i].ax[1] = { 0, 1e-4f, 0 };
             mpose[i].ax[2] = { 0, 0, 1e-4f };
         }
-        // Twist-locked anatomical BendFrame alignment using SolveArm's smooth elbow pole (zero straight-arm roll flips!)
+        // Twist-locked anatomical BendFrame alignment using SolveArm's smooth elbow pole (zero straight-arm roll flips or degeneracy!)
+        auto safeBendFrame = [](Vec3 along, Vec3 hinge, Vec3 out[3]) {
+            out[0] = Norm(along);
+            Vec3 p = Sub(hinge, Scale(out[0], Dot(hinge, out[0])));
+            if (Len(p) < 1e-2f) {
+                const Vec3 fallbacks[3] = { { 0, 0, 1 }, { 1, 0, 0 }, { 0, 1, 0 } };
+                for (const Vec3& fb : fallbacks) {
+                    p = Sub(fb, Scale(out[0], Dot(fb, out[0])));
+                    if (Len(p) >= 1e-2f) break;
+                }
+            }
+            out[1] = Norm(p);
+            out[2] = Norm(Cross(out[0], out[1]));
+        };
         Pose refSh = RefCompPose(g_sk, la.shoulder);
         Pose refEl = RefCompPose(g_sk, la.elbow);
         Pose refHa = RefCompPose(g_sk, la.hand);
@@ -4966,36 +5004,56 @@ static void PoseDestroyerRightArmMirror(DonorHandActor& ha)
         Vec3 wantPoleC = Norm(DirTo(mInv, g_destRArmPoleW));
         Vec3 wantSpan  = Norm(Sub(haC, shC));
         Vec3 wantPerp  = Sub(wantPoleC, Scale(wantSpan, Dot(wantPoleC, wantSpan)));
-        Vec3 wantHinge = (Len(wantPerp) > 1e-3f) ? Norm(Cross(wantPerp, wantSpan)) : bindHinge;
+        Vec3 wantHinge = bindHinge;
+        if (Len(wantPerp) > 1e-2f) {
+            wantHinge = Norm(Cross(wantPerp, wantSpan));
+        } else {
+            Vec3 bendCross = Cross(wantU, wantF);
+            if (Len(bendCross) > 1e-2f) wantHinge = Norm(bendCross);
+        }
         const float kDestEmptyArmCross = 0.72f;
         if (Len(bindU) > 1.0f && Len(wantU) > 1.0f) {
             Vec3 up0[3], up1[3];
-            BendFrame(bindU, bindHinge, up0);
-            BendFrame(wantU, wantHinge, up1);
+            safeBendFrame(bindU, bindHinge, up0);
+            safeBendFrame(wantU, wantHinge, up1);
             Pose pSh = refSh;
             RotatePose(pSh, FrameToFrame(up0, up1));
             float stSh = fminf(fmaxf(Len(wantU) / Len(bindU), 0.78f), 1.12f);
             StretchThin(pSh, Norm(wantU), stSh, kDestEmptyArmCross * fminf(fmaxf(sqrtf(stSh), 0.92f), 1.08f));
             pSh.pos = shC;
             mpose[la.shoulder] = pSh;
+        } else {
+            Pose pSh = Compose(g_destRArmUpperW, mInv);
+            pSh.pos = shC;
+            mpose[la.shoulder] = pSh;
         }
-        if (g_destRArmHideForearm && Len(bindF) > 1.0f && Len(wantF) > 1.0f) {
-            Vec3 fo0[3], fo1[3];
-            BendFrame(bindF, bindHinge, fo0);
-            BendFrame(wantF, wantHinge, fo1);
-            Pose pEl = refEl;
-            RotatePose(pEl, FrameToFrame(fo0, fo1));
-            float stEl = fminf(fmaxf(Len(wantF) / Len(bindF), 0.78f), 1.12f);
-            StretchThin(pEl, Norm(wantF), stEl, kDestEmptyArmCross * fminf(fmaxf(sqrtf(stEl), 0.92f), 1.08f));
-            pEl.pos = elC;
-            mpose[la.elbow] = pEl;
+        if (g_destRArmHideForearm) {
+            if (Len(bindF) > 1.0f && Len(wantF) > 1.0f) {
+                Vec3 fo0[3], fo1[3];
+                safeBendFrame(bindF, bindHinge, fo0);
+                safeBendFrame(wantF, wantHinge, fo1);
+                Pose pEl = refEl;
+                RotatePose(pEl, FrameToFrame(fo0, fo1));
+                float stEl = fminf(fmaxf(Len(wantF) / Len(bindF), 0.78f), 1.12f);
+                StretchThin(pEl, Norm(wantF), stEl, kDestEmptyArmCross * fminf(fmaxf(sqrtf(stEl), 0.92f), 1.08f));
+                pEl.pos = elC;
+                mpose[la.elbow] = pEl;
+            } else {
+                Pose pEl = Compose(g_destRArmElbowW, mInv);
+                pEl.pos = elC;
+                mpose[la.elbow] = pEl;
+            }
         }
-        // Propagate non-hand children of L_shoulder (and L_elbow when empty-handed)
+        // Propagate ALL non-hand descendants of L_shoulder (and L_elbow when empty-handed) in topological order
+        bool inMirArm[kMaxBones] = {};
+        inMirArm[la.shoulder] = true;
+        if (g_destRArmHideForearm) inMirArm[la.elbow] = true;
         for (int i = 0; i < n; ++i) {
             if (i == la.shoulder || i == la.elbow || i == la.hand) continue;
             int p = g_sk.parent[i];
-            if (p == la.shoulder || (g_destRArmHideForearm && p == la.elbow)) {
+            if (p >= 0 && p < n && p != la.hand && inMirArm[p]) {
                 mpose[i] = Compose(g_sk.ref[i], mpose[p]);
+                inMirArm[i] = true;
             }
         }
         // Taper mirrored native wrist cuff identically to left arm (align with elbow at 0.28x, tucked 32 uu back)
@@ -5049,6 +5107,8 @@ bool KeepSolid(void* actor)
 {
     if (!g_pawn || GetTickCount() - g_inputTick > 250 || !g_cfg.noNearFade) return false;
     if (actor == g_pawn) return true;
+    uintptr_t ua = (uintptr_t)actor;
+    if (ua && (ua == g_destLActor.actor || ua == g_destRActor.actor || ua == g_destRArmMirror.actor)) return true;
     Vec3f loc;
     if (!ReadActorLocation(actor, loc)) return false;
     float dx = loc.x - g_viewPos.x, dy = loc.y - g_viewPos.y, dz = loc.z - g_viewPos.z;

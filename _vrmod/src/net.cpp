@@ -1196,7 +1196,7 @@ static const char* GameRulesForModeTag(const char* tag)
 {
     if (!tag) return "";
     // Exact GameRules arrays from TransGame.xxx Default__TnOnlineGameSettings*
-    if (!_stricmp(tag, "TDM"))
+    if (!_stricmp(tag, "TDM") || !_stricmp(tag, "DEST"))
         return "TransGame.TnGameRules_ScoreKillsTDM,TransGame.TnGameRules_TrackKillsMP,TransGame.TnGameRules_ReportGameProgressTime,TransGame.TnGameRules_ReportGameProgressKills";
     if (!_stricmp(tag, "DM"))
         return "TransGame.TnGameRules_ScoreKillsDM,TransGame.TnGameRules_TrackKillsMP,TransGame.TnGameRules_ReportGameProgressTime,TransGame.TnGameRules_ReportGameProgressKills";
@@ -1240,9 +1240,10 @@ std::string BuildTravelUrl(int modeIdx, int mapIdx)
         rules += "?BossFaction=" + std::to_string(o.bossFaction ? 1 : 0);
         rules += "?BossRot=" + std::to_string(o.bossSelection ? 1 : 0);
     }
+    const char* urlModeTag = (kModes[m].group == kMapBoss) ? "TDM" : kModes[m].tag;
     char buf[1024];
     _snprintf_s(buf, _TRUNCATE, "%s?Game=%s?GameModeTag=%s?GameTeamStatus=%d?MaxPlayers=%d%s%s%s",
-                maps[mi].pkg, kModes[m].gameClass, kModes[m].tag, kModes[m].teamStatus,
+                maps[mi].pkg, kModes[m].gameClass, urlModeTag, kModes[m].teamStatus,
                 EffectiveMaxPlayers(m, o), rules.c_str(), TeamUrlOption(kModes[m].tag).c_str(),
                 kModes[m].listen ? "?listen" : "");
     return buf;
@@ -1866,6 +1867,7 @@ DWORD WINAPI NetThread(LPVOID)
                     std::lock_guard<std::mutex> lk(g_mu);
                     joinMode = g_joinModeTag;
                 }
+                if (!_stricmp(joinMode.c_str(), "DEST")) GfxQueueDestroyerPreload();
                 GfxQueueClientTravel((addr + TeamUrlOption(joinMode)).c_str());
                 Log("net: Steam tunnel ready, queued client travel to %s", addr.c_str());
                 std::lock_guard<std::mutex> lk(g_mu);
@@ -2860,6 +2862,7 @@ void NetUiHost()
         SetConnectedServerAddr("");
     }
     Log("net: hosting \"%s\"", url.c_str());
+    if (md.group == kMapBoss) GfxQueueDestroyerPreload();
     GfxQueueClientTravel(url.c_str());
     if (md.listen) {
         const NetHostOptions o = HostOptions();
@@ -2972,6 +2975,7 @@ void NetUiUpdateServer()
     }
     g_voluntaryLeaveUntil = 0;
     NetProtectLobbyEntry(15000);
+    if (md.group == kMapBoss) GfxQueueDestroyerPreload();
     if (inListenWorld) {
         Log("net: ServerTravel \"%s\" (in-place %s)", url.c_str(), hasLobby ? "UPDATE" : "HOST");
         GfxQueueServerTravel(url.c_str());
@@ -3065,6 +3069,7 @@ static bool ConnectServerEntry(const NetServerEntry& srv)
     NetProtectLobbyEntry(25000);
     SetConnectedServerAddr(addr.c_str());
     NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
+    if (!_stricmp(srv.mode.c_str(), "DEST")) GfxQueueDestroyerPreload();
     GfxQueueClientTravel((addr + TeamUrlOption(srv.mode)).c_str());
     Log("net: connecting server id=%s addr=%s name=\"%s\"", srv.id.c_str(), addr.c_str(), srv.name.c_str());
     return true;

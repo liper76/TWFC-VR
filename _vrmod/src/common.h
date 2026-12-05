@@ -487,6 +487,7 @@ void GfxLogCursorCheck();
 void GfxLogMovies();
 void GfxQueueClientTravel(const char* url);
 void GfxQueueServerTravel(const char* url);
+void GfxQueueDestroyerPreload();
 void GfxRefreshIcons();                     // gfx.cpp: force re-patching UI button textures after settings/language change
 void GfxIconsCommand(const char* arg);      // gfx.cpp: debug "gfxicons ..."
 void NativeUiRefreshLanguage();             // netui.cpp: refresh native Scaleform localization when language changes

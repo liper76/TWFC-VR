@@ -1120,6 +1120,16 @@ static std::atomic<float> g_vpV0{ kServerBrowserV0 };
 static std::atomic<float> g_vpU1{ kServerBrowserU1 };
 static std::atomic<float> g_vpV1{ kServerBrowserV1 };
 
+static void MapClientUVToCanvas(float u, float v, int& outX, int& outY)
+{
+    const float u0 = g_vpU0.load(std::memory_order_relaxed);
+    const float v0 = g_vpV0.load(std::memory_order_relaxed);
+    const float u1 = g_vpU1.load(std::memory_order_relaxed);
+    const float v1 = g_vpV1.load(std::memory_order_relaxed);
+    outX = (int)((u - u0) / std::max(0.001f, u1 - u0) * (float)W);
+    outY = (int)((v - v0) / std::max(0.001f, v1 - v0) * (float)H);
+}
+
 void ServerBrowserViewportUV(int bbW, int bbH, float& u0, float& v0, float& u1, float& v1)
 {
     if (bbW <= 0 || bbH <= 0) {
@@ -1167,12 +1177,8 @@ void ServerBrowserPointer(float u, float v, bool pressed, float wheelDelta, bool
         g_hoverAny.store(false, std::memory_order_relaxed);
         return;
     }
-    const float u0 = g_vpU0.load(std::memory_order_relaxed);
-    const float v0 = g_vpV0.load(std::memory_order_relaxed);
-    const float u1 = g_vpU1.load(std::memory_order_relaxed);
-    const float v1 = g_vpV1.load(std::memory_order_relaxed);
-    int cx = (int)((u - u0) / std::max(0.001f, u1 - u0) * (float)W);
-    int cy = (int)((v - v0) / std::max(0.001f, v1 - v0) * (float)H);
+    int cx = 0, cy = 0;
+    MapClientUVToCanvas(u, v, cx, cy);
     g_ptrX = cx; g_ptrY = cy;
 
     NetUiState st = GetEffectiveState();
@@ -1219,18 +1225,29 @@ bool ServerBrowserHandleWndMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         if (!GetClientRect(hwnd, &cr) || cr.right <= 0 || cr.bottom <= 0) return false;
         float u = (float)(short)LOWORD(lParam) / (float)cr.right;
         float v = (float)(short)HIWORD(lParam) / (float)cr.bottom;
-        outX = (int)((u - kServerBrowserU0) / (kServerBrowserU1 - kServerBrowserU0) * (float)W);
-        outY = (int)((v - kServerBrowserV0) / (kServerBrowserV1 - kServerBrowserV0) * (float)H);
+        MapClientUVToCanvas(u, v, outX, outY);
         return true;
     };
 
     switch (msg) {
+    case WM_SETCURSOR: {
+        if (LOWORD(lParam) == HTCLIENT) {
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            return true;
+        }
+        return false;
+    }
     case WM_MOUSEMOVE: {
+        RECT clip = {};
+        if (GetClipCursor(&clip) && (clip.right - clip.left <= 4 || clip.bottom - clip.top <= 4))
+            ClipCursor(nullptr);
         RECT cr = {};
         if (GetClientRect(hwnd, &cr) && cr.right > 0 && cr.bottom > 0) {
             float u = (float)(short)LOWORD(lParam) / (float)cr.right;
             float v = (float)(short)HIWORD(lParam) / (float)cr.bottom;
-            ServerBrowserPointer(u, v, (wParam & MK_LBUTTON) != 0, 0.0f, true, true);
+            CURSORINFO ci = { sizeof(ci) };
+            bool osCurVis = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING);
+            ServerBrowserPointer(u, v, (wParam & MK_LBUTTON) != 0, 0.0f, true, !osCurVis);
         }
         return true;
     }
@@ -1238,8 +1255,19 @@ bool ServerBrowserHandleWndMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     case WM_LBUTTONDBLCLK: {
         int cx = 0, cy = 0;
         if (clientToUV(cx, cy)) {
+            CURSORINFO ci = { sizeof(ci) };
+            bool osCurVis = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING);
             std::lock_guard<std::mutex> lk(g_mu);
-            g_ptrActive = true; g_drawCursor = true; g_ptrX = cx; g_ptrY = cy; g_ptrDown = true;
+            g_ptrActive = true; g_drawCursor = !osCurVis; g_ptrX = cx; g_ptrY = cy; g_ptrDown = true;
+            NetUiState st = GetEffectiveState();
+            int counts[4] = {};
+            auto rows = BuildFilteredSortedRows(st, g_cfg.english != 0, g_tab, g_modeFilter, g_sortCol, g_sortAsc, counts);
+            ClampSelectionLocked(rows);
+            int hr = -1;
+            HitKind hk = HitTest(cx, cy, (int)rows.size(), g_scroll, hr);
+            g_hoverKind = hk;
+            g_hoverRow = hr;
+            g_hoverAny.store(hk != kHitNone, std::memory_order_relaxed);
             HandleClickLocked(cx, cy, msg == WM_LBUTTONDBLCLK);
         }
         return true;
@@ -1250,6 +1278,12 @@ bool ServerBrowserHandleWndMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         g_scrollDragging = false;
         return true;
     }
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+    case WM_KEYUP:
+        return true;
     case WM_MOUSEWHEEL: {
         short delta = GET_WHEEL_DELTA_WPARAM(wParam);
         std::lock_guard<std::mutex> lk(g_mu);

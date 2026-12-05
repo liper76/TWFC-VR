@@ -1,6 +1,7 @@
 // While the headset is on, the game gets no mouse or keyboard input (DirectInput): a bumped mouse or desk keyboard
 // would otherwise turn the view or press buttons. (Button hints are a separate matter: hints.cpp.)
 #include "common.h"
+#include "serverbrowser.h"
 #define DIRECTINPUT_VERSION 0x0800
 #include <dinput.h>
 #include "MinHook.h"
@@ -12,7 +13,7 @@ typedef HRESULT(STDMETHODCALLTYPE* GetDeviceDataFn)(void* dev, DWORD size, DIDEV
 GetDeviceStateFn g_origState[2];
 GetDeviceDataFn g_origData[2];
 
-bool Blocking() { return (g_cfg.blockMouseKeyboard && VRIsRunning()) || VRFlatOverlayOpen(); }
+bool Blocking() { return (g_cfg.blockMouseKeyboard && VRIsRunning()) || VRFlatOverlayOpen() || ServerBrowserIsOpen(); }
 
 template <int K>
 HRESULT STDMETHODCALLTYPE HookState(void* dev, DWORD size, void* data)
