@@ -3,6 +3,7 @@
 // "pad <LX> <LY> <RX> <RY> <LT 0..1> <RT 0..1> <ms>"
 #include "common.h"
 #include "net.h"
+#include "bossmode.h"
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
@@ -1022,6 +1023,8 @@ static void RunLine(const char* line)
         StateDump();
     } else if (!strncmp(line, "mp ", 3) || !strcmp(line, "mp")) {
         NetHandleCommand(line[2] ? line + 3 : "status");
+    } else if (!strncmp(line, "boss ", 5) || !strcmp(line, "boss")) {
+        BossModeDebugCommand(line[4] ? line + 5 : "status");
     } else if (!strncmp(line, "net ", 4) || !strcmp(line, "net")) {
         NetHandleCommand(line[3] ? line + 4 : "status");
     } else if (!strncmp(line, "physloc ", 8) || !strcmp(line, "physloc")) {

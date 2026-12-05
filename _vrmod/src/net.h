@@ -107,12 +107,15 @@ struct NetHostOptions {
     int access = 0;        // 0 open: Steam lobby + LAN beacon + IP; 1 LAN + IP (no Steam lobby); 2 IP only (no beacon answer)
     int timeLimit = 0;     // minutes (?TimeLimit=), versus modes
     int pointsToWin = 0;   // ?PointsToWin=, versus modes
+    int bossFaction = 0;   // DEST mode: 0 = Decepticon Destroyer vs Autobot Hunters, 1 = Autobot Destroyer vs Decepticon Hunters
+    int bossSelection = 0; // DEST mode: 0 = Always Host, 1 = Boss Rotation
 };
 void NetSetHostOptions(const NetHostOptions& o);
 NetHostOptions NetGetHostOptions();
 int NetModeMaxPlayers(int modeIdx);           // the mode's own limit
 bool NetModeIsEsc(int modeIdx);
 bool NetModeIsPvp(int modeIdx);
+bool NetModeIsBoss(int modeIdx);
 bool NetModeIsListen(int modeIdx);
 struct NetHostInfo {                          // the server this game runs (NetIsHostingServer)
     bool active = false;
@@ -144,7 +147,11 @@ enum VrPoseFlags : uint8_t {
     kVrPoseInVehicle  = 1 << 3,
     kVrPoseHasWeapon  = 1 << 4,
     kVrPoseWeaponLeft = 1 << 5,
+    kVrPoseTightCol   = 1 << 6,
+    kVrPoseClimbing   = 1 << 7,
 };
+
+constexpr size_t kVrPosePktV1Size = 124;
 
 #pragma pack(push, 1)
 struct VrNetPosePkt {
@@ -162,9 +169,11 @@ struct VrNetPosePkt {
     float    handFromHeadM[2][3];
     float    handQ[2][4];
     uint8_t  fingerCurl[2][4];
+    float    pelvisYawRad;
+    float    chestYawRad;
 };
 #pragma pack(pop)
-static_assert(sizeof(VrNetPosePkt) == 124, "VrNetPosePkt must be 124 bytes");
+static_assert(sizeof(VrNetPosePkt) == 132, "VrNetPosePkt must be 132 bytes");
 
 constexpr uint32_t kVrMigrMagic = 0x4D525654u; // 'TVRM'
 enum VrMigrKind : uint8_t { kMigrPlan = 1, kMigrBeat = 2 };
@@ -248,3 +257,62 @@ bool NetHasRemoteProps();
 int  NetGetRemoteProps(NetRemoteProp* out, int maxCount);
 void NetClearRemoteProps();
 void NetTuneEngineRates(bool includeCdos = false);
+
+constexpr uint32_t kVrBossMagic = 0x42525654u; // 'TVRB'
+enum VrBossFlags : uint8_t {
+    kVrBossAutobot      = 1 << 0,
+    kVrBossInTank       = 1 << 1,
+    kVrBossLaserCharge  = 1 << 2,
+    kVrBossLaserFire    = 1 << 3,
+    kVrBossEmPulse      = 1 << 4,
+    kVrBossShockwave    = 1 << 5,
+    kVrBossGrabbing     = 1 << 6,
+    kVrBossRotation     = 1 << 7,
+};
+
+#pragma pack(push, 1)
+struct VrNetBossPkt {
+    uint32_t magic;            // 'TVRB'
+    uint8_t  version;          // 1
+    uint8_t  phase;            // BossPhase (0..4)
+    uint8_t  flags;            // VrBossFlags
+    uint8_t  armorIntactMask;  // bits 0..4 intact frontal armor plates
+    uint64_t senderId;         // offset 8 (Steam P2P bridge stamps sender ID)
+    uint32_t bossNameHash;     // FNV-1a lowercase PlayerName hash of Boss player
+    uint32_t grabVictimHash;   // FNV-1a lowercase PlayerName hash of grabbed Hunter (0 if none)
+    float    bossHp;
+    float    bossMaxHp;
+    float    bossShield;
+    float    bossMaxShield;
+    float    fuelCellHp;
+    float    fuelCellMaxHp;
+    float    timeRemSec;
+    float    tankLockRemSec;
+    float    turretYawRad;
+    float    turretPitchRad;
+    float    aimYawRad;
+    float    aimPitchRad;
+    float    cdLaser;
+    float    cdEmPulse;
+    float    cdShockwave;
+    float    cdTransform;
+    float    cdGrab;
+    float    grabPos[3];
+    uint8_t  huntersAlive;
+    uint8_t  huntersTotal;
+    uint8_t  armorPlateCount;
+    uint8_t  roundCount;
+    uint16_t seq;
+    char     bossName[22];
+};
+#pragma pack(pop)
+static_assert(sizeof(VrNetBossPkt) == 132, "VrNetBossPkt must be 132 bytes");
+
+void NetPublishBossPacket(const VrNetBossPkt& pkt);
+bool NetGetRemoteBossPacket(VrNetBossPkt& out, unsigned long* outTick = nullptr);
+void NetClearRemoteBossPacket();
+void NetMarkClientInMatch();
+
+// Reserved Boss packet magics (legacy custom VFX/input streams removed; native UE3 replicates Boss actions)
+constexpr uint32_t kVrBossFxMagic    = 0x46525654u; // 'TVRF'
+constexpr uint32_t kVrBossInputMagic = 0x49525654u; // 'TVRI'

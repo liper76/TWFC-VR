@@ -107,7 +107,8 @@ struct Config {
     int   showBody = 1;             // first person: 0 = arms only, 1 = arms + legs (torso hidden), 2 = whole body
     float limbThickness = 0.65f;     // first person: upper arms drawn thinner (1 = original), on top of armSize
     float armSize = 0.65f;           // first person: thickness of the whole arms - forearms, armour, arm shell (1 = original)
-    float legThickness = 0.65f;     // first person: legs drawn thinner (1 = original)
+    float armLength = 1.0f;          // first person: arm length calibration multiplier (0.50 .. 1.50)
+    float legThickness = 0.65f;      // first person: legs drawn thinner (1 = original)
     float handScale = 0.65f;         // first person: size of the robot's hands
     float weaponScale = 0.65f;       // first person: size of the held weapon
     float muzzleFlashScale = 0.35f; // first person: size of the weapon's muzzle flash effects
@@ -177,7 +178,8 @@ struct Config {
     int   blockMouseKeyboard = 1;   // headset on: the game gets no mouse/keyboard
     int   buttonHints = 1;          // hints name the VR controller buttons instead of keyboard keys (hints.cpp)
     int   controlHints = 1;         // contextual VR control tips & ripped-turret banner during gameplay
-    int   promptIcons = 1;          // Stage 5.3: procedural SDF gesture icon badge on active prompts
+    int   promptIcons = 1;          // Stage 5.3: Kenney controller icon badge on active prompts
+    int   controllerIcons = 0;      // 0 = auto-detect from OpenXR, 1=Quest, 2=Index, 3=PSVR2, 4=Pico, 5=WMR/Vive
     int   wristMenu = 1;            // Stage 5.1: Cybertronian forearm smartwatch (abilities + HP + cutscene status)
     int   holoWeaponSelect = 1;     // Stage 5.2: holographic fan-arc weapon selector (0 = classic ring)
     int   subtitleLayer = 1;        // Stage 5.4: capture post-HUD subtitles on separate layer (HUD panel untouched)
@@ -259,6 +261,9 @@ float CameraLandDipUU();                    // critically-damped landing knee-sp
 float CameraCylCenterDeltaUU();             // telescopic capsule center vertical shift (uu)
 float CameraHeadDropUU();                   // total crouch head drop (physical + stick, uu)
 bool  CameraIsClimbing();                   // true while at least one hand grips a wall/ledge
+bool  CameraTightWallActive();                // true when local pawn uses 28 uu TightWallApproach cylinder
+void  CameraSyncRemotePawnState(uintptr_t remotePawn, bool wantTightCol, bool climbing, bool inVehicle, const float remoteLoc[3]);
+void  CameraPruneRemotePawnStates();
 bool  CameraClimbHandActive(int hand);
 bool  CameraClimbHandWorld(int hand, float posOut[3]);
 bool  CameraHandWallContact(int hand, float normalWorld[3], float& pressDepthM);
@@ -277,6 +282,10 @@ bool  CameraTransformState(bool& active, float& progress, bool& toVehicle);
 float CameraEffectiveWorldScale();
 float CameraBaseVerticalShiftUU();
 bool  CameraHeadGaze(float posOut[3], float fwdOut[3]);
+void  CameraRecordRenderedPov(int slot, const float loc[3], const int rot[3], float fovDeg);
+bool  CameraGetLastRenderedPov(int slot, float outLoc[3], int outRot[3], float& outFovDeg);
+bool  CameraGetDestroyerTankTurret(float& yawRad, float& pitchRad);
+bool  CameraGetDestroyerSlewAim(float& yawRad, float& pitchRad);
 
 // ---- ik.cpp: arms follow the controllers ----
 void IKInstall();
@@ -291,6 +300,8 @@ std::wstring IKCharacter();                // the player character (its robot mo
 std::wstring IKVehicleName();              // current vehicle skeleton name, "" when in robot form
 bool IKVehicleIsJet();                     // true when current vehicle skeleton is a flying jet/plane
 bool IKVehicleIsTank();                    // true when current vehicle skeleton is a tank (right-hand turret steer)
+bool IKIsDestroyer();                      // true when player skeleton / pawn is Destroyer (SoldierTank)
+float IKRobotHeadAboveFeet();               // skeleton head bone Z minus lowest foot sole Z (uu)
 void IKDebugBones();                       // debug "bones": dump resolved WFC bone map & leg frames
 void IKDebugLegs(int frames = 12);         // debug "legdbg [frames]": log leg bone transforms & L2W yaw per pass
 void IKOnDrawViewportPass(int pass);       // game.cpp: inspect rendered Mesh LocalToWorld before DrawViewport pass
@@ -322,6 +333,7 @@ void WeaponsInstall();
 void WeaponsUpdate(void* pawn);             // game thread, once per frame (null = not in first person)
 void WeaponsGetList(WeaponList& out);       // any thread
 void WeaponsSelect(int index);              // switch to that weapon of the list (presses "next weapon" until it is in hand)
+void WeaponsSelectBossBarrage(bool enable);
 void WeaponsSetMeleeHand(int hand);         // -1 = put away, 0 = left, 1 = right hand holds the melee weapon
 int WeaponsMeleeHand();                     // the hand asked for (-1 = none)
 int WeaponsMeleeHeld();                     // the hand the melee weapon is in right now (-1 = none)
@@ -331,7 +343,8 @@ bool WeaponsIsMeleeComp(void* comp);        // ik.cpp: that component is the mel
 bool WeaponsIsFlipped(void* comp);          // ik.cpp: a punch with the empty left hand moved that component to the left side
 bool WeaponsIsAttached(void* mesh, void* comp);
 int WeaponsWorldLineCheck(void* hit, void* source, const float* end, const float* start, unsigned flags, const float* extent);
-void WeaponsSetVehicleShot(bool valid, const float origin[3], const float dir[3]);   // vehicle weapon hitscan redirect to right-hand ray
+void WeaponsSetVehicleShot(bool valid, const float origin[3], const float dir[3], const float* optTarget = nullptr);   // vehicle weapon hitscan/projectile redirect to right-hand ray
+void WeaponsRequestDetonate();              // detonate active sticky grenades (TnWeaponGrenadeLauncherBase)
 // ik.cpp: attach/detach through the original engine functions (not seen by the hooks)
 void WeaponsAttachOriginal(void* mesh, void* comp, unsigned bone, const float* loc, const int* rot, const float* scale);
 void WeaponsDetachOriginal(void* mesh, void* comp);
@@ -424,7 +437,34 @@ void InputBlockInstall();
 
 // ---- hints.cpp ----
 void HintsInstall();
+// ---- Active VR controller family (OpenXR interaction profile + systemName) ----
+enum VRControllerType {
+    kCtrlAuto = 0,      // config only: auto-detect from OpenXR
+    kCtrlQuest = 1,     // Meta Quest / Oculus Touch
+    kCtrlIndex = 2,     // Valve Index (Knuckles)
+    kCtrlPSVR2 = 3,     // PlayStation VR2 Sense
+    kCtrlPico = 4,      // Pico 4 / Neo 3 / Steam Frame
+    kCtrlWMR = 5,       // WMR / HTC Vive trackpad controllers
+    kCtrlCount
+};
+inline const char* VRControllerTypeName(VRControllerType c) {
+    switch (c) {
+    case kCtrlQuest: return "quest";
+    case kCtrlIndex: return "index";
+    case kCtrlPSVR2: return "psvr2";
+    case kCtrlPico:  return "pico";
+    case kCtrlWMR:   return "wmr";
+    default:         return "auto";
+    }
+}
+VRControllerType VRDetectedController();    // vr.cpp: auto-detected from OpenXR
+VRControllerType VRActiveController();      // vr.cpp: respects debug override & [HUD] ControllerIcons
+void VRSetControllerOverride(int ctrl);     // vr.cpp: -1 = clear override, 0 = auto, 1..5 = force
+void VRForceControlBanner(int kind);        // vr.cpp: debug force-show BuildControlHintBanner (-1 = normal)
+
+// ---- hints.cpp: VR button prompts ----
 int  HintsActiveGestureIcon(DWORD maxAgeMs = 4200);
+int  HintsActiveHardwareInput(DWORD maxAgeMs = 4200);
 void HintsDebugTest(const char* utf8Text = nullptr);
 
 // ---- sound.cpp: synthesized UI & interaction sounds ----
@@ -493,6 +533,7 @@ int PropOffset(const char* path, uint32_t* boolMask = nullptr);
 int EngineFindPropOnClass(uintptr_t cls, const char* nameSubstr, const char* typeSubstr = nullptr,
                           char* outName = nullptr, int outCap = 0);
 void EngineDumpClassProps(uintptr_t cls, const char* filter = nullptr);
+uintptr_t EngineFindFunctionOnClass(uintptr_t cls, const char* funcName);
 uint16_t EngineFuncParmsSize(uintptr_t func);
 int EngineFuncParamOffset(uintptr_t func, const char* paramName, uint32_t* boolMask = nullptr);
 bool EngineProcessEvent(uintptr_t obj, uintptr_t func, void* parms);
@@ -514,6 +555,9 @@ bool EngineActorMoveTo(uintptr_t actor, const float pos[3], bool noCheck = false
 float EnginePlaySlotAnim(uintptr_t animNodeSlot, uint32_t animFName, float rate = 1.0f, float blendIn = 0.12f,
                          float blendOut = 0.20f, bool looping = false);
 bool EngineStopSlotAnim(uintptr_t animNodeSlot, float blendOut = 0.15f);
+uint32_t EngineFindAnimSeqFName(const char* seqObjPathOrSubstr);
+uintptr_t EngineFindAnimSlotOnComp(uintptr_t skelComp);
+bool EngineTickReverseSlotAnim(uintptr_t skelComp, uint32_t animFName, float normForward01);
 uintptr_t EngineRBGetBody(uintptr_t primComp, uint32_t boneName = 0);
 bool EngineRBIsDynamic(uintptr_t primComp, uint32_t boneName = 0);
 bool EngineRBWake(uintptr_t primComp, uint32_t boneName = 0);
@@ -521,6 +565,7 @@ bool EngineRBSetPosition(uintptr_t primComp, const float posUU[3], uint32_t bone
 bool EngineRBSetRotation(uintptr_t primComp, const float quatXYZW[4], uint32_t boneName = 0);
 bool EngineRBSetLinearVelocity(uintptr_t primComp, const float velUU[3], uint32_t boneName = 0);
 bool EngineRBSetAngularVelocity(uintptr_t primComp, const float angVelRad[3], uint32_t boneName = 0);
+bool EngineRBClampUpwardVel(uintptr_t primComp, const float curVelUU[3], float maxUpZ, float maxAngSpeed = 0.0f);
 bool EngineRBApplyLinearImpulse(uintptr_t primComp, const float impMeters[3], uint32_t boneName = 0);
 bool EngineRBAddVelDelta(uintptr_t primComp, const float dvUU[3], uint32_t boneName = 0);
 bool EngineRBSetGravityFactor(uintptr_t primComp, float factor, uint32_t boneName = 0);
@@ -537,6 +582,40 @@ bool EngineReadPawnHealth(uintptr_t pawn, float& outHp, float* outShield = nullp
 int EnginePawnTeamId(uintptr_t pawn);
 uint32_t EnginePawnPlayerNameHash(uintptr_t pawn);
 bool EngineDisableNetDownloads();
+bool EngineDestroyerLoaded(bool autobot);
+bool EnginePreloadDestroyer(bool autobot, bool applyBossBalance);
+uintptr_t EngineDestroyerChassis(bool autobot);
+void EngineInvalidateObjIndex();
+void EngineDumpMeshBones(uintptr_t skelMesh, const char* tag);
+uintptr_t EngineFindArticulatedHandDonorMesh(bool autobot);
+uintptr_t EngineFindRightArmHandDonorMesh(uintptr_t leftDonorMesh, bool autobot);
+bool EngineGameRestartPlayer(uintptr_t gameInfo, uintptr_t pc);
+bool EngineGameEndGame(uintptr_t gameInfo, uintptr_t winnerPri, const char* reason);
+bool EngineFStringSet(void* fstrAddr, const wchar_t* text);
+bool EngineFindBoneWorldPos(uintptr_t pawn, const char* boneSubstr, float outPos[3]);
+
+struct SavedActorCollision {
+    uintptr_t actor = 0;
+    bool saved = false;
+    uint32_t origActorBlock = 0;
+    uint32_t origActorBlockRB = 0;
+    int compCount = 0;
+    struct CompState {
+        uintptr_t comp = 0;
+        uint32_t origCompBlock = 0;
+        uint32_t origCompNonZero = 0;
+        uint32_t origRBChans = 0;
+    } comps[12];
+};
+bool EngineSuppressActorPawnCollision(uintptr_t actor, uintptr_t pawn, SavedActorCollision& outSaved);
+void EngineRestoreActorPawnCollision(SavedActorCollision& saved);
+uintptr_t EngineSpawnActor(uintptr_t cls, const float loc[3], const int rot[3], uintptr_t instigator = 0, bool noCollisionFail = true);
+uintptr_t EngineSpawnArmorDebris(const float pos[3], const float vel[3], int plateIdx, bool autobot);
+bool      EngineRBLevelOrientation(uintptr_t primComp, float yawRad, float maxTiltRad);
+uintptr_t EngineFindShockwaveParticleSystem();
+uintptr_t EngineFindExplosionParticleSystem();
+bool      EngineSpawnEmitterAtLocation(uintptr_t worldInfo, uintptr_t particleSys, const float loc[3], const int rot[3], float scale = 1.0f);
+
 bool WorldWallHit(uintptr_t source, const float a[3], const float b[3], float* t, uintptr_t* actor = nullptr);
 bool WorldWallSweep(uintptr_t source, const float a[3], const float b[3], float halfExtent,
                     float hitPos[3], float hitNormal[3], float* hitTime, uintptr_t* actor = nullptr);
@@ -595,7 +674,7 @@ struct PerfScope {
 };
 
 // ---- vr.cpp ----
-constexpr int kVRMenuNetTab = 6;        // ONLINE / СЕТЬ tab index in 7-tab VR settings menu
+constexpr int kVRMenuNetTab = -1;       // Third-party ONLINE tab removed; multiplayer lives only in native WFC UI
 void VRStart();   // installs present hooks from a worker thread
 void VRRenderSizeStart();   // (DllMain) the render size from the last headset's (twfcvr_headset.txt)
 void VRDebugMenu(const char* cmd);   // debug "vrmenu open|close|tab <n>"

@@ -5,6 +5,7 @@
 // All Cyrillic literals use exact UTF-16 hex escapes for MSVC code-page safety.
 #include "common.h"
 #include "vricons.h"
+#include "vr_kenney_atlas.h"
 #include <string>
 #include <vector>
 #include <regex>
@@ -41,13 +42,269 @@ enum VRBtnSlot {
     kSlotBack,
 };
 
+enum VRHardwareInput {
+    kHwNone = 0,
+    kHwBtnA,
+    kHwBtnB,
+    kHwBtnX,
+    kHwBtnY,
+    kHwGripL,
+    kHwGripR,
+    kHwTrigL,
+    kHwTrigR,
+    kHwStickL,
+    kHwStickLPress,
+    kHwStickR,
+    kHwStickRPress,
+    kHwStickRVert,
+    kHwMenu,
+    kHwView,
+    kHwGestureSwing,
+    kHwGestureWrist,
+    kHwGestureSpread,
+    kHwGestureHandAim,
+    kHwGestureLook,
+    kHwCount
+};
+
 struct VRIconSpec {
     VRIconKind kind;
+    VRHardwareInput hw;
+    char handTag;
     const wchar_t* labelLarge;
     const wchar_t* labelSmall;
 };
 
 namespace vrprompt {
+
+inline char HandTagForHardwareInput(VRHardwareInput hw, VRControllerType ctrl)
+{
+    if (ctrl == kCtrlIndex) {
+        if (hw == kHwBtnA || hw == kHwBtnB) return 'R';
+        if (hw == kHwBtnX || hw == kHwBtnY) return 'L';
+    } else if (ctrl == kCtrlWMR) {
+        if (hw == kHwBtnA) return 'R';
+        if (hw == kHwBtnX) return 'L';
+    }
+    return 0;
+}
+
+inline KenneyGlyphId GlyphForHardwareInput(VRHardwareInput hw, VRControllerType ctrl)
+{
+    switch (hw) {
+    case kHwGestureSwing:   return kKgGestureSwing;
+    case kHwGestureSpread:  return kKgGestureSpread;
+    case kHwGestureWrist:   return kKgGestureWrist;
+    case kHwGestureHandAim: return kKgGestureHandAim;
+    case kHwGestureLook:    return kKgGestureLook;
+    default: break;
+    }
+    switch (ctrl) {
+    case kCtrlIndex:
+        switch (hw) {
+        case kHwBtnA:        return kKgIndexA;
+        case kHwBtnB:        return kKgIndexB;
+        case kHwBtnX:        return kKgIndexA; // left hand A on Index
+        case kHwBtnY:        return kKgIndexB; // left hand B on Index
+        case kHwGripL:       return kKgFrameGripL;
+        case kHwGripR:       return kKgFrameGripR;
+        case kHwTrigL:       return kKgIndexTrigL;
+        case kHwTrigR:       return kKgIndexTrigR;
+        case kHwStickL:      return kKgIndexStickL;
+        case kHwStickLPress: return kKgIndexStickLPress;
+        case kHwStickR:      return kKgIndexStickR;
+        case kHwStickRPress: return kKgIndexStickRPress;
+        case kHwStickRVert:  return kKgIndexStickRVert;
+        case kHwMenu:        return kKgIndexTrackPress;
+        case kHwView:        return kKgIndexTrack;
+        default:             return kKgNone;
+        }
+    case kCtrlPSVR2:
+        switch (hw) {
+        case kHwBtnA:        return kKgPsCross;
+        case kHwBtnB:        return kKgPsCircle;
+        case kHwBtnX:        return kKgPsSquare;
+        case kHwBtnY:        return kKgPsTriangle;
+        case kHwGripL:       return kKgPsL1;
+        case kHwGripR:       return kKgPsR1;
+        case kHwTrigL:       return kKgPsL2;
+        case kHwTrigR:       return kKgPsR2;
+        case kHwStickL:      return kKgPsStickL;
+        case kHwStickLPress: return kKgPsStickLPress;
+        case kHwStickR:      return kKgPsStickR;
+        case kHwStickRPress: return kKgPsStickRPress;
+        case kHwStickRVert:  return kKgPsStickRVert;
+        case kHwMenu:        return kKgPsOptions;
+        case kHwView:        return kKgPsCreate;
+        default:             return kKgNone;
+        }
+    case kCtrlPico:
+        switch (hw) {
+        case kHwBtnA:        return kKgFrameA;
+        case kHwBtnB:        return kKgFrameB;
+        case kHwBtnX:        return kKgFrameX;
+        case kHwBtnY:        return kKgFrameY;
+        case kHwGripL:       return kKgFrameGripL;
+        case kHwGripR:       return kKgFrameGripR;
+        case kHwTrigL:       return kKgFrameTrigL;
+        case kHwTrigR:       return kKgFrameTrigR;
+        case kHwStickL:      return kKgFrameStickL;
+        case kHwStickLPress: return kKgFrameStickLPress;
+        case kHwStickR:      return kKgFrameStickR;
+        case kHwStickRPress: return kKgFrameStickRPress;
+        case kHwStickRVert:  return kKgFrameStickRVert;
+        case kHwMenu:        return kKgFrameMenu;
+        case kHwView:        return kKgFrameView;
+        default:             return kKgNone;
+        }
+    case kCtrlWMR:
+        switch (hw) {
+        case kHwBtnA:        return kKgIndexTrackPress; // right trackpad click
+        case kHwBtnB:        return kKgFrameMenu;       // right menu
+        case kHwBtnX:        return kKgIndexTrackPress; // left trackpad click
+        case kHwBtnY:        return kKgFrameStickLPress;
+        case kHwGripL:       return kKgFrameGripL;
+        case kHwGripR:       return kKgFrameGripR;
+        case kHwTrigL:       return kKgFrameTrigL;
+        case kHwTrigR:       return kKgFrameTrigR;
+        case kHwStickL:      return kKgFrameStickL;
+        case kHwStickLPress: return kKgFrameStickLPress;
+        case kHwStickR:      return kKgFrameStickR;
+        case kHwStickRPress: return kKgFrameStickRPress;
+        case kHwStickRVert:  return kKgFrameStickRVert;
+        case kHwMenu:        return kKgFrameMenu;
+        case kHwView:        return kKgFrameView;
+        default:             return kKgNone;
+        }
+    case kCtrlQuest:
+    default:
+        switch (hw) {
+        case kHwBtnA:        return kKgQuestA;
+        case kHwBtnB:        return kKgQuestB;
+        case kHwBtnX:        return kKgQuestX;
+        case kHwBtnY:        return kKgQuestY;
+        case kHwGripL:       return kKgQuestGripL;
+        case kHwGripR:       return kKgQuestGripR;
+        case kHwTrigL:       return kKgQuestTrigL;
+        case kHwTrigR:       return kKgQuestTrigR;
+        case kHwStickL:      return kKgQuestStickL;
+        case kHwStickLPress: return kKgQuestStickLPress;
+        case kHwStickR:      return kKgQuestStickR;
+        case kHwStickRPress: return kKgQuestStickRPress;
+        case kHwStickRVert:  return kKgQuestStickRVert;
+        case kHwMenu:        return kKgQuestMenu;
+        case kHwView:        return kKgQuestMenu;
+        default:             return kKgNone;
+        }
+    }
+}
+
+inline VRHardwareInput HardwareInputForIconKind(VRIconKind kind, bool gripUse, bool gripAbilities)
+{
+    switch (kind) {
+    case kVRIcoButtonA:      return kHwBtnA;
+    case kVRIcoBeltGrenade:  return gripAbilities ? kHwBtnB : kHwBtnY;
+    case kVRIcoGripX:        return gripUse ? kHwGripR : kHwBtnX;
+    case kVRIcoWeaponArc:    return gripAbilities ? kHwBtnY : kHwBtnB;
+    case kVRIcoAbilityLB:    return gripAbilities ? kHwGripL : kHwStickRPress;
+    case kVRIcoAbilityRB:    return gripAbilities ? kHwGripR : kHwBtnB;
+    case kVRIcoDashSprint:   return gripAbilities ? kHwGripR : kHwBtnB;
+    case kVRIcoAimScopeLT:   return kHwTrigL;
+    case kVRIcoBoostSteerLT: return kHwTrigL;
+    case kVRIcoTriggerFireRT:return kHwTrigR;
+    case kVRIcoChestTransform:return kHwStickLPress;
+    case kVRIcoSwing:        return kHwGestureSwing;
+    case kVRIcoStickMove:    return kHwStickL;
+    case kVRIcoStickTurn:    return kHwStickR;
+    case kVRIcoStickCrouch:  return kHwBtnY;
+    case kVRIcoWristWatch:   return kHwGestureWrist;
+    case kVRIcoMenuStart:    return kHwMenu;
+    case kVRIcoMenuBack:     return kHwView;
+    case kVRIcoTurretSteer:  return kHwGestureHandAim;
+    case kVRIcoTurretSteerL:
+    case kVRIcoTurretSteerR: return kHwGripL;
+    default:                 return kHwNone;
+    }
+}
+
+inline const wchar_t* BtnNameW(VRHardwareInput hw, VRControllerType ctrl, bool ru)
+{
+    if (ctrl == kCtrlPSVR2) {
+        switch (hw) {
+        case kHwBtnA:        return L"\x00D7"; // ×
+        case kHwBtnB:        return L"\x25CB"; // ○
+        case kHwBtnX:        return L"\x25A1"; // □
+        case kHwBtnY:        return L"\x25B3"; // △
+        case kHwGripL:       return L"L1";
+        case kHwGripR:       return L"R1";
+        case kHwTrigL:       return L"L2";
+        case kHwTrigR:       return L"R2";
+        case kHwStickL:      return ru ? L"L-\x0441\x0442\x0438\x043A" : L"L Stick";
+        case kHwStickLPress: return L"L3";
+        case kHwStickR:      return ru ? L"R-\x0441\x0442\x0438\x043A" : L"R Stick";
+        case kHwStickRPress: return L"R3";
+        case kHwMenu:        return L"Options";
+        case kHwView:        return L"Create";
+        default:             return L"";
+        }
+    }
+    if (ctrl == kCtrlIndex) {
+        switch (hw) {
+        case kHwBtnA:        return L"R-A";
+        case kHwBtnB:        return L"R-B";
+        case kHwBtnX:        return L"L-A";
+        case kHwBtnY:        return L"L-B";
+        case kHwGripL:       return ru ? L"L-\x0445\x0432\x0430\x0442" : L"L Grip";
+        case kHwGripR:       return ru ? L"R-\x0445\x0432\x0430\x0442" : L"R Grip";
+        case kHwTrigL:       return ru ? L"L-\x043A\x0443\x0440\x043E\x043A" : L"LT";
+        case kHwTrigR:       return ru ? L"R-\x043A\x0443\x0440\x043E\x043A" : L"RT";
+        case kHwStickL:      return ru ? L"L-\x0441\x0442\x0438\x043A" : L"L Stick";
+        case kHwStickLPress: return L"L3";
+        case kHwStickR:      return ru ? L"R-\x0441\x0442\x0438\x043A" : L"R Stick";
+        case kHwStickRPress: return L"R3";
+        case kHwMenu:        return L"L-Pad";
+        case kHwView:        return L"L-Pad";
+        default:             return L"";
+        }
+    }
+    if (ctrl == kCtrlWMR) {
+        switch (hw) {
+        case kHwBtnA:        return L"R-Pad";
+        case kHwBtnB:        return L"R-Menu";
+        case kHwBtnX:        return L"L-Pad";
+        case kHwBtnY:        return L"L3";
+        case kHwGripL:       return ru ? L"L-\x0445\x0432\x0430\x0442" : L"L Grip";
+        case kHwGripR:       return ru ? L"R-\x0445\x0432\x0442" : L"R Grip";
+        case kHwTrigL:       return ru ? L"L-\x043A\x0443\x0440\x043E\x043A" : L"LT";
+        case kHwTrigR:       return ru ? L"R-\x043A\x0443\x0440\x043E\x043A" : L"RT";
+        case kHwStickL:      return ru ? L"L-\x0441\x0442\x0438\x043A" : L"L Stick";
+        case kHwStickLPress: return L"L3";
+        case kHwStickR:      return ru ? L"R-\x0441\x0442\x0438\x043A" : L"R Stick";
+        case kHwStickRPress: return L"R3";
+        case kHwMenu:        return L"L-Menu";
+        case kHwView:        return L"L-Menu";
+        default:             return L"";
+        }
+    }
+    // Quest / Pico default
+    switch (hw) {
+    case kHwBtnA:        return L"A";
+    case kHwBtnB:        return L"B";
+    case kHwBtnX:        return L"X";
+    case kHwBtnY:        return L"Y";
+    case kHwGripL:       return ru ? L"L-\x0445\x0432\x0430\x0442" : L"L Grip";
+    case kHwGripR:       return ru ? L"R-\x0445\x0432\x0430\x0442" : L"R Grip";
+    case kHwTrigL:       return ru ? L"L-\x043A\x0443\x0440\x043E\x043A" : L"L Trigger";
+    case kHwTrigR:       return ru ? L"R-\x043A\x0443\x0440\x043E\x043A" : L"R Trigger";
+    case kHwStickL:      return ru ? L"L-\x0441\x0442\x0438\x043A" : L"L Stick";
+    case kHwStickLPress: return L"L3";
+    case kHwStickR:      return ru ? L"R-\x0441\x0442\x0438\x043A" : L"R Stick";
+    case kHwStickRPress: return L"R3";
+    case kHwMenu:        return ru ? L"\x041C\x0435\x043D\x044E" : L"Menu";
+    case kHwView:        return ru ? L"\x041E\x0431\x0437\x043E\x0440" : L"View";
+    default:             return L"";
+    }
+}
 
 inline VRIconProfile ActiveVRIconProfile()
 {
@@ -57,69 +314,73 @@ inline VRIconProfile ActiveVRIconProfile()
 }
 
 // Accurate TWFC-VR hardware button specs for UI_GFxGamepadButtons_p.* replacement
-inline VRIconSpec SpecForSlot(VRBtnSlot slot, VRIconProfile prof, bool gripUse, bool gripAbilities, bool en)
+inline VRIconSpec SpecForSlot(VRBtnSlot slot, VRIconProfile prof, bool gripUse, bool gripAbilities, bool en,
+                              VRControllerType ctrl = kCtrlQuest)
 {
     auto L = [&](const wchar_t* ru, const wchar_t* eng) { return en ? eng : ru; };
+    auto mk = [&](VRIconKind k, VRHardwareInput hw, const wchar_t* lg, const wchar_t* sm) -> VRIconSpec {
+        return { k, hw, HandTagForHardwareInput(hw, ctrl), lg, sm };
+    };
     switch (slot) {
     case kSlotA:
         if (prof == kProfJet)
-            return { kVRIcoButtonA, L(L"\x0412\x0412\x0415\x0420\x0425 A", L"UP A"), L"A" };
-        return { kVRIcoButtonA, L(L"\x041F\x0420\x042B\x0416. A", L"JUMP A"), L"A" };
+            return mk(kVRIcoButtonA, kHwBtnA, L(L"\x0412\x0412\x0415\x0420\x0425 A", L"UP A"), L"A");
+        return mk(kVRIcoButtonA, kHwBtnA, L(L"\x041F\x0420\x042B\x0416. A", L"JUMP A"), L"A");
     case kSlotB:
         if (prof == kProfJet)
-            return { kVRIcoStickCrouch, L(L"\x0412\x041D\x0418\x0417 Y", L"DOWN Y"), L"Y" };
+            return mk(kVRIcoStickCrouch, kHwBtnY, L(L"\x0412\x041D\x0418\x0417 Y", L"DOWN Y"), L"Y");
         if (gripAbilities)
-            return { kVRIcoBeltGrenade, L(L"\x0413\x0420\x0410\x041D. B", L"GREN B"), L"B" };
-        return { kVRIcoBeltGrenade, L(L"\x0413\x0420\x0410\x041D. Y", L"GREN Y"), L"Y" };
+            return mk(kVRIcoBeltGrenade, kHwBtnB, L(L"\x0413\x0420\x0410\x041D. B", L"GREN B"), L"B");
+        return mk(kVRIcoBeltGrenade, kHwBtnY, L(L"\x0413\x0420\x0410\x041D. Y", L"GREN Y"), L"Y");
     case kSlotX:
         if (gripUse)
-            return { kVRIcoGripX, L(L"\x0425\x0412\x0410\x0422 / X", L"GRIP / X"), L"X" };
-        return { kVRIcoGripX, L(L"\x041A\x041D\x041E\x041F\x041A\x0410 X", L"HOLD X"), L"X" };
+            return mk(kVRIcoGripX, kHwGripR, L(L"\x0425\x0412\x0410\x0422 / X", L"GRIP / X"), L"X");
+        return mk(kVRIcoGripX, kHwBtnX, L(L"\x041A\x041D\x041E\x041F\x041A\x0410 X", L"HOLD X"), L"X");
     case kSlotY:
         if (gripAbilities)
-            return { kVRIcoWeaponArc, L(L"\x041E\x0420\x0423\x0416. Y", L"WEAP Y"), L"Y" };
+            return mk(kVRIcoWeaponArc, kHwBtnY, L(L"\x041E\x0420\x0423\x0416. Y", L"WEAP Y"), L"Y");
         if (prof == kProfVehicle || prof == kProfJet)
-            return { kVRIcoWeaponArc, L(L"\x0421\x0422\x0418\x041A R", L"STICK R"), L"R" };
-        return { kVRIcoWeaponArc, L(L"\x0414\x0423\x0413\x0410 B", L"ARC B"), L"B" };
+            return mk(kVRIcoWeaponArc, kHwStickR, L(L"\x0421\x0422\x0418\x041A R", L"STICK R"), L"R");
+        return mk(kVRIcoWeaponArc, kHwBtnB, L(L"\x0414\x0423\x0413\x0410 B", L"ARC B"), L"B");
     case kSlotLB:
         if (prof == kProfTurret)
-            return { kVRIcoTurretSteerL, L(L"\x041B\x0415\x0412\x041E L", L"LEFT L"), L"L" };
+            return mk(kVRIcoTurretSteerL, kHwStickL, L(L"\x041B\x0415\x0412\x041E L", L"LEFT L"), L"L");
         if (gripAbilities)
-            return { kVRIcoAbilityLB, L(L"\x0425\x0412\x0410\x0422 L", L"GRIP L"), L"LG" };
-        return { kVRIcoAbilityLB, L(L"\x0410\x0411\x0418\x041B. R3", L"ABIL R3"), L"R3" };
+            return mk(kVRIcoAbilityLB, kHwGripL, L(L"\x0425\x0412\x0410\x0422 L", L"GRIP L"), L"LG");
+        return mk(kVRIcoAbilityLB, kHwStickRPress, L(L"\x0410\x0411\x0418\x041B. R3", L"ABIL R3"), L"R3");
     case kSlotRB:
         if (prof == kProfTurret)
-            return { kVRIcoTurretSteerR, L(L"\x041F\x0420\x0410\x0412\x041E L", L"RIGHT L"), L"L" };
+            return mk(kVRIcoTurretSteerR, kHwStickL, L(L"\x041F\x0420\x0410\x0412\x041E L", L"RIGHT L"), L"L");
         if (gripAbilities)
-            return { kVRIcoAbilityRB, L(L"\x0425\x0412\x0410\x0422 R", L"GRIP R"), L"RG" };
+            return mk(kVRIcoAbilityRB, kHwGripR, L(L"\x0425\x0412\x0410\x0422 R", L"GRIP R"), L"RG");
         if (prof == kProfVehicle || prof == kProfJet)
-            return { kVRIcoDashSprint, L(L"\x0422\x0423\x0420\x0411\x041E B", L"TURBO B"), L"B" };
-        return { kVRIcoAbilityRB, L(L"\x0423\x041C\x0415\x041D\x0418\x0415 B", L"ABIL B"), L"B" };
+            return mk(kVRIcoDashSprint, kHwBtnB, L(L"\x0422\x0423\x0420\x0411\x041E B", L"TURBO B"), L"B");
+        return mk(kVRIcoAbilityRB, kHwBtnB, L(L"\x0423\x041C\x0415\x041D\x0418\x0415 B", L"ABIL B"), L"B");
     case kSlotLT:
         if (prof == kProfVehicle || prof == kProfJet)
-            return { kVRIcoBoostSteerLT, L(L"\x0411\x0423\x0421\x0422 LT", L"BOOST LT"), L"LT" };
-        return { kVRIcoAimScopeLT, L(L"\x041F\x0420\x0418\x0426\x0415\x041B", L"AIM LT"), L"LT" };
+            return mk(kVRIcoBoostSteerLT, kHwTrigL, L(L"\x0411\x0423\x0421\x0422 LT", L"BOOST LT"), L"LT");
+        return mk(kVRIcoAimScopeLT, kHwTrigL, L(L"\x041F\x0420\x0418\x0426\x0415\x041B", L"AIM LT"), L"LT");
     case kSlotRT:
-        return { kVRIcoTriggerFireRT, L(L"\x041E\x0413\x041E\x041D\x042C RT", L"FIRE RT"), L"RT" };
+        return mk(kVRIcoTriggerFireRT, kHwTrigR, L(L"\x041E\x0413\x041E\x041D\x042C RT", L"FIRE RT"), L"RT");
     case kSlotL3:
-        return { kVRIcoChestTransform, L(L"\x0422\x0420\x0410\x041D\x0421\x0424.", L"TRANSF"), L"L3" };
+        return mk(kVRIcoChestTransform, kHwStickLPress, L(L"\x0422\x0420\x0410\x041D\x0421\x0424.", L"TRANSF"), L"L3");
     case kSlotR3:
-        return { kVRIcoSwing, L(L"\x0412\x0417\x041C\x0410\x0425", L"SWING"), nullptr };
+        return mk(kVRIcoSwing, kHwGestureSwing, L(L"\x0412\x0417\x041C\x0410\x0425", L"SWING"), nullptr);
     case kSlotLS:
-        return { kVRIcoStickMove, L(L"\x0425\x041E\x0414\x042C\x0411\x0410", L"MOVE"), L"L" };
+        return mk(kVRIcoStickMove, kHwStickL, L(L"\x0425\x041E\x0414\x042C\x0411\x0410", L"MOVE"), L"L");
     case kSlotRS:
-        return { kVRIcoStickTurn, L(L"\x041F\x041E\x0412\x041E\x0420.", L"TURN"), L"R" };
+        return mk(kVRIcoStickTurn, kHwStickR, L(L"\x041F\x041E\x0412\x041E\x0420.", L"TURN"), L"R");
     case kSlotDLeft:
     case kSlotDRight:
     case kSlotDUp:
     case kSlotDDown:
-        return { kVRIcoWristWatch, L(L"\x0417\x0410\x041F\x042F\x0421\x0422\x042C\x0415", L"WRIST"), L"Y" };
+        return mk(kVRIcoWristWatch, kHwBtnY, L(L"\x0417\x0410\x041F\x042F\x0421\x0422\x042C\x0415", L"WRIST"), L"Y");
     case kSlotStart:
-        return { kVRIcoMenuStart, L(L"\x041C\x0415\x041D\x042E", L"MENU"), nullptr };
+        return mk(kVRIcoMenuStart, kHwMenu, L(L"\x041C\x0415\x041D\x042E", L"MENU"), nullptr);
     case kSlotBack:
-        return { kVRIcoMenuBack, L(L"\x041E\x0411\x0417\x041E\x0420", L"VIEW"), nullptr };
+        return mk(kVRIcoMenuBack, kHwView, L(L"\x041E\x0411\x0417\x041E\x0420", L"VIEW"), nullptr);
     default:
-        return { kVRIcoButtonA, L"VR", L"VR" };
+        return mk(kVRIcoButtonA, kHwBtnA, L"VR", L"VR");
     }
 }
 
@@ -272,63 +533,76 @@ inline VRBtnSlot SlotForTexturePath(const char* path)
 inline const wchar_t* LabelForSlotToken(VRBtnSlot slot, bool ru, bool gripUse, bool gripAbilities,
                                         bool vehicle, bool jet, bool turret, bool transformGesture, VRIconKind& outIcon)
 {
+    const VRControllerType ctrl = VRActiveController();
     switch (slot) {
     case kSlotA:
         outIcon = kVRIcoButtonA;
-        if (jet) return ru ? L"A (\x0412\x0432\x0435\x0440\x0445)" : L"A (Ascend)";
-        return L"A";
+        if (jet) return (ctrl == kCtrlPSVR2) ? (ru ? L"\x00D7 (\x0412\x0432\x0435\x0440\x0445)" : L"\x00D7 (Ascend)")
+                                             : (ru ? L"A (\x0412\x0432\x0435\x0440\x0445)" : L"A (Ascend)");
+        return BtnNameW(kHwBtnA, ctrl, ru);
     case kSlotB:
         outIcon = kVRIcoBeltGrenade;
-        if (jet) return ru ? L"Y / R-\x0441\x0442\x0438\x043A \x2193" : L"Y / R-Stick \x2193";
+        if (jet) return (ctrl == kCtrlPSVR2) ? (ru ? L"\x25B3 / R-\x0441\x0442\x0438\x043A \x2193" : L"\x25B3 / R-Stick \x2193")
+                                             : (ru ? L"Y / R-\x0441\x0442\x0438\x043A \x2193" : L"Y / R-Stick \x2193");
+        if (ctrl == kCtrlPSVR2)
+            return gripAbilities ? (ru ? L"\x25CB / \x0417\x0430\x043F\x044F\x0441\x0442\x044C\x0435" : L"\x25CB / Wrist")
+                                 : (ru ? L"\x25B3 / \x0417\x0430\x043F\x044F\x0441\x0442\x044C\x0435" : L"\x25B3 / Wrist");
         return gripAbilities ? (ru ? L"B / \x0417\x0430\x043F\x044F\x0441\x0442\x044C\x0435" : L"B / Wrist")
                              : (ru ? L"Y / \x0417\x0430\x043F\x044F\x0441\x0442\x044C\x0435" : L"Y / Wrist");
     case kSlotX:
         outIcon = turret ? kVRIcoTurretSteer : kVRIcoGripX;
-        return gripUse ? (ru ? L"\x0425\x0432\x0430\x0442 / X" : L"Grip / X") : L"X";
+        if (ctrl == kCtrlPSVR2)
+            return gripUse ? (ru ? L"R1 / \x25A1" : L"R1 / \x25A1") : L"\x25A1";
+        return gripUse ? (ru ? L"\x0425\x0432\x0430\x0442 / X" : L"Grip / X") : BtnNameW(kHwBtnX, ctrl, ru);
     case kSlotY:
         outIcon = kVRIcoWeaponArc;
-        if (gripAbilities) return L"Y";
+        if (gripAbilities) return BtnNameW(kHwBtnY, ctrl, ru);
         if (vehicle || jet) return ru ? L"R-\x0441\x0442\x0438\x043A \x2191/\x2193" : L"R-Stick \x2191/\x2193";
+        if (ctrl == kCtrlPSVR2) return ru ? L"\x0423\x0434\x0435\x0440\x0436. \x25CB" : L"Hold \x25CB";
         return ru ? L"\x0423\x0434\x0435\x0440\x0436. B" : L"Hold B";
     case kSlotLB:
         outIcon = kVRIcoAbilityLB;
-        if (gripAbilities) return ru ? L"L-\x0445\x0432\x0430\x0442" : L"L Grip";
+        if (gripAbilities) return BtnNameW(kHwGripL, ctrl, ru);
         return ru ? L"R3 (\x043A\x043B\x0438\x043A R-\x0441\x0442\x0438\x043A\x0430)" : L"Hold R3";
     case kSlotRB:
         outIcon = kVRIcoAbilityRB;
-        if (gripAbilities) return ru ? L"R-\x0445\x0432\x0430\x0442" : L"R Grip";
+        if (gripAbilities) return BtnNameW(kHwGripR, ctrl, ru);
+        if (ctrl == kCtrlPSVR2) return ru ? L"\x041D\x0430\x0436\x043C\x0438\x0442\x0435 \x25CB" : L"Tap \x25CB";
         return ru ? L"\x041D\x0430\x0436\x043C\x0438\x0442\x0435 B" : L"Tap B";
     case kSlotLT:
         outIcon = (vehicle || jet) ? kVRIcoBoostSteerLT : kVRIcoAimScopeLT;
+        if (ctrl == kCtrlPSVR2)
+            return (vehicle || jet) ? (ru ? L"L2 (\x0423\x0441\x043A\x043E\x0440\x0435\x043D\x0438\x0435)" : L"L2 (Boost)") : L"L2";
         if (vehicle || jet) return ru ? L"L-\x043A\x0443\x0440\x043E\x043A (\x0423\x0441\x043A\x043E\x0440\x0435\x043D\x0438\x0435)" : L"L Trigger (Boost)";
         return ru ? L"L-\x043A\x0443\x0440\x043E\x043A" : L"L Trigger";
     case kSlotRT:
         outIcon = kVRIcoTriggerFireRT;
-        return ru ? L"R-\x043A\x0443\x0440\x043E\x043A" : L"R Trigger";
+        return BtnNameW(kHwTrigR, ctrl, ru);
     case kSlotL3:
         outIcon = kVRIcoChestTransform;
         if (transformGesture)
             return ru ? L"L-\x0441\x0442\x0438\x043A / \x0440\x0430\x0437\x0432\x0435\x0441\x0442\x0438 \x0440\x0443\x043A\x0438"
                       : L"L Stick / Spread Hands";
-        return ru ? L"L-\x0441\x0442\x0438\x043A" : L"L Stick";
+        return BtnNameW(kHwStickLPress, ctrl, ru);
     case kSlotR3:
         outIcon = kVRIcoSwing;
         return ru ? L"\x0412\x0437\x043C\x0430\x0445" : L"Swing";
     case kSlotLS:
         outIcon = kVRIcoStickMove;
-        return ru ? L"L-\x0441\x0442\x0438\x043A" : L"L Stick";
+        return BtnNameW(kHwStickL, ctrl, ru);
     case kSlotRS:
         outIcon = kVRIcoStickTurn;
         return ru ? L"R-\x0441\x0442\x0438\x043A / \x0413\x043E\x043B\x043E\x0432\x0430" : L"R Stick / Head";
     case kSlotDLeft: case kSlotDRight: case kSlotDUp: case kSlotDDown:
         outIcon = kVRIcoWristWatch;
-        return ru ? L"Y / \x0417\x0430\x043F\x044F\x0441\x0442\x044C\x0435" : L"Y / Wrist";
+        return (ctrl == kCtrlPSVR2) ? (ru ? L"\x25B3 / \x0417\x0430\x043F\x044F\x0441\x0442\x044C\x0435" : L"\x25B3 / Wrist")
+                                    : (ru ? L"Y / \x0417\x0430\x043F\x044F\x0441\x0442\x044C\x0435" : L"Y / Wrist");
     case kSlotStart:
         outIcon = kVRIcoMenuStart;
-        return ru ? L"\x041C\x0435\x043D\x044E" : L"Menu";
+        return BtnNameW(kHwMenu, ctrl, ru);
     case kSlotBack:
         outIcon = kVRIcoMenuBack;
-        return ru ? L"\x041E\x0431\x0437\x043E\x0440" : L"View";
+        return BtnNameW(kHwView, ctrl, ru);
     default:
         return nullptr;
     }

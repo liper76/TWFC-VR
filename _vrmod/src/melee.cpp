@@ -5,6 +5,7 @@
 // - Supports both held melee weapons (axe/mace/sword) and fast bare-hand strikes, plus destructible props.
 // - Per-target 260 ms hit cooldown prevents multi-frame damage spam from a single swing.
 #include "common.h"
+#include "bossmode.h"
 #include <math.h>
 #include <string.h>
 
@@ -117,10 +118,13 @@ float PointToAABB(const float p[3], const float o[3], const float e[3], float cl
     return sqrtf(d2);
 }
 
+constexpr DWORD kVanillaMeleeCooldownMs = 950;
+DWORD g_lastMeleeHitAt;
+
 bool OnCooldown(uintptr_t actor, DWORD now)
 {
     for (int i = 0; i < 16; ++i)
-        if (g_hitCd[i].actor == actor && now - g_hitCd[i].at < 260) return true;
+        if (g_hitCd[i].actor == actor && now - g_hitCd[i].at < kVanillaMeleeCooldownMs) return true;
     return false;
 }
 
@@ -372,8 +376,12 @@ bool ApplyPhysicalMeleeHit(void* player, uint8_t* target, const float hitPos[3],
             if (dl > 1.0f) { dir[0] = dx / dl; dir[1] = dy / dl; } else { dir[0] = 1.0f; dir[1] = 0.0f; }
         } else { dir[0] = 1.0f; dir[1] = 0.0f; }
     }
-    const float kMom = 75000.0f;
-    float mom[3] = { dir[0] * kMom, dir[1] * kMom, kMom };
+    const bool isPlayerTarget = (EnginePawnPlayerNameHash((uintptr_t)target) != 0);
+    float bossDmg = 0.0f, bossKb = 0.0f;
+    float kbScale = BossModeWantMeleeBoost(bossDmg, bossKb) ? 2.2f : 1.0f;
+    const float kMomH = (isPlayerTarget ? 16000.0f : 45000.0f) * kbScale;
+    const float kMomZ = (isPlayerTarget ? 5000.0f  : 25000.0f) * kbScale;
+    float mom[3] = { dir[0] * kMomH, dir[1] * kMomH, kMomZ };
     uintptr_t hcomp = TargetHitComponent((uintptr_t)target, true);
     uintptr_t dtCls = MeleeDamageTypeClass();
 
@@ -417,8 +425,9 @@ bool MeleeContact(int hand, bool swinging, DWORD now)
     void* player = IKPawn();
     float pos[3], fwd[3], rel[3];
     if (!player || !IKHandWorld(hand, pos, fwd, rel)) { g_prevValid[hand] = false; return false; }
+    const bool isBoss = BossModeLocalIsBoss();
     const float ws = fmaxf(g_cfg.worldScale, 50.0f);
-    const float reach = 0.65f * ws;
+    const float reach = g_cfg.meleeReach * (isBoss ? 1.9f : 1.0f) * ws;
     float head[3] = { pos[0] + fwd[0] * reach, pos[1] + fwd[1] * reach, pos[2] + fwd[2] * reach };
     float prev[3] = { head[0], head[1], head[2] };
     if (g_prevValid[hand]) memcpy(prev, g_prevHead[hand], sizeof(prev));
@@ -451,29 +460,25 @@ bool MeleeContact(int hand, bool swinging, DWORD now)
         } __except (EXCEPTION_EXECUTE_HANDLER) { Log("melee debug: move failed"); }
     }
 
-    if (!swinging || (now - g_handHitAt[hand] < 320)) return false;
+    if (!swinging || (g_lastMeleeHitAt && now - g_lastMeleeHitAt < kVanillaMeleeCooldownMs)) return false;
     if (now - g_listAt > 500) { ListPawns(player); g_listAt = now; }
+    if (g_cfg.logFps) {
+        static DWORD s_mcLogAt = 0;
+        if (now - s_mcLogAt >= 200u) {
+            s_mcLogAt = now;
+            Log("melee: contact check h=%d pos=(%.0f %.0f %.0f) head=(%.0f %.0f %.0f) pawns=%d",
+                hand, pos[0], pos[1], pos[2], head[0], head[1], head[2], g_pawnCount);
+        }
+    }
 
     float swingDir[3] = { head[0] - prev[0], head[1] - prev[1], head[2] - prev[2] };
     float swingLen = sqrtf(swingDir[0] * swingDir[0] + swingDir[1] * swingDir[1] + swingDir[2] * swingDir[2]);
     if (swingLen > 1e-3f) { swingDir[0] /= swingLen; swingDir[1] /= swingLen; swingDir[2] /= swingLen; }
     else { swingDir[0] = fwd[0]; swingDir[1] = fwd[1]; swingDir[2] = fwd[2]; }
 
-    // Extended forward melee strike direction combining swing velocity, hand forward, and head gaze
-    float gazePos[3] = {}, gazeFwd[3] = {};
-    float atkDir[2] = { swingDir[0] + fwd[0] * 0.55f, swingDir[1] + fwd[1] * 0.55f };
-    if (CameraHeadGaze(gazePos, gazeFwd)) {
-        atkDir[0] += gazeFwd[0] * 0.75f;
-        atkDir[1] += gazeFwd[1] * 0.75f;
-    }
-    float atkL = hypotf(atkDir[0], atkDir[1]);
-    if (atkL > 1e-3f) { atkDir[0] /= atkL; atkDir[1] /= atkL; }
-    else { atkDir[0] = 1.0f; atkDir[1] = 0.0f; }
-
     const int kSteps = 8;
-    const float radius = fmaxf(g_cfg.meleeHitRadius * 1.85f, 0.70f * ws);
-    const float halfHeight = fmaxf(radius * 2.0f, 1.15f * ws);
-    const float strikeRange = fmaxf(2.15f * ws, 420.0f);
+    const float radius = g_cfg.meleeHitRadius * (isBoss ? 1.6f : 1.0f);
+    const float halfHeight = radius * 2.0f;
     uint8_t* bestEnemy = nullptr;
     float bestDist2 = 1e30f;
     float bestHitPt[3] = {};
@@ -484,27 +489,16 @@ bool MeleeContact(int hand, bool swinging, DWORD now)
         float health = 0;
         if (!EngineReadPawnHealth((uintptr_t)a, health) || health <= 0 || !ReadActorLocation(a, at)) continue;
 
-        bool nearHand = Touches(pos, at, radius + reach, halfHeight);
-        float hitPt[3] = { at.x, at.y, at.z };
-        bool hit = nearHand;
-        if (!hit) {
-            for (int s = 0; s <= kSteps; s++) {
-                float t = (float)s / kSteps, p[3], q[3];
-                for (int k = 0; k < 3; k++) { p[k] = prev[k] + (head[k] - prev[k]) * t; q[k] = pos[k] + (head[k] - pos[k]) * t; }
-                if (Touches(p, at, radius, halfHeight)) { memcpy(hitPt, p, sizeof hitPt); hit = true; break; }
-                if (Touches(q, at, radius, halfHeight)) { memcpy(hitPt, q, sizeof hitPt); hit = true; break; }
-            }
-        }
-        float dx = at.x - pos[0], dy = at.y - pos[1], dz = at.z - pos[2];
-        float hDist = hypotf(dx, dy);
-        if (!hit && hDist < strikeRange && fabsf(dz) < halfHeight) {
-            float dot = hDist > 1.0f ? (dx * atkDir[0] + dy * atkDir[1]) / hDist : 1.0f;
-            if (dot > 0.25f) {
-                hit = true;
-                hitPt[0] = at.x; hitPt[1] = at.y; hitPt[2] = at.z;
-            }
+        float hitPt[3] = {};
+        bool hit = false;
+        for (int s = 0; s <= kSteps; s++) {
+            float t = (float)s / kSteps, p[3], q[3];
+            for (int k = 0; k < 3; k++) { p[k] = prev[k] + (head[k] - prev[k]) * t; q[k] = pos[k] + (head[k] - pos[k]) * t; }
+            if (Touches(p, at, radius, halfHeight)) { memcpy(hitPt, p, sizeof hitPt); hit = true; break; }
+            if (Touches(q, at, radius, halfHeight)) { memcpy(hitPt, q, sizeof hitPt); hit = true; break; }
         }
         if (hit) {
+            float dx = at.x - pos[0], dy = at.y - pos[1], dz = at.z - pos[2];
             float d2 = dx * dx + dy * dy + dz * dz;
             if (d2 < bestDist2) {
                 bestDist2 = d2;
@@ -515,20 +509,21 @@ bool MeleeContact(int hand, bool swinging, DWORD now)
     }
     if (bestEnemy) {
         MarkCooldown((uintptr_t)bestEnemy, now);
+        g_lastMeleeHitAt = now;
         g_handHitAt[hand] = now;
         g_target = bestEnemy;
         g_targetAt = now;
-        float dmg = fminf(fmaxf(80.0f + swingLen * 0.55f, 80.0f), 140.0f);
+        float dmg = fminf(fmaxf(75.0f + swingLen * 0.25f, 75.0f), 100.0f);
+        float bossDmg = 0.0f, bossKb = 0.0f;
+        if (BossModeWantMeleeBoost(bossDmg, bossKb)) dmg = bossDmg;
         if (ApplyPhysicalMeleeHit(player, bestEnemy, bestHitPt, swingDir, dmg, hand)) {
             VRSound(kSndTake);
             return false;   // Physical hit landed cleanly
         }
         return true;        // Fallback to native scripted lunge strike (RS) so swing still connects
     }
-    // Check physical contact against nearby destructible props / crates / boxes (AABB closest-point + cone)
-    float punchTip[3] = { pos[0] + fwd[0] * (0.85f * ws), pos[1] + fwd[1] * (0.85f * ws), pos[2] + fwd[2] * (0.85f * ws) };
-    float propRad = fmaxf(radius, 0.95f * ws);
-    float coneReach = fmaxf(1.65f * ws, 320.0f);
+    // Check physical contact against nearby destructible props / crates / boxes (swept tip along hand -> head)
+    const float propRad = radius * 1.15f;
     uint8_t* bestDest = nullptr;
     float bestDestD = 1e30f;
     float bestDestPt[3] = {};
@@ -537,18 +532,11 @@ bool MeleeContact(int hand, bool swinging, DWORD now)
         if (!IsLiveObject((uintptr_t)a) || OnCooldown((uintptr_t)a, now)) continue;
         float cp1[3] = {}, cp2[3] = {};
         float d1 = ClosestDestructiblePoint((uintptr_t)a, head, cp1);
-        float d2 = ClosestDestructiblePoint((uintptr_t)a, punchTip, cp2);
+        float d2 = ClosestDestructiblePoint((uintptr_t)a, pos, cp2);
         float d = d1;
         float* chosen = cp1;
         if (d2 < d) { d = d2; chosen = cp2; }
-        bool hit = (d <= propRad);
-        if (!hit && d <= coneReach) {
-            float dx = chosen[0] - pos[0], dy = chosen[1] - pos[1], dz = chosen[2] - pos[2];
-            float hd = hypotf(dx, dy);
-            if (fabsf(dz) < halfHeight && (hd < propRad || (hd > 1.0f && (dx * atkDir[0] + dy * atkDir[1]) / hd > 0.25f)))
-                hit = true;
-        }
-        if (hit && d < bestDestD) {
+        if (d <= propRad && d < bestDestD) {
             bestDestD = d;
             bestDest = a;
             memcpy(bestDestPt, chosen, 12);
@@ -556,10 +544,11 @@ bool MeleeContact(int hand, bool swinging, DWORD now)
     }
     if (bestDest) {
         MarkCooldown((uintptr_t)bestDest, now);
+        g_lastMeleeHitAt = now;
         g_handHitAt[hand] = now;
         void* pc = GamePlayerController();
         if (!pc || EngineIsNetworkClient((uintptr_t)player)) return true;
-        float mom[3] = { swingDir[0] * 75000.0f, swingDir[1] * 75000.0f, 35000.0f };
+        float mom[3] = { swingDir[0] * 45000.0f, swingDir[1] * 45000.0f, 20000.0f };
         uintptr_t comps[8] = {};
         float cpos[8][3] = {};
         int nm = CollectDestructibleMeshComps((uintptr_t)bestDest, bestDestPt, propRad, comps, cpos);

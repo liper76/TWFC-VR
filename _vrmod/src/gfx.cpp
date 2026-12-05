@@ -870,16 +870,29 @@ void __fastcall HookDisplay(void* view, void* edx)
         g_origDisplay(view, edx);
         D3D9Flush();   // (dgVoodoo holds the last draw back until the next one: let it land in this layer)
     };
-    bool player = CameraPlayerView();
-    bool minimal = g_cfg.hudMinimal && player;
-    bool eyes = g_cfg.hudMarkersInEyes && player;
+    const bool player = CameraPlayerView();
+    const bool minimal = g_cfg.hudMinimal && player;
+    const bool eyes = g_cfg.hudMarkersInEyes && player;
+    const bool isMp = EngineIsMultiplayer((uintptr_t)CameraFirstPersonPawn()) ||
+                      EngineIsMultiplayer((uintptr_t)GamePlayerController()) || NetIsHostingServer();
+    static bool s_loggedMpHud = false;
+    static void* s_loggedMpView = nullptr;
+    if (view != s_loggedMpView || (isMp && !s_loggedMpHud)) {
+        s_loggedMpView = view;
+        s_loggedMpHud = isMp;
+        Log("gfx: HUD minimal=%d isMp=%d (hidden corner/topCenter=%d)", minimal ? 1 : 0, isMp ? 1 : 0, (minimal && !isMp) ? 1 : 0);
+    }
     if (eyes) pass(kHudEyes, { cIncap, cHud });
     std::vector<int> panelHidden = { cZoom, cIncDamage, cFeedback, cCross };
     if (eyes || minimal) panelHidden.push_back(cMarkers);
-    if (minimal)
-        for (int i : { cIncap, cBottomLeft, cBottomRight, cTopCenter, cMidLeft, cMidRight, cBottomCenter, cMidCenter2, cMidCenter3,
-                       cAmmoWarn, cLeftOfCross, cAboveCross })
+    if (minimal) {
+        for (int i : { cIncap, cMidCenter2, cMidCenter3, cAmmoWarn, cLeftOfCross, cAboveCross })
             panelHidden.push_back(i);
+        if (!isMp) {
+            for (int i : { cBottomLeft, cBottomRight, cTopCenter, cMidLeft, cMidRight, cBottomCenter })
+                panelHidden.push_back(i);
+        }
+    }
     if (minimal && !g_cfg.hudPrompts)
         for (int i : { cHint1, cHint2, cHint3 }) panelHidden.push_back(i);
     showAttached(false);
@@ -1066,6 +1079,8 @@ struct CachedVRIconTex {
     int w, h;
     VRBtnSlot slot;
     VRIconKind lastKind;
+    VRHardwareInput lastHw;
+    VRControllerType lastCtrl;
     int lastEn;
     bool patched;
     char path[128];
@@ -1080,7 +1095,8 @@ static std::atomic<bool> g_forceIconRefresh{ false };
 static int PackIconStateKey(VRIconProfile prof)
 {
     return (int)prof | ((g_cfg.gripUse ? 1 : 0) << 4) | ((g_cfg.gripAbilities ? 1 : 0) << 5) |
-           ((g_cfg.vrEnabled && g_cfg.vrControllers && g_cfg.buttonHints) ? (1 << 6) : 0);
+           ((g_cfg.vrEnabled && g_cfg.vrControllers && g_cfg.buttonHints) ? (1 << 6) : 0) |
+           ((int)VRActiveController() << 8);
 }
 
 static bool WriteCachedIcon(CachedVRIconTex& c, VRIconProfile prof, bool enableVR, bool en, bool logIt)
@@ -1092,22 +1108,30 @@ static bool WriteCachedIcon(CachedVRIconTex& c, VRIconProfile prof, bool enableV
         if (restored) {
             c.patched = false;
             c.lastKind = kVRIcoNone;
+            c.lastHw = kHwNone;
+            c.lastCtrl = kCtrlAuto;
         }
         return restored;
     }
-    const VRIconSpec sp = vrprompt::SpecForSlot(c.slot, prof, g_cfg.gripUse != 0, g_cfg.gripAbilities != 0, en);
-    if (!g_forceIconRefresh.load(std::memory_order_relaxed) && c.patched && c.lastKind == sp.kind && c.lastEn == (en ? 1 : 0))
+    const VRControllerType ctrl = VRActiveController();
+    const VRIconSpec sp = vrprompt::SpecForSlot(c.slot, prof, g_cfg.gripUse != 0, g_cfg.gripAbilities != 0, en, ctrl);
+    if (!g_forceIconRefresh.load(std::memory_order_relaxed) && c.patched &&
+        c.lastKind == sp.kind && c.lastHw == sp.hw && c.lastCtrl == ctrl && c.lastEn == (en ? 1 : 0))
         return false;
+    const KenneyGlyphId gid = vrprompt::GlyphForHardwareInput(sp.hw, ctrl);
     std::vector<uint32_t> badge;
-    if (!vricon::RenderVRIconRGBA(c.w, c.h, sp.kind, sp.labelLarge, sp.labelSmall, badge)) return false;
+    if (!vricon::RenderKenneyVRIconRGBA(c.w, c.h, gid, sp.kind, sp.handTag, badge)) return false;
     bool wrote = GameTextureWriteRGBA(c.tex, badge.data(), c.w, c.h);
     if (wrote) {
         c.patched = true;
         c.lastKind = sp.kind;
+        c.lastHw = sp.hw;
+        c.lastCtrl = ctrl;
         c.lastEn = en ? 1 : 0;
     }
     if (logIt)
-        Log("gfx: VR icon patched %s (%dx%d, kind=%d, prof=%d) -> %s", c.path, c.w, c.h, (int)sp.kind, (int)prof, wrote ? "ok" : "FAIL");
+        Log("gfx: VR icon patched %s (%dx%d, ctrl=%s, hw=%d, gid=%d, prof=%d) -> %s",
+            c.path, c.w, c.h, VRControllerTypeName(ctrl), (int)sp.hw, (int)gid, (int)prof, wrote ? "ok" : "FAIL");
     return wrote;
 }
 
@@ -1264,21 +1288,120 @@ void GfxRefreshIcons()
     g_forceIconRefresh.store(true, std::memory_order_relaxed);
 }
 
+static bool WriteIconContactSheetBmp(const char* outPath, VRControllerType ctrl, VRIconProfile prof)
+{
+    const int cols = 6, rows = 3, cell = 72, ico = 64, pad = 4;
+    const int W = cols * cell, H = rows * cell;
+    std::vector<uint8_t> bgr((size_t)W * H * 3, 0);
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t idx = ((size_t)y * W + x) * 3;
+            bool border = ((x % cell) == 0 || (y % cell) == 0);
+            bgr[idx + 0] = border ? 48 : 26;
+            bgr[idx + 1] = border ? 38 : 20;
+            bgr[idx + 2] = border ? 32 : 16;
+        }
+    }
+    for (int s = 0; s < 18; s++) {
+        VRIconSpec sp = vrprompt::SpecForSlot((VRBtnSlot)s, prof, g_cfg.gripUse != 0, g_cfg.gripAbilities != 0, g_cfg.english != 0, ctrl);
+        KenneyGlyphId gid = vrprompt::GlyphForHardwareInput(sp.hw, ctrl);
+        std::vector<uint32_t> px;
+        if (!vricon::RenderKenneyVRIconRGBA(ico, ico, gid, sp.kind, sp.handTag, px)) continue;
+        int ox = (s % cols) * cell + pad;
+        int oy = (s / cols) * cell + pad;
+        for (int y = 0; y < ico; y++) {
+            for (int x = 0; x < ico; x++) {
+                uint32_t c = px[(size_t)y * ico + x];
+                uint8_t r = (uint8_t)(c & 0xFF);
+                uint8_t g = (uint8_t)((c >> 8) & 0xFF);
+                uint8_t b = (uint8_t)((c >> 16) & 0xFF);
+                uint8_t a = (uint8_t)((c >> 24) & 0xFF);
+                if (!a) continue;
+                size_t idx = ((size_t)(oy + y) * W + (ox + x)) * 3;
+                float fa = a * (1.0f / 255.0f);
+                bgr[idx + 0] = (uint8_t)(b * fa + bgr[idx + 0] * (1.0f - fa));
+                bgr[idx + 1] = (uint8_t)(g * fa + bgr[idx + 1] * (1.0f - fa));
+                bgr[idx + 2] = (uint8_t)(r * fa + bgr[idx + 2] * (1.0f - fa));
+            }
+        }
+    }
+    FILE* f = fopen(outPath, "wb");
+    if (!f) return false;
+    const uint32_t rowStride = (W * 3 + 3) & ~3u;
+    const uint32_t imgBytes = rowStride * H;
+    BITMAPFILEHEADER bfh = {};
+    bfh.bfType = 0x4D42;
+    bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    bfh.bfSize = bfh.bfOffBits + imgBytes;
+    BITMAPINFOHEADER bih = {};
+    bih.biSize = sizeof(BITMAPINFOHEADER);
+    bih.biWidth = W;
+    bih.biHeight = -H;
+    bih.biPlanes = 1;
+    bih.biBitCount = 24;
+    bih.biCompression = BI_RGB;
+    bih.biSizeImage = imgBytes;
+    fwrite(&bfh, sizeof(bfh), 1, f);
+    fwrite(&bih, sizeof(bih), 1, f);
+    std::vector<uint8_t> rowBuf(rowStride, 0);
+    for (int y = 0; y < H; y++) {
+        memcpy(rowBuf.data(), &bgr[(size_t)y * W * 3], (size_t)W * 3);
+        fwrite(rowBuf.data(), 1, rowStride, f);
+    }
+    fclose(f);
+    return true;
+}
+
 void GfxIconsCommand(const char* arg)
 {
     while (arg && *arg == ' ') arg++;
     if (!arg || !*arg) {
-        Log("gfx: gfxicons cached=%d prof=%d buttonHints=%d en=%d", g_iconCacheN,
-            (int)vrprompt::ActiveVRIconProfile(), g_cfg.buttonHints, g_cfg.english);
+        Log("gfx: gfxicons cached=%d prof=%d ctrl=%s (detected=%s) buttonHints=%d en=%d", g_iconCacheN,
+            (int)vrprompt::ActiveVRIconProfile(), VRControllerTypeName(VRActiveController()),
+            VRControllerTypeName(VRDetectedController()), g_cfg.buttonHints, g_cfg.english);
         return;
     }
     if (!strncmp(arg, "refresh", 7)) {
         GfxRefreshIcons();
         Log("gfx: gfxicons refresh queued");
     } else if (!strncmp(arg, "list", 4)) {
+        Log("gfx: gfxicons ctrl=%s cached=%d", VRControllerTypeName(VRActiveController()), g_iconCacheN);
         for (int i = 0; i < g_iconCacheN; i++)
             Log("gfx:  [%d] %s (%dx%d slot=%d patched=%d)", i, g_iconCache[i].path,
                 g_iconCache[i].w, g_iconCache[i].h, (int)g_iconCache[i].slot, g_iconCache[i].patched ? 1 : 0);
+    } else if (!strncmp(arg, "ctrl", 4)) {
+        const char* p = arg + 4;
+        while (*p == ' ') p++;
+        int c = -1;
+        if (!_stricmp(p, "auto")) c = kCtrlAuto;
+        else if (!_stricmp(p, "quest") || !_stricmp(p, "touch")) c = kCtrlQuest;
+        else if (!_stricmp(p, "index")) c = kCtrlIndex;
+        else if (!_stricmp(p, "psvr2") || !_stricmp(p, "ps")) c = kCtrlPSVR2;
+        else if (!_stricmp(p, "pico") || !_stricmp(p, "frame")) c = kCtrlPico;
+        else if (!_stricmp(p, "wmr") || !_stricmp(p, "vive")) c = kCtrlWMR;
+        if (c >= 0) {
+            VRSetControllerOverride(c);
+            Log("gfx: gfxicons ctrl -> %s (active=%s)", p, VRControllerTypeName(VRActiveController()));
+        } else {
+            Log("gfx: gfxicons ctrl usage: auto|quest|index|psvr2|pico|wmr");
+        }
+    } else if (!strncmp(arg, "banner", 6)) {
+        const char* p = arg + 6;
+        while (*p == ' ') p++;
+        if (!_stricmp(p, "off") || !*p) {
+            VRForceControlBanner(-1);
+            Log("gfx: gfxicons banner -> normal");
+        } else {
+            int k = atoi(p);
+            VRForceControlBanner(k);
+            Log("gfx: gfxicons banner -> forced %d", k);
+        }
+    } else if (!strncmp(arg, "sheet", 5)) {
+        const char* p = arg + 5;
+        while (*p == ' ') p++;
+        std::string path = (*p) ? std::string(p) : std::string("BinariesVR\\vr_icons_sheet.bmp");
+        bool ok = WriteIconContactSheetBmp(path.c_str(), VRActiveController(), vrprompt::ActiveVRIconProfile());
+        Log("gfx: gfxicons sheet %s (%s) -> %s", path.c_str(), VRControllerTypeName(VRActiveController()), ok ? "ok" : "FAIL");
     }
 }
 

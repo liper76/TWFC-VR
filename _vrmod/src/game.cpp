@@ -1,6 +1,7 @@
 // Engine patches for the retail TWFC.exe build (PE timestamp 1274231782, base 0x10900000).
 #include "common.h"
 #include "net.h"
+#include "bossmode.h"
 #include "MinHook.h"
 #include <stdio.h>
 #include <intrin.h>
@@ -39,7 +40,8 @@ static float g_gameNear = 100.0f, g_wantNear = 100.0f;
 static void UpdateNearClip()
 {
     const float farZ = 100000.0f;
-    float n = g_cfg.nearClip > 0.0f ? g_cfg.nearClip : 100.0f;
+    float baseNear = g_cfg.nearClip > 0.0f ? g_cfg.nearClip : 100.0f;
+    float n = (IKIsDestroyer() || BossModeLocalIsBoss()) ? fmaxf(baseNear, 55.0f) : baseNear;
     g_projM22 = farZ / (farZ - n);
     g_projM32 = -n * farZ / (farZ - n);
     g_wantNear = n;
@@ -486,12 +488,65 @@ long GameFrameCount() { return g_frameCount; }
 // Everything that moves (vehicles, robots, IK arms, particles, lifts) is at the identical instant in both eyes.
 namespace addr {
     const uintptr_t kDrawViewport = 0x11698A90;       // DrawViewport(FViewport*): __stdcall, ret 4
+    const uintptr_t kAudioUpdate  = 0x1184FA20;       // UAudioDevice::Update(BOOL bGameTicking): __thiscall
     const uintptr_t kAllocateViewState = 0x11533290;  // AllocateViewState(): __cdecl -> FSceneViewStateInterface*
     const uintptr_t kGEngine = 0x12B10968;            // UGameEngine*
 }
 typedef void(__stdcall* PFN_DrawViewport)(void* viewport);
+typedef void(__thiscall* PFN_AudioUpdate)(void* audioDev, int bGameTicking);
 typedef void*(__cdecl* PFN_AllocateViewState)();
 static PFN_DrawViewport g_origDrawViewport;
+static PFN_AudioUpdate g_origAudioUpdate;
+
+// Fix Destroyer "underwater / mega-distant" audio: Destroyer's VR eyes sit ~1620 uu above the floor (often inside
+// ceiling/exterior reverb volumes and far beyond footstep attenuation radius). Lower UAudioDevice::Listeners[0].Location
+// to normal robot ear height (~320 uu above floor) while preserving VR head orientation (Up/Right/Front).
+static void __fastcall HookAudioUpdate(void* audioDev, void* /*edx*/, int bGameTicking)
+{
+    static int s_arrOff = -1, s_locOff = -1;
+    if (audioDev && g_frameView && CameraInGameplay()) {
+        __try {
+            uint8_t* ad = (uint8_t*)audioDev;
+            if (s_arrOff < 0) {
+                // Auto-detect UAudioDevice::Listeners TArray<FListener> offset (0x40..0x300)
+                for (int ao = 0x40; ao <= 0x300 && s_arrOff < 0; ao += 4) {
+                    uintptr_t dPtr = *(uintptr_t*)(ad + ao);
+                    int num = *(int*)(ad + ao + 4);
+                    int mx  = *(int*)(ad + ao + 8);
+                    if (dPtr < 0x10000 || dPtr > 0x7FFF0000 || num < 1 || num > 4 || mx < num || mx > 32) continue;
+                    uint8_t* data = (uint8_t*)dPtr;
+                    for (int lo = 0; lo <= 32; lo += 4) {
+                        const float* p = (const float*)(data + lo);
+                        if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2])) continue;
+                        float dx = p[0] - g_frameView->x, dy = p[1] - g_frameView->y, dz = p[2] - g_frameView->z;
+                        if (dx * dx + dy * dy + dz * dz < 120.0f * 120.0f) {
+                            s_arrOff = ao;
+                            s_locOff = lo;
+                            Log("game: UAudioDevice Listeners TArray=+0x%X locOff=+%d", s_arrOff, s_locOff);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (s_arrOff >= 0 && s_locOff >= 0 && IKIsDestroyer()) {
+                uint8_t* data = *(uint8_t**)(ad + s_arrOff);
+                int num = *(int*)(ad + s_arrOff + 4);
+                void* pawn = IKPawn();
+                Vec3f pLoc = {};
+                if (data && num > 0 && num <= 8 && pawn && ReadActorLocation(pawn, pLoc)) {
+                    float* lpos = (float*)(data + s_locOff);
+                    lpos[0] = pLoc.x;
+                    lpos[1] = pLoc.y;
+                    lpos[2] = IKPawnIsVehicle() ? (pLoc.z + 80.0f) : (pLoc.z - 180.0f);
+                    if (s_locOff == 4 && !IKPawnIsVehicle()) {
+                        *(void**)data = nullptr;   // clear ceiling/exterior PortalVolume so no underwater LPF
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    g_origAudioUpdate(audioDev, bGameTicking);
+}
 static void* g_rightViewState;
 static TPOV g_rightPov;
 static volatile long g_rightPovFrame = -1;
@@ -583,6 +638,8 @@ static void __stdcall HookDrawViewport(void* viewport)
                 cleared = true;
             } __except (EXCEPTION_EXECUTE_HANDLER) {}
             IKOnDrawViewportPass(0);
+            CameraRecordRenderedPov(0, &g_frameView->x, &g_frameView->pitch, g_frameView->fov);
+            CameraRecordRenderedPov(1, &g_frameView->x, &g_frameView->pitch, g_frameView->fov);
             g_origDrawViewport(viewport);
             if (cleared) __try { *(uint32_t*)(cam + 0x1D4) = savedFlags; } __except (EXCEPTION_EXECUTE_HANDLER) {}
             return;
@@ -613,6 +670,7 @@ static void __stdcall HookDrawViewport(void* viewport)
     // Pass 1: Left Eye
     g_inStereoPair = true;
     IKOnDrawViewportPass(1);
+    CameraRecordRenderedPov(0, &left.x, &left.pitch, left.fov);
     { LARGE_INTEGER t0 = PerfNow(); g_origDrawViewport(viewport); PerfAddSince(kPerfEye0, t0); }
 
     // Pass 2: Right Eye (same world state, separate FSceneViewState for per-eye motion blur & occlusion queries)
@@ -621,6 +679,7 @@ static void __stdcall HookDrawViewport(void* viewport)
         if (haveCamFlags) __try { *(uint32_t*)(cam + 0x1D4) = savedCamFlags; } __except (EXCEPTION_EXECUTE_HANDLER) {}
         return;
     }
+    CameraRecordRenderedPov(1, &right.x, &right.pitch, right.fov);
     uint8_t* lp = GetLocalPlayer0();
     void* savedVS = nullptr;
     float savedLastLoc[3] = {};
@@ -1049,6 +1108,9 @@ void GameStartPatchThread()
     if (MH_CreateHook((void*)addr::kDrawViewport, (void*)HookDrawViewport, (void**)&g_origDrawViewport) == MH_OK &&
         MH_EnableHook((void*)addr::kDrawViewport) == MH_OK)
         Log("game: DrawViewport hook installed (both eyes per frame)");
+    if (MH_CreateHook((void*)addr::kAudioUpdate, (void*)HookAudioUpdate, (void**)&g_origAudioUpdate) == MH_OK &&
+        MH_EnableHook((void*)addr::kAudioUpdate) == MH_OK)
+        Log("game: UAudioDevice::Update hook installed (Destroyer close-range audio listener)");
     if (MH_CreateHook((void*)addr::kSharedOcclusionTest, (void*)HookSharedOcclusionTest, (void**)&g_origSharedOcclusionTest) == MH_OK &&
         MH_EnableHook((void*)addr::kSharedOcclusionTest) == MH_OK)
         Log("game: shared occlusion test hook installed (skipped in stereo pairs)");
