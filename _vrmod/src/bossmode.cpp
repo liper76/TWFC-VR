@@ -115,6 +115,10 @@ struct BossState {
 
 static BossState g_boss;
 static bool g_revTfActive = false;
+static bool g_stompActive = false;
+static float g_stompElapsed = 0.0f;
+static bool g_stompImpacted = false;
+static constexpr float kStompDur = 1.05f;
 
 // Native TnPawn::TakeDamage & TnPlayerPawnMultiplayer::TakeDamage hooks
 typedef void(__thiscall* TnTakeDamageFn)(
@@ -1286,17 +1290,99 @@ static void FixDestroyerLedgeAndMovementFlags(uintptr_t pawn)
     }
     if (oMaxStep >= 0) {
         float ms = ReadF32Local(pawn + oMaxStep, 0.0f);
-        if (ms < 75.0f) {
-            float wantMs = 75.0f;
+        if (ms < 140.0f) {
+            float wantMs = 140.0f;
             memcpy((void*)(pawn + oMaxStep), &wantMs, 4);
+        }
+    }
+    static int oWalkZ = -2;
+    if (oWalkZ == -2) oWalkZ = PropOffset("Engine.Pawn.WalkableFloorZ");
+    if (oWalkZ >= 0) {
+        float wz = ReadF32Local(pawn + oWalkZ, 0.7f);
+        if (wz > 0.56f) {
+            float wantWz = 0.55f;
+            memcpy((void*)(pawn + oWalkZ), &wantWz, 4);
         }
     }
 }
 
+// Play the game's own native transformation SoundCue when Destroyer transforms Robot -> Tank
+static void PlayDestroyerTransformSound(uintptr_t pc, uintptr_t pawn)
+{
+    if (!pawn || !IsLiveObject(pawn)) return;
+    static uintptr_t s_tfCue = 0;
+    static bool s_searched = false;
+    static uintptr_t s_fnClientPlay = 0, s_fnActorPlay = 0;
+    static uint16_t s_szClientPlay = 0, s_szActorPlay = 0;
+    if (!s_searched) {
+        s_searched = true;
+        if (pc && IsLiveObject(pc)) {
+            s_fnClientPlay = EngineFindFunctionOnClass(ObjClass(pc), "ClientPlaySound");
+            if (s_fnClientPlay) s_szClientPlay = EngineFuncParmsSize(s_fnClientPlay);
+        }
+        s_fnActorPlay = EngineFindFunctionOnClass(ObjClass(pawn), "PlaySound");
+        if (s_fnActorPlay) s_szActorPlay = EngineFuncParmsSize(s_fnActorPlay);
+        uintptr_t clsCue = FindObject("SoundCue", FindObject("Class"));
+        if (clsCue) {
+            auto hasCI = [](const char* h, const char* n) -> bool {
+                if (!h || !n) return false;
+                for (const char* p = h; *p; ++p) {
+                    const char* a = p; const char* b = n;
+                    while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { ++a; ++b; }
+                    if (!*b) return true;
+                }
+                return false;
+            };
+            int bestScore = 0;
+            char bestPath[200] = "";
+            const uint32_t total = ObjCount();
+            uintptr_t objs[256]; uint16_t clsIds[256];
+            for (uint32_t i = 0; i < total; i += 256) {
+                uint32_t n = ObjRun(i, std::min(256u, total - i), objs, clsIds);
+                for (uint32_t j = 0; j < n; ++j) {
+                    uintptr_t o = objs[j];
+                    if (!o || !IsLiveObject(o) || !IsA(o, clsCue)) continue;
+                    char path[200] = "";
+                    ObjPath(o, path, sizeof path);
+                    if (!hasCI(path, "transform")) continue;
+                    int score = 1;
+                    if (hasCI(path, "soldiertank") || hasCI(path, "tanksoldier")) score += 20;
+                    if (hasCI(path, "bot2veh")) score += 12;
+                    if (hasCI(path, "tank") || hasCI(path, "heavy")) score += 10;
+                    if (hasCI(path, "tovehicle") || hasCI(path, "torobot") || hasCI(path, "veh")) score += 6;
+                    if (hasCI(path, "disruptor")) score = 0;
+                    if (score > bestScore) {
+                        bestScore = score;
+                        s_tfCue = o;
+                        strcpy_s(bestPath, path);
+                    }
+                }
+            }
+            Log("boss: native transform SoundCue=%08X (score=%d, path=%s) clientPlay=%08X(%u) actorPlay=%08X(%u)",
+                (unsigned)s_tfCue, bestScore, bestPath[0] ? bestPath : "none",
+                (unsigned)s_fnClientPlay, s_szClientPlay, (unsigned)s_fnActorPlay, s_szActorPlay);
+        }
+    }
+    if (!s_tfCue || !IsLiveObject(s_tfCue)) return;
+    if (pc && IsLiveObject(pc) && s_fnClientPlay && s_szClientPlay >= 4 && s_szClientPlay <= 64) {
+        alignas(16) uint8_t pbuf[64] = {};
+        uint32_t cue32 = (uint32_t)s_tfCue;
+        memcpy(pbuf, &cue32, 4);
+        EngineProcessEvent(pc, s_fnClientPlay, pbuf);
+    } else if (s_fnActorPlay && s_szActorPlay >= 4 && s_szActorPlay <= 64) {
+        alignas(16) uint8_t pbuf[64] = {};
+        uint32_t cue32 = (uint32_t)s_tfCue;
+        memcpy(pbuf, &cue32, 4);
+        EngineProcessEvent(pawn, s_fnActorPlay, pbuf);
+    }
+}
+
+constexpr float kDestroyerRobotMeshScale = 1.15f;
+
 static void AlignDestroyerMeshToFloor(uintptr_t pawn, uintptr_t chassis, float origH, float rawOrigH)
 {
     if (!pawn || !IsLiveObject(pawn)) return;
-    static int oMesh = -2, oCompTrans = -2, oNeedsReatt = -2, oTfMeshTrans = -2;
+    static int oMesh = -2, oCompTrans = -2, oCompScale = -2, oNeedsReatt = -2, oTfMeshTrans = -2;
     static uint32_t mNeedsReatt = 0;
     static float s_baseTransZ = 0.0f;
     static bool s_haveBaseTrans = false;
@@ -1304,6 +1390,8 @@ static void AlignDestroyerMeshToFloor(uintptr_t pawn, uintptr_t chassis, float o
         oMesh        = PropOffset("Engine.Pawn.Mesh");
         oCompTrans   = PropOffset("Engine.PrimitiveComponent.Translation");
         if (oCompTrans < 0) oCompTrans = PropOffset("Engine.ActorComponent.Translation");
+        oCompScale   = PropOffset("Engine.PrimitiveComponent.Scale");
+        if (oCompScale < 0) oCompScale = PropOffset("Engine.ActorComponent.Scale");
         oNeedsReatt  = PropOffset("Engine.ActorComponent.bNeedsReattach", &mNeedsReatt);
         oTfMeshTrans = PropOffset("TransGame.TnTransformer.MeshTranslation");
     }
@@ -1325,6 +1413,7 @@ static void AlignDestroyerMeshToFloor(uintptr_t pawn, uintptr_t chassis, float o
     if (oMesh >= 0 && oCompTrans >= 0 && !g_boss.inTank) {
         uintptr_t mesh = ReadU32Local(pawn + oMesh);
         if (mesh && IsLiveObject(mesh)) {
+            bool reattach = false;
             float curTrans[3] = {};
             if (ReadMem(mesh + oCompTrans, curTrans, 12) && isfinite(curTrans[2])) {
                 const float liftZ = fmaxf(0.0f, rawOrigH - origH);
@@ -1337,13 +1426,175 @@ static void AlignDestroyerMeshToFloor(uintptr_t pawn, uintptr_t chassis, float o
                         Log("boss: align Pawn.Mesh.Translation.Z %.1f -> %.1f (lift=+%.1f)", curTrans[2], wantZ, liftZ);
                     }
                     memcpy((void*)(mesh + oCompTrans + 8), &wantZ, 4);
-                    if (oNeedsReatt >= 0 && mNeedsReatt) {
-                        uint32_t rv = ReadU32Local(mesh + oNeedsReatt) | mNeedsReatt;
-                        memcpy((void*)(mesh + oNeedsReatt), &rv, 4);
+                    reattach = true;
+                }
+            }
+            if (oCompScale >= 0) {
+                float curSc = ReadF32Local(mesh + oCompScale, 1.0f);
+                if (fabsf(curSc - kDestroyerRobotMeshScale) > 0.01f) {
+                    static uintptr_t s_logScaleMesh = 0;
+                    if (s_logScaleMesh != mesh) {
+                        s_logScaleMesh = mesh;
+                        Log("boss: align Pawn.Mesh.Scale %.2f -> %.2f", curSc, kDestroyerRobotMeshScale);
+                    }
+                    memcpy((void*)(mesh + oCompScale), &kDestroyerRobotMeshScale, 4);
+                    reattach = true;
+                }
+            }
+            if (reattach && oNeedsReatt >= 0 && mNeedsReatt) {
+                uint32_t rv = ReadU32Local(mesh + oNeedsReatt) | mNeedsReatt;
+                memcpy((void*)(mesh + oNeedsReatt), &rv, 4);
+            }
+        }
+    }
+}
+
+static void EnsureDestroyerMeshScale1(uintptr_t pawn)
+{
+    if (!pawn || !IsLiveObject(pawn)) return;
+    static int oMesh = -2, oCompScale = -2, oNeedsReatt = -2;
+    static uint32_t mNeedsReatt = 0;
+    if (oMesh == -2) {
+        oMesh       = PropOffset("Engine.Pawn.Mesh");
+        oCompScale  = PropOffset("Engine.PrimitiveComponent.Scale");
+        if (oCompScale < 0) oCompScale = PropOffset("Engine.ActorComponent.Scale");
+        oNeedsReatt = PropOffset("Engine.ActorComponent.bNeedsReattach", &mNeedsReatt);
+    }
+    if (oMesh < 0 || oCompScale < 0) return;
+    uintptr_t mesh = ReadU32Local(pawn + oMesh);
+    if (!mesh || !IsLiveObject(mesh)) return;
+    float sc = ReadF32Local(mesh + oCompScale, 1.0f);
+    if (fabsf(sc - 1.0f) > 0.01f) {
+        float one = 1.0f;
+        memcpy((void*)(mesh + oCompScale), &one, 4);
+        if (oNeedsReatt >= 0 && mNeedsReatt) {
+            uint32_t rv = ReadU32Local(mesh + oNeedsReatt) | mNeedsReatt;
+            memcpy((void*)(mesh + oNeedsReatt), &rv, 4);
+        }
+        Log("boss: Tank Pawn.Mesh.Scale %.2f -> 1.00", sc);
+    }
+}
+
+static void NerfDestroyerVehicleForm(uintptr_t vf)
+{
+    if (!vf || !IsLiveObject(vf)) return;
+    static uintptr_t s_dumpedVf = 0;
+    uintptr_t cls = ObjClass(vf);
+    if (!cls || !IsLiveObject(cls)) return;
+    const bool logDetails = (s_dumpedVf != vf);
+    s_dumpedVf = vf;
+    for (int depth = 0; cls && depth < 16; ++depth) {
+        uintptr_t f = ReadU32Local(cls + 0x30u);   // UStruct::Children
+        for (int guard = 0; f && IsLiveObject(f) && guard < 1024; ++guard) {
+            char fc[64] = "", fn[128] = "";
+            ObjName(ObjClass(f), fc, sizeof fc);
+            if (strstr(fc, "Property") && ObjName(f, fn, sizeof fn)) {
+                uint32_t pk = ReadU32Local(f + 0x30u);
+                uint32_t off = pk >> 20;
+                const bool isJump = (_strnicmp(fn, "Jump", 4) == 0 || strstr(fn, "Jump") != nullptr || strstr(fn, "bCanJump") != nullptr);
+                const bool isInterest = isJump || strstr(fn, "Hover") || strstr(fn, "Slope") || strstr(fn, "Wall");
+                if (isInterest && off < 0x2000u) {
+                    if (!strcmp(fc, "FloatProperty")) {
+                        float val = ReadF32Local(vf + off, 0.0f);
+                        if (logDetails) Log("boss: vf prop +0x%03X float %s = %.2f%s", off, fn, val, isJump ? " -> 0" : "");
+                        if (isJump && val != 0.0f) {
+                            float zero = 0.0f;
+                            memcpy((void*)(vf + off), &zero, 4);
+                        }
+                    } else if (!strcmp(fc, "BoolProperty")) {
+                        uint32_t mask = ReadU32Local(f + 0x40u);
+                        uint32_t bv = ReadU32Local(vf + off);
+                        bool curB = (bv & mask) != 0;
+                        if (logDetails) Log("boss: vf prop +0x%03X bool %s = %d%s", off, fn, curB ? 1 : 0, isJump ? " -> 0" : "");
+                        if (isJump && curB) {
+                            uint32_t nv = bv & ~mask;
+                            memcpy((void*)(vf + off), &nv, 4);
+                        }
+                    } else if (logDetails) {
+                        Log("boss: vf prop +0x%03X %s %s", off, fc, fn);
                     }
                 }
             }
+            f = ReadU32Local(f + 0x2Cu);   // UField::Next
         }
+        cls = ReadU32Local(cls + 0x28u);   // UStruct::SuperField
+    }
+}
+
+static void EnsureDestroyerFormWeapon(uintptr_t pawn, bool inTank, bool barrageActive)
+{
+    if (!pawn || !IsLiveObject(pawn)) return;
+    if (!inTank && barrageActive) return;
+    static int oPawnWep = -2, oInvMgr = -2, oInvChain = -2, oPutDown = -2;
+    static uint32_t mPutDown = 0;
+    if (oPawnWep == -2) {
+        oPawnWep  = PropOffset("Engine.Pawn.Weapon");
+        oInvMgr   = PropOffset("Engine.Pawn.InvManager");
+        oInvChain = PropOffset("Engine.Inventory.Inventory");
+        oPutDown  = PropOffset("Engine.Weapon.bWeaponPutDown", &mPutDown);
+    }
+    if (oPawnWep < 0 || oInvMgr < 0 || oInvChain < 0) return;
+    uintptr_t inv = ReadU32Local(pawn + oInvMgr);
+    if (!inv || !IsLiveObject(inv)) return;
+    uintptr_t curWep = ReadU32Local(pawn + oPawnWep);
+    char curCls[128] = "none";
+    if (curWep && IsLiveObject(curWep)) ObjName(ObjClass(curWep), curCls, sizeof curCls);
+
+    auto isVehWep = [](const char* cn) {
+        if (!cn || !cn[0] || strstr(cn, "TankRobot")) return false;
+        return strstr(cn, "TankCannon") || strstr(cn, "TankMG") || strstr(cn, "Vehicle");
+    };
+    auto isRoboPrimary = [](const char* cn) {
+        if (!cn || !cn[0]) return false;
+        if (strstr(cn, "TankRobotCannon")) return true;
+        if (strstr(cn, "TankRobot") && !strstr(cn, "Gatling") && !strstr(cn, "MachineGun")) return true;
+        return false;
+    };
+
+    const bool curOk = inTank ? (curWep && isVehWep(curCls)) : (curWep && isRoboPrimary(curCls));
+    if (curOk) {
+        if (oPutDown >= 0 && mPutDown && (ReadU32Local(curWep + oPutDown) & mPutDown)) {
+            *(volatile uint32_t*)(curWep + oPutDown) &= ~mPutDown;
+        }
+        return;
+    }
+
+    uintptr_t bestTarget = 0, fallbackTarget = 0;
+    char bestCls[128] = "";
+    uintptr_t w = ReadU32Local(inv + oInvChain);
+    for (int guard = 0; w && IsLiveObject(w) && guard < 32; ++guard) {
+        char cn[128] = "";
+        ObjName(ObjClass(w), cn, sizeof cn);
+        if (inTank) {
+            if (isVehWep(cn)) {
+                if (strstr(cn, "TankCannon")) { bestTarget = w; strncpy_s(bestCls, cn, _TRUNCATE); break; }
+                if (!fallbackTarget) { fallbackTarget = w; strncpy_s(bestCls, cn, _TRUNCATE); }
+            }
+        } else {
+            if (isRoboPrimary(cn)) { bestTarget = w; strncpy_s(bestCls, cn, _TRUNCATE); break; }
+            if (!fallbackTarget && !isVehWep(cn) && !strstr(cn, "Grenade") && !strstr(cn, "SpikedBat") &&
+                !strstr(cn, "Gatling") && !strstr(cn, "MachineGun") && strstr(cn, "TnWeapon")) {
+                fallbackTarget = w;
+                strncpy_s(bestCls, cn, _TRUNCATE);
+            }
+        }
+        w = ReadU32Local(w + oInvChain);
+    }
+    uintptr_t target = bestTarget ? bestTarget : fallbackTarget;
+    if (!target || target == curWep) return;
+
+    if (oPutDown >= 0 && mPutDown) {
+        *(volatile uint32_t*)(target + oPutDown) &= ~mPutDown;
+    }
+    EngineSetCurrentWeapon(inv, target);
+    static uintptr_t s_lastTarget = 0;
+    static DWORD s_lastSwitchLog = 0;
+    DWORD nowS = GetTickCount();
+    if (s_lastTarget != target || (nowS - s_lastSwitchLog) > 1000u) {
+        s_lastTarget = target;
+        s_lastSwitchLog = nowS;
+        Log("boss: enforced %s weapon -> %s (%08X) (was %s)",
+            inTank ? "TANK" : "ROBOT", bestCls, (unsigned)target, curCls);
     }
 }
 
@@ -1881,6 +2132,27 @@ bool BossModeTankLockoutActive(float* outRemSec)
     return g_boss.tankLockRemSec > 0.0f;
 }
 
+static float g_ab0Cd = 0.0f, g_ab1Cd = 0.0f;
+static constexpr float kAb0MaxCd = 12.0f;
+static constexpr float kAb1MaxCd = 16.0f;
+static constexpr float kBarrageMaxDur = 3.5f;
+static bool  g_barrageActive = false;
+static float g_barrageRemSec = 0.0f;
+
+bool BossModeGetAbilityHud(float& outAb0Cd, float& outAb0Max, float& outAb1Cd, float& outAb1Max,
+                           bool& outBarrageActive, float& outBarrageRemSec, float& outBarrageMaxSec)
+{
+    if (!BossModeIsMatchActive() || !BossModeLocalIsBoss()) return false;
+    outAb0Cd = g_ab0Cd;
+    outAb0Max = kAb0MaxCd;
+    outAb1Cd = g_ab1Cd;
+    outAb1Max = kAb1MaxCd;
+    outBarrageActive = g_barrageActive;
+    outBarrageRemSec = g_barrageRemSec;
+    outBarrageMaxSec = kBarrageMaxDur;
+    return true;
+}
+
 bool BossModeGetHudState(VrNetBossPkt& out, bool& outIsBoss)
 {
     if (!BossModeIsMatchActive()) { outIsBoss = false; return false; }
@@ -2104,7 +2376,9 @@ void BossModeTick(void* /*viewTarget*/, void* pcPtr, float dt)
         g_boss.isHost = true;
         g_boss.lastGame = game;
         g_boss.phase = kBossWaiting;
-        g_boss.durationSec = 360;
+        int urlTl = 0;
+        ParseUrlInt(url, "TimeLimit", urlTl);
+        g_boss.durationSec = (urlTl >= 60) ? urlTl : ((ho.timeLimit > 0) ? (ho.timeLimit * 60) : 360);
         g_boss.bossAutobot = (urlFac >= 0) ? (urlFac != 0) : (ho.bossFaction != 0);
         g_boss.rotationMode = (urlRot >= 0) ? (urlRot != 0) : (ho.bossSelection != 0);
         g_boss.armorIntactMask = 0x1Fu;
@@ -2124,40 +2398,33 @@ void BossModeTick(void* /*viewTarget*/, void* pcPtr, float dt)
         static float s_revTfElapsed = 0.0f;
         static uint32_t s_revTfAnimFN = 0;
         static uintptr_t s_revTfSlot = 0, s_revTfMesh = 0;
-        static DWORD s_tankEnteredTick = 0;
-        static float s_cdAb0 = 0.0f, s_cdAb1 = 0.0f;
+        static DWORD s_lastFormSwitchAt = 0;
+        static DWORD s_lastFormWepCheckAt = 0;
         static WORD s_prevAbBtns = 0;
-        s_cdAb0 = std::max(0.0f, s_cdAb0 - stepDt);
-        s_cdAb1 = std::max(0.0f, s_cdAb1 - stepDt);
+        g_ab0Cd = std::max(0.0f, g_ab0Cd - stepDt);
+        g_ab1Cd = std::max(0.0f, g_ab1Cd - stepDt);
 
         bool nowTank = ReadPawnInVehicleForm(g_boss.lastBossPawn);
         if (nowTank != g_boss.inTank) {
             g_boss.inTank = nowTank;
+            s_lastFormSwitchAt = now;
+            s_lastFormWepCheckAt = 0;
             if (nowTank && g_boss.heldHunterPawn) {
                 BossModeUpdateHeldHunter(g_boss.grabPos, nullptr, false);
             }
             if (nowTank) {
-                s_tankEnteredTick = now;
-                static int oPawnWep = -2, oInvMgr = -2, oInvChain = -2, oPutDown = -2, oMeshP = -2, oCompTrans = -2;
-                static uint32_t mPutDown = 0;
-                if (oPawnWep == -2) {
-                    oPawnWep   = PropOffset("Engine.Pawn.Weapon");
-                    oInvMgr    = PropOffset("Engine.Pawn.InvManager");
-                    oInvChain  = PropOffset("Engine.Inventory.Inventory");
-                    oPutDown   = PropOffset("Engine.Weapon.bWeaponPutDown", &mPutDown);
+                static int oMeshP = -2, oCompTrans = -2, oCurForm0 = -2, oVf0 = -2;
+                if (oMeshP == -2) {
                     oMeshP     = PropOffset("Engine.Pawn.Mesh");
                     oCompTrans = PropOffset("Engine.PrimitiveComponent.Translation");
                     if (oCompTrans < 0) oCompTrans = PropOffset("Engine.ActorComponent.Translation");
+                    oCurForm0  = PropOffset("TransGame.TnPawn._CurrentVehicleForm");
+                    oVf0       = PropOffset("TransGame.TnPawn._VehicleForm");
                 }
-                if (oPutDown >= 0 && mPutDown) {
-                    auto clrPutDown = [&](uintptr_t w) {
-                        if (w && IsLiveObject(w)) *(volatile uint32_t*)(w + oPutDown) &= ~mPutDown;
-                    };
-                    if (oPawnWep >= 0) clrPutDown(ReadU32Local(g_boss.lastBossPawn + oPawnWep));
-                    uintptr_t inv = (oInvMgr >= 0) ? ReadU32Local(g_boss.lastBossPawn + oInvMgr) : 0;
-                    for (uintptr_t w = (inv && oInvChain >= 0) ? ReadU32Local(inv + oInvChain) : 0; w && IsLiveObject(w); w = ReadU32Local(w + oInvChain))
-                        clrPutDown(w);
-                }
+                EnsureDestroyerMeshScale1(g_boss.lastBossPawn);
+                if (oCurForm0 >= 0) NerfDestroyerVehicleForm(ReadU32Local(g_boss.lastBossPawn + oCurForm0));
+                if (oVf0 >= 0) NerfDestroyerVehicleForm(ReadU32Local(g_boss.lastBossPawn + oVf0));
+                EnsureDestroyerFormWeapon(g_boss.lastBossPawn, true, false);
                 // Un-hide Pawn & Mesh (including bOwnerNoSee) and log Tank mesh translation/flags for ground check
                 *(volatile uint32_t*)(g_boss.lastBossPawn + 0x78u) &= ~4u;   // Actor.bHidden
                 static int oOwnerNoSee = -2;
@@ -2180,6 +2447,7 @@ void BossModeTick(void* /*viewTarget*/, void* pcPtr, float dt)
                 s_revTfSlot = (pm && IsLiveObject(pm)) ? EngineFindAnimSlotOnComp(pm) : 0;
                 if (s_revTfAnimFN && s_revTfSlot && pm) {
                     EnginePlaySlotAnim(s_revTfSlot, s_revTfAnimFN, 0.01f, 0.06f, 0.22f, false);
+                    PlayDestroyerTransformSound(g_boss.bossPC, g_boss.lastBossPawn);
                     s_revTfMesh = pm;
                     s_revTfElapsed = 0.0f;
                     g_revTfActive = true;
@@ -2189,9 +2457,12 @@ void BossModeTick(void* /*viewTarget*/, void* pcPtr, float dt)
                 } else {
                     Log("boss: reverse tf skipped mesh=%08X fn=0x%X slot=%08X", (unsigned)pm, s_revTfAnimFN, (unsigned)s_revTfSlot);
                 }
-            } else if (g_revTfActive) {
-                if (s_revTfSlot && IsLiveObject(s_revTfSlot)) EngineStopSlotAnim(s_revTfSlot, 0.12f);
-                g_revTfActive = false;
+            } else {
+                if (g_revTfActive) {
+                    if (s_revTfSlot && IsLiveObject(s_revTfSlot)) EngineStopSlotAnim(s_revTfSlot, 0.12f);
+                    g_revTfActive = false;
+                }
+                EnsureDestroyerFormWeapon(g_boss.lastBossPawn, false, g_barrageActive);
             }
             Log("boss: native Destroyer form -> %s", nowTank ? "TANK" : "ROBOT");
         }
@@ -2212,12 +2483,14 @@ void BossModeTick(void* /*viewTarget*/, void* pcPtr, float dt)
             }
         }
         if (g_boss.inTank) {
-            // Keep Pawn & Tank Mesh unhidden against any residual ToggleHidden / bOwnerNoSee flag
-            static int oMeshP2 = -2, oOwnerNoSee2 = -2;
+            // Keep Pawn & Tank Mesh unhidden & unscaled (1.0), enforce tank weapon & nerf vehicle jump props
+            static int oMeshP2 = -2, oOwnerNoSee2 = -2, oCurForm2 = -2, oVf2 = -2;
             static uint32_t mOwnerNoSee2 = 0;
             if (oMeshP2 == -2) {
                 oMeshP2 = PropOffset("Engine.Pawn.Mesh");
                 oOwnerNoSee2 = PropOffset("Engine.PrimitiveComponent.bOwnerNoSee", &mOwnerNoSee2);
+                oCurForm2 = PropOffset("TransGame.TnPawn._CurrentVehicleForm");
+                oVf2 = PropOffset("TransGame.TnPawn._VehicleForm");
             }
             *(volatile uint32_t*)(g_boss.lastBossPawn + 0x78u) &= ~4u;
             uintptr_t pmT = (oMeshP2 >= 0) ? ReadU32Local(g_boss.lastBossPawn + oMeshP2) : 0;
@@ -2225,38 +2498,203 @@ void BossModeTick(void* /*viewTarget*/, void* pcPtr, float dt)
                 *(volatile uint32_t*)(pmT + 0xF0u) &= ~4u;
                 if (oOwnerNoSee2 >= 0 && mOwnerNoSee2) *(volatile uint32_t*)(pmT + oOwnerNoSee2) &= ~mOwnerNoSee2;
             }
+            EnsureDestroyerMeshScale1(g_boss.lastBossPawn);
+            if (oCurForm2 >= 0) NerfDestroyerVehicleForm(ReadU32Local(g_boss.lastBossPawn + oCurForm2));
+            if (oVf2 >= 0) NerfDestroyerVehicleForm(ReadU32Local(g_boss.lastBossPawn + oVf2));
+            if (g_boss.bossPC == pc) {
+                const DWORD wepInterval = (now - s_lastFormSwitchAt < 3000u) ? 100u : 600u;
+                if (now - s_lastFormWepCheckAt >= wepInterval) {
+                    s_lastFormWepCheckAt = now;
+                    EnsureDestroyerFormWeapon(g_boss.lastBossPawn, true, false);
+                }
+            }
         }
         if (g_boss.inTank) {
-            static int oVel = -2, oMesh = -2, oCurForm = -2, oColFrame = -2;
-            static uint32_t mColFrame = 0;
+            static int oVel = -2, oMesh = -2;
             if (oVel == -2) {
-                oVel      = PropOffset("Engine.Actor.Velocity");
-                oMesh     = PropOffset("Engine.Pawn.Mesh");
-                oCurForm  = PropOffset("TransGame.TnPawn._CurrentVehicleForm");
-                oColFrame = PropOffset("TransGame.TnVehicleForm._CollidedThisFrame", &mColFrame);
+                oVel  = PropOffset("Engine.Actor.Velocity");
+                oMesh = PropOffset("Engine.Pawn.Mesh");
             }
             if (oVel >= 0) {
                 float vel[3] = {};
                 ReadMem(g_boss.lastBossPawn + oVel, vel, 12);
-                bool collided = false;
-                if (oCurForm >= 0 && oColFrame >= 0 && mColFrame) {
-                    uintptr_t vf = ReadU32Local(g_boss.lastBossPawn + oCurForm);
-                    if (vf && IsLiveObject(vf)) collided = (ReadU32Local(vf + oColFrame) & mColFrame) != 0;
-                }
                 if ((now - s_lastJumpPadLaunchTick) > 1500u) {
-                    if (vel[2] > 900.0f && !collided) {
-                        s_lastJumpPadLaunchTick = now;
-                    } else if (vel[2] > 180.0f) {
-                        vel[2] = 60.0f;
-                        memcpy((void*)(g_boss.lastBossPawn + oVel), vel, 12);
+                    bool wallHit = false;
+                    Vec3f tLoc = {};
+                    int tRot[3] = {};
+                    if (ReadActorLocation(g_boss.lastBossPawn, tLoc) && ReadActorRotation(g_boss.lastBossPawn, tRot)) {
+                        uint8_t hb[64] = {};
+                        float zExt[3] = { 0, 0, 0 };
+                        // 1) 8-direction 360-deg horizontal wall sweep at 3 heights (only steep walls |hn.z| < 0.52 trigger wallHit!)
+                        for (int di = 0; di < 8; ++di) {
+                            float ang = (float)di * (kPi * 0.25f);
+                            float dx = cosf(ang), dy = sinf(ang);
+                            const float zOffs[3] = { -300.0f, -130.0f, 40.0f };
+                            for (float zo : zOffs) {
+                                float pA[3] = { tLoc.x, tLoc.y, tLoc.z + zo };
+                                float pB[3] = { tLoc.x + dx * 420.0f, tLoc.y + dy * 420.0f, tLoc.z + zo };
+                                if (WeaponsWorldLineCheck(hb, (void*)g_boss.lastBossPawn, pB, pA, 0x2286u, zExt) == 0) {
+                                    const float* hn = (const float*)(hb + 20);
+                                    if (fabsf(hn[2]) < 0.52f) {
+                                        wallHit = true;
+                                        float vDotN = vel[0] * hn[0] + vel[1] * hn[1];
+                                        if (vDotN < 0.0f) {
+                                            vel[0] -= hn[0] * vDotN;
+                                            vel[1] -= hn[1] * vDotN;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        // 2) Walkable-floor check (center + 4 points +/-180 uu; tank hull center is ~442 uu above ground!)
+                        bool hasWalkableFloor = false;
+                        const float fdx[5] = { 0.0f, 180.0f, -180.0f, 0.0f, 0.0f };
+                        const float fdy[5] = { 0.0f, 0.0f, 0.0f, 180.0f, -180.0f };
+                        for (int fi = 0; fi < 5; ++fi) {
+                            float fA[3] = { tLoc.x + fdx[fi], tLoc.y + fdy[fi], tLoc.z };
+                            float fB[3] = { tLoc.x + fdx[fi], tLoc.y + fdy[fi], tLoc.z - 1100.0f };
+                            if (WeaponsWorldLineCheck(hb, (void*)g_boss.lastBossPawn, fB, fA, 0x2286u, zExt) == 0) {
+                                const float* hn = (const float*)(hb + 20);
+                                const float* hl = (const float*)(hb + 8);
+                                if (hn[2] >= 0.65f && (tLoc.z - hl[2]) <= 640.0f) {
+                                    hasWalkableFloor = true;
+                                    break;
+                                }
+                            }
+                        }
                         uintptr_t pm = (oMesh >= 0) ? ReadU32Local(g_boss.lastBossPawn + oMesh) : 0;
-                        if (pm && IsLiveObject(pm)) EngineRBClampUpwardVel(pm, vel, 120.0f, 3.0f);
+                        bool clampVel = false;
+                        if (wallHit) {
+                            if (vel[2] > 0.0f) vel[2] = 0.0f;
+                            clampVel = true;
+                        } else if (!hasWalkableFloor) {
+                            if (vel[2] > -80.0f) vel[2] = -80.0f;
+                            clampVel = true;
+                        } else if (vel[2] > 320.0f) {
+                            vel[2] = 320.0f;
+                            clampVel = true;
+                        }
+                        if (clampVel) {
+                            memcpy((void*)(g_boss.lastBossPawn + oVel), vel, 12);
+                            if (pm && IsLiveObject(pm)) EngineRBSetLinearVelocity(pm, vel, 0);
+                        }
+                        // Zero slope shaking: NEVER teleport-snap flat rotation into ramps!
+                        // Only damp angular velocity if tank tilts past extreme 48 deg capsize while off ground or against a wall.
+                        if ((wallHit || !hasWalkableFloor) && pm && IsLiveObject(pm)) {
+                            float l2w[16] = {};
+                            if (EngineCompLocalToWorld(pm, l2w)) {
+                                float zLen = sqrtf(l2w[8] * l2w[8] + l2w[9] * l2w[9] + l2w[10] * l2w[10]);
+                                if (zLen > 1e-4f && (l2w[10] / zLen) < 0.67f) {
+                                    float zeroW[3] = { 0.0f, 0.0f, 0.0f };
+                                    EngineRBSetAngularVelocity(pm, zeroW, 0);
+                                }
+                            }
+                        }
+                        // Widen Actor.Rotation pitch/roll clamp to +/-35 deg (6370 UU) so 15..30 deg slopes drive smoothly
+                        int pPitch = (short)(uint16_t)tRot[0];
+                        int pRoll  = (short)(uint16_t)tRot[2];
+                        bool fixRot = false;
+                        if (pPitch > 6370) { tRot[0] = 6370; fixRot = true; }
+                        else if (pPitch < -6370) { tRot[0] = -6370; fixRot = true; }
+                        if (pRoll > 6370) { tRot[2] = 6370; fixRot = true; }
+                        else if (pRoll < -6370) { tRot[2] = -6370; fixRot = true; }
+                        if (fixRot) memcpy((void*)(g_boss.lastBossPawn + 0xE4u), tRot, 12);
                     }
                 }
             }
         } else {
             FixDestroyerLedgeAndMovementFlags(g_boss.lastBossPawn);
-            AlignDestroyerMeshToFloor(g_boss.lastBossPawn, 0, 500.0f, 800.0f);
+            float floorDistAlign = 500.0f;
+            {
+                static float s_smoothFloorDist = 500.0f;
+                static uintptr_t s_smoothFloorPawn = 0;
+                if (s_smoothFloorPawn != g_boss.lastBossPawn) {
+                    s_smoothFloorPawn = g_boss.lastBossPawn;
+                    s_smoothFloorDist = 500.0f;
+                }
+                static int oPhysA = -2;
+                if (oPhysA == -2) oPhysA = PropOffset("Engine.Actor.Physics");
+                uint8_t physA = (oPhysA >= 0) ? *(const uint8_t*)(g_boss.lastBossPawn + oPhysA) : 0;
+                Vec3f bLocA = {};
+                if (physA == 1 && ReadActorLocation(g_boss.lastBossPawn, bLocA)) {
+                    float aA[3] = { bLocA.x, bLocA.y, bLocA.z };
+                    float bA[3] = { bLocA.x, bLocA.y, bLocA.z - 900.0f };
+                    float hpA[3] = {}, hnA[3] = {}, htA = 1.0f;
+                    if (WorldWallSweep(g_boss.lastBossPawn, aA, bA, 14.0f, hpA, hnA, &htA) && htA > 0.03f && hnA[2] >= 0.60f) {
+                        float dA = fminf(fmaxf(bLocA.z - hpA[2], 60.0f), 650.0f);
+                        s_smoothFloorDist += (dA - s_smoothFloorDist) * 0.45f;
+                        if (fabsf(dA - s_smoothFloorDist) < 2.0f) s_smoothFloorDist = dA;
+                    }
+                }
+                floorDistAlign = s_smoothFloorDist;
+            }
+            AlignDestroyerMeshToFloor(g_boss.lastBossPawn, 0, floorDistAlign, 800.0f);
+            // Active Ledge Step-Off Assist: fixes "Minecraft Shift" sticking on ledges/steps (>25 uu drop-off)
+            if (g_boss.bossPC == pc) {
+                VRPadState vrpM = {}; VRGetPad(vrpM);
+                float sx = vrpM.active ? (vrpM.pad.sThumbLX / 32767.0f) : 0.0f;
+                float sy = vrpM.active ? (vrpM.pad.sThumbLY / 32767.0f) : 0.0f;
+                float smag = hypotf(sx, sy);
+                static Vec3f s_prevLedgeLoc = {};
+                static DWORD s_prevLedgeAt = 0;
+                Vec3f bLoc = {};
+                if (smag > 0.35f && ReadActorLocation(g_boss.lastBossPawn, bLoc)) {
+                    static int oPhysL = -2, oVelL = -2;
+                    if (oPhysL == -2) {
+                        oPhysL = PropOffset("Engine.Actor.Physics");
+                        oVelL  = PropOffset("Engine.Actor.Velocity");
+                    }
+                    uint8_t phys = (oPhysL >= 0) ? *(const uint8_t*)(g_boss.lastBossPawn + oPhysL) : 0;
+                    float movedDist = (s_prevLedgeAt && (now - s_prevLedgeAt) <= 150u)
+                        ? hypotf(bLoc.x - s_prevLedgeLoc.x, bLoc.y - s_prevLedgeLoc.y) : 999.0f;
+                    if ((now - s_prevLedgeAt) >= 80u) { s_prevLedgeLoc = bLoc; s_prevLedgeAt = now; }
+                    float vel[3] = {};
+                    if (oVelL >= 0) ReadMem(g_boss.lastBossPawn + oVelL, vel, 12);
+                    float hSpd = hypotf(vel[0], vel[1]);
+                    if (phys == 1 && (hSpd < 95.0f || movedDist < 14.0f)) {
+                        float eyeP[3] = {}, gazeFwd[3] = {};
+                        if (CameraHeadGaze(eyeP, gazeFwd)) {
+                            float fLen = hypotf(gazeFwd[0], gazeFwd[1]);
+                            if (fLen > 0.01f) {
+                                float fx = gazeFwd[0] / fLen, fy = gazeFwd[1] / fLen;
+                                float rx = -fy, ry = fx;
+                                float mx = (fx * sy + rx * sx) / smag;
+                                float my = (fy * sy + ry * sx) / smag;
+                                uint8_t hitBuf[64] = {};
+                                float zeroExt[3] = { 0, 0, 0 };
+                                // 1) Chest & knee height must be CLEAR (not a real solid wall!)
+                                float cA[3] = { bLoc.x, bLoc.y, bLoc.z + 100.0f };
+                                float cB[3] = { bLoc.x + mx * 280.0f, bLoc.y + my * 280.0f, bLoc.z + 100.0f };
+                                float kA[3] = { bLoc.x, bLoc.y, bLoc.z - 250.0f };
+                                float kB[3] = { bLoc.x + mx * 280.0f, bLoc.y + my * 280.0f, bLoc.z - 250.0f };
+                                bool pathClear = (WeaponsWorldLineCheck(hitBuf, (void*)g_boss.lastBossPawn, cB, cA, 0x2286u, zeroExt) != 0) &&
+                                                 (WeaponsWorldLineCheck(hitBuf, (void*)g_boss.lastBossPawn, kB, kA, 0x2286u, zeroExt) != 0);
+                                if (pathClear) {
+                                    // 2) Any drop > 25 uu ahead of feet (catches both small steps and tall cliffs!)
+                                    float dA[3] = { bLoc.x + mx * 180.0f, bLoc.y + my * 180.0f, bLoc.z - 420.0f };
+                                    float dB[3] = { bLoc.x + mx * 180.0f, bLoc.y + my * 180.0f, bLoc.z - 525.0f };
+                                    bool isDropOff = (WeaponsWorldLineCheck(hitBuf, (void*)g_boss.lastBossPawn, dB, dA, 0x2286u, zeroExt) != 0);
+                                    if (isDropOff) {
+                                        float stepPos[3] = { bLoc.x + mx * 520.0f * stepDt, bLoc.y + my * 520.0f * stepDt, bLoc.z + 2.0f };
+                                        EngineActorMoveTo(g_boss.lastBossPawn, stepPos, false);
+                                        // Once center crosses the edge, release into PHYS_Falling cleanly
+                                        float mA[3] = { stepPos[0], stepPos[1], stepPos[2] - 420.0f };
+                                        float mB[3] = { stepPos[0], stepPos[1], stepPos[2] - 525.0f };
+                                        if (WeaponsWorldLineCheck(hitBuf, (void*)g_boss.lastBossPawn, mB, mA, 0x2286u, zeroExt) != 0) {
+                                            if (oPhysL >= 0) *(volatile uint8_t*)(g_boss.lastBossPawn + oPhysL) = 2;
+                                            if (oVelL >= 0) {
+                                                float nv[3] = { mx * 420.0f, my * 420.0f, -80.0f };
+                                                memcpy((void*)(g_boss.lastBossPawn + oVelL), nv, 12);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         FixDestroyerAbilities(g_boss.lastBossPawn);
@@ -2292,147 +2730,136 @@ void BossModeTick(void* /*viewTarget*/, void* pcPtr, float dt)
                 TArrRaw abArr = {};
                 if (mgr && IsLiveObject(mgr) && oMgrAb >= 0) ReadMem(mgr + oMgrAb, &abArr, sizeof abArr);
 
-                if ((rise & XINPUT_GAMEPAD_RIGHT_SHOULDER) && s_cdAb0 <= 0.0f) {
-                    s_cdAb0 = 12.0f;
-                    int slotIdx = 0;
-                    if (fnTrig && szTrig == 4) EngineProcessEvent(pc, fnTrig, &slotIdx);
-                    uintptr_t ab0 = (abArr.data >= 0x10000 && abArr.num > 0) ? ReadU32Local(abArr.data) : 0;
-                    if (fnSrvAb && szSrvAb == 4) EngineProcessEvent(mgr, fnSrvAb, &slotIdx);
-                    if (ab0 && IsLiveObject(ab0) && fnShock && szShock == 0) {
-                        alignas(16) uint8_t sbuf[16] = {};
-                        EngineProcessEvent(ab0, fnShock, sbuf);
-                    }
+                // Swapped per user request:
+                //   LEFT_SHOULDER (VR Right Stick Click R3) = Shockwave STOMP (ROBOT FORM ONLY!)
+                //   RIGHT_SHOULDER (VR B tap)               = Rapid-Fire BARRAGE (ROBOT FORM ONLY!)
+                if ((rise & XINPUT_GAMEPAD_LEFT_SHOULDER) && g_ab0Cd <= 0.0f && !g_boss.inTank && !g_stompActive) {
+                    g_ab0Cd = kAb0MaxCd;
+                    g_stompActive = true;
+                    g_stompElapsed = 0.0f;
+                    g_stompImpacted = false;
                     uintptr_t pm = (oMeshP >= 0) ? ReadU32Local(g_boss.lastBossPawn + oMeshP) : 0;
-                    uint32_t meleeFn = EngineFindAnimSeqFName(g_boss.inTank ? "Melee_AOE_VEH" : "Melee_AOE");
-                    if (!meleeFn) meleeFn = EngineFindAnimSeqFName("Melee_AOE");
+                    uint32_t meleeFn = EngineFindAnimSeqFName("Melee_AOE");
                     uintptr_t sl = (pm && IsLiveObject(pm)) ? EngineFindAnimSlotOnComp(pm) : 0;
-                    if (meleeFn && sl) EnginePlaySlotAnim(sl, meleeFn, 1.4f, 0.10f, 0.25f, false);
-
-                    int hitCount = 0;
-                    Vec3f bLoc = {};
-                    if (ReadActorLocation(g_boss.lastBossPawn, bLoc)) {
-                        std::vector<uintptr_t> enemies;
-                        CollectEnemyPawns(wi, g_boss.lastBossPawn, g_boss.bossAutobot ? 0 : 1, enemies);
-                        uintptr_t dmgCls = ResolveDamageTypeClass(false, true);
-                        for (uintptr_t ep : enemies) {
-                            Vec3f el = {};
-                            if (!ReadActorLocation(ep, el)) continue;
-                            float dx = el.x - bLoc.x, dy = el.y - bLoc.y, dz = el.z - bLoc.z;
-                            float d = hypotf(dx, dy);
-                            if (d <= 650.0f && fabsf(dz) <= 450.0f) {
-                                float falloff = 1.0f - 0.55f * (d / 650.0f);
-                                float dmg = 220.0f * falloff;
-                                float nx = (d > 1.0f) ? (dx / d) : 1.0f;
-                                float ny = (d > 1.0f) ? (dy / d) : 0.0f;
-                                float hPos[3] = { el.x, el.y, el.z };
-                                float mom[3] = { nx * 900.0f, ny * 900.0f, 380.0f };
-                                EngineTakeDamage(ep, g_boss.bossPC, g_boss.lastBossPawn, 0, hPos, mom, dmg, dmgCls);
-                                float dir[3] = { nx, ny, 0.45f };
-                                ApplyImpulseToPawn(ep, dir, 750.0f, 480.0f);
-                                ++hitCount;
-                            }
-                        }
-                    }
+                    if (meleeFn && sl) EnginePlaySlotAnim(sl, meleeFn, 2.2f, 0.08f, 0.22f, false);
                     if (VRIsRunningOrFake()) {
-                        VRHaptic(0, 1.0f, 0.28f);
-                        VRHaptic(1, 1.0f, 0.28f);
+                        VRHaptic(0, 0.35f, 0.08f);
+                        VRHaptic(1, 0.35f, 0.08f);
                     }
-                    VRSound(kSndTake);
-                    Log("boss: ability[0] Shockwave SLAM executed (%s, hits=%d, cd=12s)",
-                        g_boss.inTank ? "TANK" : "ROBOT", hitCount);
+                    Log("boss: ability[0] Shockwave STOMP started (dur=%.2fs, cd=12s)", kStompDur);
                 }
 
-                if ((rise & XINPUT_GAMEPAD_LEFT_SHOULDER) && s_cdAb1 <= 0.0f && !g_boss.inTank) {
-                    s_cdAb1 = 14.0f;
-                    static uintptr_t s_disProjCls = 0;
-                    static bool s_triedDisProj = false;
-                    if (!s_triedDisProj) {
-                        s_triedDisProj = true;
-                        s_disProjCls = FindObject("TransGame.TnProjectileTransformDisruptor");
-                        if (!s_disProjCls) s_disProjCls = FindObject("TransContent.TnProjectileTransformDisruptor");
+                if ((rise & XINPUT_GAMEPAD_RIGHT_SHOULDER) && g_ab1Cd <= 0.0f && !g_barrageActive && !g_boss.inTank) {
+                    // Ability [1] (VR B tap / RB): Rapid-Fire Barrage — unlocks Gatling for a limited 3.5s burst, then 16s cooldown!
+                    g_barrageActive = true;
+                    g_barrageRemSec = kBarrageMaxDur;
+                    WeaponsSelectBossBarrage(true);
+                    if (VRIsRunningOrFake()) {
+                        VRHaptic(0, 0.55f, 0.14f);
+                        VRHaptic(1, 0.75f, 0.14f);
                     }
-                    uintptr_t lvlOuter = wi ? ObjOuter(wi) : 0;
-                    auto countClassInLevel = [&](uintptr_t cls, uintptr_t* outLast) -> int {
-                        if (!cls || !lvlOuter) return 0;
-                        int c = 0;
-                        const uint32_t total = ObjCount();
-                        uintptr_t objs[256]; uint16_t clsIds[256];
-                        for (uint32_t i = 0; i < total; i += 256) {
-                            uint32_t n = ObjRun(i, std::min(256u, total - i), objs, clsIds);
-                            for (uint32_t j = 0; j < n; ++j) {
-                                uintptr_t o = objs[j];
-                                if (o && ObjOuter(o) == lvlOuter && IsA(o, cls) && IsLiveObject(o)) {
-                                    ++c;
-                                    if (outLast) *outLast = o;
+                    VRSound(kSndArm);
+                    Log("boss: ability[1] BARRAGE activated (dur=%.1fs, cd=%.1fs)", kBarrageMaxDur, kAb1MaxCd);
+                }
+            }
+            // Manage Shockwave Stomp timed impact (AoE damage + knockback + native UE3 VFX ring)
+            if (g_stompActive) {
+                if (g_boss.inTank) {
+                    g_stompActive = false;
+                } else {
+                    g_stompElapsed += stepDt;
+                    float t01 = g_stompElapsed / kStompDur;
+                    if (t01 >= 0.42f && !g_stompImpacted) {
+                        g_stompImpacted = true;
+                        int hitCount = 0;
+                        Vec3f bLoc = {};
+                        if (ReadActorLocation(g_boss.lastBossPawn, bLoc)) {
+                            std::vector<uintptr_t> enemies;
+                            CollectEnemyPawns(wi, g_boss.lastBossPawn, g_boss.bossAutobot ? 0 : 1, enemies);
+                            uintptr_t dmgCls = ResolveDamageTypeClass(false, true);
+                            for (uintptr_t ep : enemies) {
+                                Vec3f el = {};
+                                if (!ReadActorLocation(ep, el)) continue;
+                                float dx = el.x - bLoc.x, dy = el.y - bLoc.y, dz = el.z - bLoc.z;
+                                float d = hypotf(dx, dy);
+                                if (d <= 680.0f && fabsf(dz) <= 450.0f) {
+                                    float falloff = 1.0f - 0.55f * (d / 680.0f);
+                                    float dmg = 220.0f * falloff;
+                                    float nx = (d > 1.0f) ? (dx / d) : 1.0f;
+                                    float ny = (d > 1.0f) ? (dy / d) : 0.0f;
+                                    float hPos[3] = { el.x, el.y, el.z };
+                                    float mom[3] = { nx * 900.0f, ny * 900.0f, 380.0f };
+                                    EngineTakeDamage(ep, g_boss.bossPC, g_boss.lastBossPawn, 0, hPos, mom, dmg, dmgCls);
+                                    float dir[3] = { nx, ny, 0.45f };
+                                    ApplyImpulseToPawn(ep, dir, 750.0f, 480.0f);
+                                    ++hitCount;
                                 }
                             }
-                        }
-                        return c;
-                    };
-                    int preCnt = countClassInLevel(s_disProjCls, nullptr);
-                    int slotIdx = 1;
-                    if (fnTrig && szTrig == 4) EngineProcessEvent(pc, fnTrig, &slotIdx);
-                    if (fnSrvAb && szSrvAb == 4) EngineProcessEvent(mgr, fnSrvAb, &slotIdx);
-
-                    uintptr_t spawnedProj = 0;
-                    bool usedNative = false;
-                    uintptr_t lastP = 0;
-                    if (countClassInLevel(s_disProjCls, &lastP) > preCnt && lastP) {
-                        spawnedProj = lastP;
-                        usedNative = true;
-                    }
-                    Vec3f bLoc = {};
-                    float dir[3] = { 1.0f, 0.0f, 0.0f };
-                    if (ReadActorLocation(g_boss.lastBossPawn, bLoc)) {
-                        float yawR = 0.0f, pitchR = 0.0f;
-                        float eyeP[3] = {}, gazeFwd[3] = {};
-                        if (CameraGetDestroyerSlewAim(yawR, pitchR)) {
-                            float cp = cosf(pitchR);
-                            dir[0] = cosf(yawR) * cp;
-                            dir[1] = sinf(yawR) * cp;
-                            dir[2] = sinf(pitchR);
-                        } else if (CameraHeadGaze(eyeP, gazeFwd)) {
-                            float n = hypotf(hypotf(gazeFwd[0], gazeFwd[1]), gazeFwd[2]);
-                            if (n > 0.001f) { dir[0] = gazeFwd[0] / n; dir[1] = gazeFwd[1] / n; dir[2] = gazeFwd[2] / n; }
-                        } else {
-                            int bRot[3] = {};
-                            if (ReadActorRotation(g_boss.lastBossPawn, bRot)) {
-                                float yr = (float)bRot[1] * (3.14159265f / 32768.0f);
-                                dir[0] = cosf(yr); dir[1] = sinf(yr); dir[2] = 0.0f;
+                            // Spawn native UE3 Shockwave + Explosion VFX ring on the traced ground at the stomped right foot
+                            uintptr_t ps = EngineFindShockwaveParticleSystem();
+                            uintptr_t expPs = EngineFindExplosionParticleSystem();
+                            int zeroRot[3] = { 0, 0, 0 };
+                            int spawnedFx = 0;
+                            if (ps || expPs) {
+                                int stRot[3] = {};
+                                ReadActorRotation(g_boss.lastBossPawn, stRot);
+                                float yawR = (float)stRot[1] * kRotToRad;
+                                float footX = bLoc.x + cosf(yawR) * 110.0f;
+                                float footY = bLoc.y + sinf(yawR) * 110.0f;
+                                float gndZ = bLoc.z - 500.0f;
+                                float ghp[3] = {}, ghn[3] = {}, ght = 1.0f;
+                                float gA[3] = { footX, footY, bLoc.z };
+                                float gB[3] = { footX, footY, bLoc.z - 900.0f };
+                                if (WorldWallSweep((uintptr_t)g_boss.lastBossPawn, gA, gB, 14.0f, ghp, ghn, &ght) && ght > 0.03f && ghn[2] >= 0.55f) {
+                                    if (isfinite(ghp[2])) gndZ = ghp[2];
+                                }
+                                float cPos[3] = { footX, footY, gndZ + 22.0f };
+                                if (ps && EngineSpawnEmitterAtLocation(wi, ps, cPos, zeroRot, 3.8f)) ++spawnedFx;
+                                if (expPs && expPs != ps && EngineSpawnEmitterAtLocation(wi, expPs, cPos, zeroRot, 4.2f)) ++spawnedFx;
+                                for (int ri = 0; ri < 6; ++ri) {
+                                    float ang = (float)ri * (kPi / 3.0f);
+                                    float rPos[3] = { bLoc.x + cosf(ang) * 280.0f, bLoc.y + sinf(ang) * 280.0f, gndZ + 22.0f };
+                                    if (ps && EngineSpawnEmitterAtLocation(wi, ps, rPos, zeroRot, 2.6f)) ++spawnedFx;
+                                    if (expPs && expPs != ps && (ri % 2 == 0) && EngineSpawnEmitterAtLocation(wi, expPs, rPos, zeroRot, 2.8f)) ++spawnedFx;
+                                }
+                                Log("boss: ability[0] Shockwave STOMP impact (hits=%d, fx=%d, gndZ=%.0f bLocZ=%.0f, ps=%08X, exp=%08X)",
+                                    hitCount, spawnedFx, gndZ, bLoc.z, (unsigned)ps, (unsigned)expPs);
+                            } else {
+                                Log("boss: ability[0] Shockwave STOMP impact (hits=%d, fx=%d, ps=%08X, exp=%08X)",
+                                    hitCount, spawnedFx, (unsigned)ps, (unsigned)expPs);
                             }
                         }
-                        if (!spawnedProj && s_disProjCls) {
-                            float spLoc[3] = {
-                                bLoc.x + dir[0] * 260.0f,
-                                bLoc.y + dir[1] * 260.0f,
-                                bLoc.z + 220.0f + dir[2] * 260.0f
-                            };
-                            constexpr float kUURad = 32768.0f / 3.14159265f;
-                            int spRot[3] = {
-                                (int)(asinf(std::max(-0.99f, std::min(0.99f, dir[2]))) * kUURad),
-                                (int)(atan2f(dir[1], dir[0]) * kUURad),
-                                0
-                            };
-                            spawnedProj = EngineSpawnActor(s_disProjCls, spLoc, spRot, g_boss.lastBossPawn, true);
-                            if (spawnedProj && IsLiveObject(spawnedProj)) {
-                                if (oOwnerA >= 0) *(volatile uint32_t*)(spawnedProj + oOwnerA) = (uint32_t)g_boss.lastBossPawn;
-                                if (oInstA >= 0)  *(volatile uint32_t*)(spawnedProj + oInstA)  = (uint32_t)g_boss.lastBossPawn;
-                                if (oVelA >= 0) {
-                                    float v[3] = { dir[0] * 2800.0f, dir[1] * 2800.0f, dir[2] * 2800.0f };
-                                    memcpy((void*)(spawnedProj + oVelA), v, 12);
-                                }
-                                uintptr_t fnInit = EngineFindFunctionOnClass(ObjClass(spawnedProj), "Init");
-                                if (fnInit && EngineFuncParmsSize(fnInit) == 12) {
-                                    float initDir[3] = { dir[0], dir[1], dir[2] };
-                                    EngineProcessEvent(spawnedProj, fnInit, initDir);
-                                }
-                            }
+                        if (VRIsRunningOrFake()) {
+                            VRHaptic(0, 1.0f, 0.32f);
+                            VRHaptic(1, 1.0f, 0.32f);
                         }
+                        VRSound(kSndTake);
                     }
-                    if (VRIsRunningOrFake()) VRHaptic(0, 0.75f, 0.16f);
-                    VRSound(kSndThrow);
-                    Log("boss: ability[1] TransformDisruptor proj=%08X (native=%d) dir=(%.2f,%.2f,%.2f) cd=14s",
-                        (unsigned)spawnedProj, usedNative ? 1 : 0, dir[0], dir[1], dir[2]);
+                    if (g_stompElapsed >= kStompDur) g_stompActive = false;
+                }
+            }
+            // Manage Barrage burst window & prevent unrestricted manual use of the OP rapid-fire Gatling weapon
+            if (g_boss.inTank && g_barrageActive) {
+                g_barrageActive = false;
+                g_barrageRemSec = 0.0f;
+                g_ab1Cd = kAb1MaxCd;
+            }
+            if (g_barrageActive) {
+                g_barrageRemSec -= stepDt;
+                if (g_barrageRemSec <= 0.0f) {
+                    g_barrageActive = false;
+                    g_barrageRemSec = 0.0f;
+                    g_ab1Cd = kAb1MaxCd;
+                    WeaponsSelectBossBarrage(false);
+                    VRSound(kSndDisarm);
+                    Log("boss: ability[1] BARRAGE ended -> cooldown %.1fs", kAb1MaxCd);
+                }
+            } else if (!g_boss.inTank) {
+                // Keep primary Heavy Cannon [0] active whenever Barrage ability is not active
+                const DWORD wepInterval = (now - s_lastFormSwitchAt < 3000u) ? 200u : 250u;
+                if (now - s_lastFormWepCheckAt >= wepInterval) {
+                    s_lastFormWepCheckAt = now;
+                    EnsureDestroyerFormWeapon(g_boss.lastBossPawn, false, false);
                 }
             }
         }
@@ -2713,6 +3140,13 @@ void BossModeTick(void* /*viewTarget*/, void* pcPtr, float dt)
             NetPublishBossPacket(pkt);
         }
     }
+}
+
+bool BossModeStompProgress(float& t01Out)
+{
+    if (!g_stompActive) { t01Out = 0.0f; return false; }
+    t01Out = std::min(std::max(g_stompElapsed / kStompDur, 0.0f), 1.0f);
+    return true;
 }
 
 void BossModeDebugCommand(const char* sub)

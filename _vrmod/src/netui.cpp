@@ -849,6 +849,12 @@ void PatchAccountNamesPopup()
     Log("netui: suppressed offline Demonware AccountNamesFailed popup (+0x28B008)");
 }
 
+static uint32_t __fastcall HookDemonwareNatType(void* self, void* /*edx*/)
+{
+    if (!self) return 1; // NAT_Open when offline Demonware NAT client is NULL (prevents EditGameMode C0000005 crash)
+    return *(uint32_t*)((uint8_t*)self + 0x1C);
+}
+
 void PatchLobbyChecks()
 {
     if (g_lobbyPatched) return;
@@ -863,6 +869,22 @@ void PatchLobbyChecks()
         VirtualProtect(at, p.n, old, &old);
         FlushInstructionCache(GetCurrentProcess(), at, p.n);
         Log("netui: OpenPartyLobby %s skipped (+0x%X)", p.what, p.rva);
+    }
+    // Fix offline Demonware GetNATType null-deref crash at TWFC.exe+92079A when opening "Create Server"
+    {
+        static const uint8_t kNatSig[17] = {
+            0x55, 0x8B, 0xEC, 0x51, 0x89, 0x4D, 0xFC, 0x8B, 0x45, 0xFC,
+            0x8B, 0x40, 0x1C, 0x8B, 0xE5, 0x5D, 0xC3
+        };
+        uint8_t* natFn = (uint8_t*)(base + 0x920790);
+        uint8_t cur[17] = {};
+        if (ReadMem((uintptr_t)natFn, cur, sizeof cur) && !memcmp(cur, kNatSig, sizeof kNatSig)) {
+            void* origNat = nullptr;
+            if (MH_CreateHook(natFn, (void*)HookDemonwareNatType, &origNat) == MH_OK &&
+                MH_EnableHook(natFn) == MH_OK) {
+                Log("netui: patched offline Demonware GetNATType null-deref (+0x920790)");
+            }
+        }
     }
     g_lobbyPatched = true;
 }
@@ -1287,7 +1309,9 @@ bool PlaylistsOpen(void* view)
     return view && GxReadBool(view, path, &open) && open;
 }
 
-// Rename native "Закрытая игра" / "Private Match" / "Private Game" -> "Создать сервер" / "Create Server"
+// Rename native "Закрытый матч" / "Закрытая игра" / "Private Match" / "Private Game" -> "Создать игру" / "Create Game"
+std::string GxReadStr(void* view, const std::string& path);
+
 static bool RewritePrivateMatchStr(std::wstring& s)
 {
     if (s.empty()) return false;
@@ -1298,7 +1322,8 @@ static bool RewritePrivateMatchStr(std::wstring& s)
         else if (c == 0x0401) c = 0x0451;
     }
     const bool isRu = (lo.find(L"\x0437\x0430\x043A\x0440\x044B\x0442") != std::wstring::npos &&
-                       lo.find(L"\x0438\x0433\x0440") != std::wstring::npos);
+                       (lo.find(L"\x043C\x0430\x0442\x0447") != std::wstring::npos ||
+                        lo.find(L"\x0438\x0433\x0440") != std::wstring::npos));
     const bool isEn = (lo.find(L"private match") != std::wstring::npos ||
                        lo.find(L"private game") != std::wstring::npos);
     if (!isRu && !isEn) return false;
@@ -1311,10 +1336,10 @@ static bool RewritePrivateMatchStr(std::wstring& s)
     }
     if (letters == 0) upper = false;
     if (isRu) {
-        s = upper ? L"\x0421\x041E\x0417\x0414\x0410\x0422\x042C \x0421\x0415\x0420\x0412\x0415\x0420"
-                  : L"\x0421\x043E\x0437\x0434\x0430\x0442\x044C \x0441\x0435\x0440\x0432\x0435\x0440";
+        s = upper ? L"\x0421\x041E\x0417\x0414\x0410\x0422\x042C \x0418\x0413\x0420\x0423"
+                  : L"\x0421\x043E\x0437\x0434\x0430\x0442\x044C \x0438\x0433\x0440\x0443";
     } else {
-        s = upper ? L"CREATE SERVER" : L"Create Server";
+        s = upper ? L"CREATE GAME" : L"Create Game";
     }
     return true;
 }
@@ -1328,18 +1353,17 @@ static void PatchPrivateMatchMenuLabels(void* view)
     s_nextPatch = now + 400;
     static const char* const kBtns[] = {
         "privateGame_mc", "privateMatch_mc", "hostGame_mc", "createGame_mc",
-        "listItem0_mc", "listItem1_mc", "listItem2_mc", "listItem3_mc", "listItem4_mc"
+        "listItem0_mc", "listItem1_mc", "listItem2_mc", "listItem3_mc",
+        "listItem4_mc", "listItem5_mc", "listItem6_mc", "listItem7_mc"
     };
     static const char* const kFields[] = {
-        "label_txt.text", "textField.text", "button_mc.label_txt.text", "text_txt.text"
+        "label_txt.text", "textField.text", "button_mc.label_txt.text", "text_txt.text", "label.text", "text"
     };
-    char path[200];
-    for (const char* btn : kBtns) {
+    auto tryPatchClip = [&](const std::string& clipPath) {
         for (const char* fld : kFields) {
-            sprintf_s(path, "%s.%s.%s", kPartyMenu, btn, fld);
-            std::string cur = GxGetStr(view, path);
-            if (cur.empty() || cur == "(failed)" || cur == "undefined") continue;
-            // Decode UTF-8 -> wstring
+            std::string path = clipPath + "." + fld;
+            std::string cur = GxReadStr(view, path);
+            if (cur.empty()) continue;
             int wn = MultiByteToWideChar(CP_UTF8, 0, cur.c_str(), -1, nullptr, 0);
             if (wn <= 1) continue;
             std::wstring ws(wn - 1, L'\0');
@@ -1349,10 +1373,20 @@ static void PatchPrivateMatchMenuLabels(void* view)
                 if (un > 1) {
                     std::string utf8(un - 1, '\0');
                     WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), -1, &utf8[0], un, nullptr, nullptr);
-                    GxSetText(view, path, utf8.c_str());
+                    GxSetText(view, path.c_str(), utf8.c_str());
                 }
             }
         }
+    };
+    for (const char* btn : kBtns)
+        tryPatchClip(std::string(kPartyMenu) + "." + btn);
+    for (int d = 1; d <= 40; ++d) {
+        std::string p = GxClipAtDepth(view, kPartyMenu, d - 16384);
+        if (!p.empty()) tryPatchClip(p);
+    }
+    for (int d = 0; d <= 20; ++d) {
+        std::string p = GxClipAtDepth(view, kPartyMenu, d);
+        if (!p.empty()) tryPatchClip(p);
     }
 }
 
@@ -1722,8 +1756,9 @@ bool OnReadValue(uintptr_t obj, uintptr_t func, void* parms)
             return true;
         }
     }
-    // Catch any native string lookup returning "Закрытая игра" / "Private Match" / "Private Game"
-    if (ContainsCI(key, "<Strings:") || ContainsCI(key, "Private")) {
+    // Catch any native string lookup returning "Закрытый матч" / "Закрытая игра" / "Private Match" / "Private Game"
+    if (ContainsCI(key, "<Strings:") || ContainsCI(key, "Private") || ContainsCI(key, "Match") ||
+        ContainsCI(key, "Lobby") || ContainsCI(key, "Party") || ContainsCI(key, "$UIText")) {
         CallOrigPe(obj, func, parms);
         std::wstring cur = ArgStrW(parms, ret);
         if (RewritePrivateMatchStr(cur)) SetRetStr(parms, ret, cur);
@@ -1756,7 +1791,8 @@ std::wstring ArgStrW(const void* parms, const Parm* p)
 {
     const uint8_t* at = (const uint8_t*)parms + p->off;
     if (!_stricmp(p->cls, "StrProperty")) return ReadFStrW(at);
-    return AsOffsets(*p) ? ReadFStrW(at + g_asStrOff) : std::wstring();
+    if (!AsOffsets(*p)) return std::wstring();
+    return (at[g_asTypeOff] == 3) ? ReadFStrW(at + g_asStrOff) : std::wstring();
 }
 
 // a string from the menus' ActionScript may come back as our UTF-8 bytes read through the ANSI code page
@@ -3209,9 +3245,10 @@ int GlOurMap(int id)
 void GlOpen(int mode)
 {
     const std::string tag = NetModeTag(mode);
+    const std::string lobbyTag = NetModeIsBoss(mode) ? "TDM" : tag;
     char url[192];
     sprintf_s(url, "UI_Lobby_m?Game=TransContent.%s?GameModeTag=%s?listen",
-              tag == "DM" ? "TnGameLobbyGameFreeForAll" : "TnGameLobbyGameTeam", tag.c_str());
+              tag == "DM" ? "TnGameLobbyGameFreeForAll" : "TnGameLobbyGameTeam", lobbyTag.c_str());
     GlReset();
     g_glMode = mode;
     g_glSince = GetTickCount();
@@ -3277,7 +3314,7 @@ bool OnGlReadValue(uintptr_t obj, uintptr_t func, void* parms)
     std::wstring ans;
     const std::string tag = NetModeTag(g_glMode);
     if (ContainsCI(m, ":GameTeamStatus>")) ans = tag == "DM" ? L"GTS_FreeForAllGame" : L"GTS_TeamGame";
-    else if (ContainsCI(m, ":MapCompatibilityTag>")) ans = W(tag);
+    else if (ContainsCI(m, ":MapCompatibilityTag>")) ans = W(NetModeIsBoss(g_glMode) ? "TDM" : tag);
     else if (ContainsCI(m, ":MapSelectionMethod>")) ans = L"1";
     else return false;
     if (!GlGri()) return false;
@@ -3338,6 +3375,7 @@ bool OnGlReadColl(uintptr_t obj, uintptr_t func, void* parms)
     CallOrigPe(obj, func, parms);
     const bool ours = GlOurMap(id) >= 0;
     if (!ours) SetRetStr(parms, ret, L"");
+    else if (NetModeIsBoss(g_glMode)) SetRetStr(parms, ret, L"TDM,DM,DOM,CTF,EXT,KOTH");
     char key[16];
     sprintf_s(key, "%c%d;", ours ? '+' : '-', id);
     if (g_glListed.find(key) == std::string::npos) {

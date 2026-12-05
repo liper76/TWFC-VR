@@ -333,6 +333,7 @@ void WeaponsInstall();
 void WeaponsUpdate(void* pawn);             // game thread, once per frame (null = not in first person)
 void WeaponsGetList(WeaponList& out);       // any thread
 void WeaponsSelect(int index);              // switch to that weapon of the list (presses "next weapon" until it is in hand)
+void WeaponsSelectBossBarrage(bool enable);
 void WeaponsSetMeleeHand(int hand);         // -1 = put away, 0 = left, 1 = right hand holds the melee weapon
 int WeaponsMeleeHand();                     // the hand asked for (-1 = none)
 int WeaponsMeleeHeld();                     // the hand the melee weapon is in right now (-1 = none)
@@ -342,7 +343,7 @@ bool WeaponsIsMeleeComp(void* comp);        // ik.cpp: that component is the mel
 bool WeaponsIsFlipped(void* comp);          // ik.cpp: a punch with the empty left hand moved that component to the left side
 bool WeaponsIsAttached(void* mesh, void* comp);
 int WeaponsWorldLineCheck(void* hit, void* source, const float* end, const float* start, unsigned flags, const float* extent);
-void WeaponsSetVehicleShot(bool valid, const float origin[3], const float dir[3]);   // vehicle weapon hitscan redirect to right-hand ray
+void WeaponsSetVehicleShot(bool valid, const float origin[3], const float dir[3], const float* optTarget = nullptr);   // vehicle weapon hitscan/projectile redirect to right-hand ray
 void WeaponsRequestDetonate();              // detonate active sticky grenades (TnWeaponGrenadeLauncherBase)
 // ik.cpp: attach/detach through the original engine functions (not seen by the hooks)
 void WeaponsAttachOriginal(void* mesh, void* comp, unsigned bone, const float* loc, const int* rot, const float* scale);
@@ -610,6 +611,10 @@ bool EngineSuppressActorPawnCollision(uintptr_t actor, uintptr_t pawn, SavedActo
 void EngineRestoreActorPawnCollision(SavedActorCollision& saved);
 uintptr_t EngineSpawnActor(uintptr_t cls, const float loc[3], const int rot[3], uintptr_t instigator = 0, bool noCollisionFail = true);
 uintptr_t EngineSpawnArmorDebris(const float pos[3], const float vel[3], int plateIdx, bool autobot);
+bool      EngineRBLevelOrientation(uintptr_t primComp, float yawRad, float maxTiltRad);
+uintptr_t EngineFindShockwaveParticleSystem();
+uintptr_t EngineFindExplosionParticleSystem();
+bool      EngineSpawnEmitterAtLocation(uintptr_t worldInfo, uintptr_t particleSys, const float loc[3], const int rot[3], float scale = 1.0f);
 
 bool WorldWallHit(uintptr_t source, const float a[3], const float b[3], float* t, uintptr_t* actor = nullptr);
 bool WorldWallSweep(uintptr_t source, const float a[3], const float b[3], float halfExtent,

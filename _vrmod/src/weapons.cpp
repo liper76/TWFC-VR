@@ -359,6 +359,14 @@ static bool OffWheelClass(const wchar_t* cls)
     return false;
 }
 
+static void* g_bossBarrageWep = nullptr;
+
+static bool IsDestroyerBarrageWeaponClass(const wchar_t* cls)
+{
+    if (!cls) return false;
+    return wcsstr(cls, L"TankRobotGatling") != nullptr || wcsstr(cls, L"TankRobotMachineGun") != nullptr;
+}
+
 static bool IsVehicleWeaponClass(const wchar_t* cls)
 {
     if (!cls) return false;
@@ -427,6 +435,11 @@ void UpdateList(uint8_t* pawn, bool vehicle, DWORD now)
         if (!cls) continue;
         bool guessVehicle = IsVehicleWeaponClass(cls);
         bool isVehWep = Contains(g_vehicleWeapons, 16, w) || guessVehicle;
+        // Destroyer's rapid-fire Gatling is now the [LB] Barrage ability — keep it off the weapon wheel!
+        if (IsDestroyerBarrageWeaponClass(cls)) {
+            g_bossBarrageWep = w;
+            continue;
+        }
         // grenades are thrown with their own button, the "next weapon" button never reaches them
         bool grenade = GrenadeWeaponClass(cls);
         bool wrongForm = vehicle
@@ -485,7 +498,13 @@ void UpdateSwitch(uint8_t* pawn, DWORD now)
         g_want = nullptr;
         return;
     }
-    if (!g_pressAt) g_switchStart = cur;
+    if (!g_pressAt) {
+        g_switchStart = cur;
+        uint8_t* inv = *(uint8_t**)(pawn + kPawnInvManager);
+        if (inv && IsLiveObject((uintptr_t)inv) && IsLiveObject((uintptr_t)want)) {
+            EngineSetCurrentWeapon((uintptr_t)inv, (uintptr_t)want);
+        }
+    }
     // one press at a time: wait until the weapon has changed (or a second has passed)
     if (g_pressAt && cur == g_pressFrom && now - g_pressAt < 1200) return;
     if (g_pressAt && now - g_pressAt < 250) return;
@@ -733,7 +752,8 @@ void WeaponsInstall()
 bool g_debugGod;   // debug "god 1|0": the player's health kept up (tests in a boss fight; not saved)
 
 static bool  g_vehShotValid;
-static float g_vehShotStart[3], g_vehShotDir[3];
+static bool  g_vehShotHasTarget;
+static float g_vehShotStart[3], g_vehShotDir[3], g_vehShotTarget[3];
 static volatile DWORD g_vehShotTick;
 
 static void RedirectVehicleProjectiles(uint8_t* pawn, DWORD now)
@@ -741,11 +761,12 @@ static void RedirectVehicleProjectiles(uint8_t* pawn, DWORD now)
     if (!g_vehShotValid || (now - g_vehShotTick) >= 350 || !pawn) return;
     static uintptr_t s_done[32] = {};
     static int s_doneNext = 0;
-    float dAim = CameraAimHitMeters() > 2.0f ? CameraAimHitMeters() * fmaxf(g_cfg.worldScale, 50.0f) : 12000.0f;
+    float dAim = CameraAimHitMeters() > 2.0f ? CameraAimHitMeters() * fmaxf(CameraEffectiveWorldScale(), 50.0f) : 12000.0f;
+    if (dAim < 800.0f) dAim = 800.0f;
     float target[3] = {
-        g_vehShotStart[0] + g_vehShotDir[0] * dAim,
-        g_vehShotStart[1] + g_vehShotDir[1] * dAim,
-        g_vehShotStart[2] + g_vehShotDir[2] * dAim
+        g_vehShotHasTarget ? g_vehShotTarget[0] : (g_vehShotStart[0] + g_vehShotDir[0] * dAim),
+        g_vehShotHasTarget ? g_vehShotTarget[1] : (g_vehShotStart[1] + g_vehShotDir[1] * dAim),
+        g_vehShotHasTarget ? g_vehShotTarget[2] : (g_vehShotStart[2] + g_vehShotDir[2] * dAim)
     };
     uint8_t* world = *(uint8_t**)kGWorld;
     uint8_t** levels = world ? *(uint8_t***)(world + kWorldLevels) : nullptr;
@@ -1089,20 +1110,28 @@ static PFN_WorldLineCheck g_origWorldLineCheck;
 static float g_shotStart[3], g_shotDir[3];
 static volatile DWORD g_shotTick;
 
-void WeaponsSetVehicleShot(bool valid, const float origin[3], const float dir[3])
+void WeaponsSetVehicleShot(bool valid, const float origin[3], const float dir[3], const float* optTarget)
 {
     if (!valid || !origin || !dir) {
         g_vehShotValid = false;
+        g_vehShotHasTarget = false;
         return;
     }
     float len = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
     if (len < 1e-4f) {
         g_vehShotValid = false;
+        g_vehShotHasTarget = false;
         return;
     }
     for (int k = 0; k < 3; k++) {
         g_vehShotStart[k] = origin[k];
         g_vehShotDir[k]   = dir[k] / len;
+    }
+    if (optTarget) {
+        for (int k = 0; k < 3; k++) g_vehShotTarget[k] = optTarget[k];
+        g_vehShotHasTarget = true;
+    } else {
+        g_vehShotHasTarget = false;
     }
     g_vehShotTick = GetTickCount();
     g_vehShotValid = true;
@@ -1212,6 +1241,18 @@ void WeaponsSelect(int index)
     g_tries = 5;
     g_pressAt = 0;
     g_want = g_listWeapon[index];
+}
+
+void WeaponsSelectBossBarrage(bool enable)
+{
+    if (enable) {
+        if (!g_bossBarrageWep) return;
+        g_tries = 5;
+        g_pressAt = 0;
+        g_want = g_bossBarrageWep;
+    } else {
+        WeaponsSelect(0);
+    }
 }
 
 void WeaponsSetMeleeHand(int hand)

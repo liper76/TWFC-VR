@@ -50,7 +50,12 @@ constexpr uint32_t kRvaDisconnectFront     = 0x0198B40u;
 constexpr uint32_t kRvaOfflineLoginKick    = 0x021E6E0u;
 constexpr uint32_t kRvaOfflineClientKick   = 0x021E880u;
 constexpr uint32_t kRvaOfflineSessionKick  = 0x021EA30u;
+constexpr uint32_t kRvaOfflineLoginPopup1  = 0x021D880u;
+constexpr uint32_t kRvaOfflineLoginPopup2  = 0x021DC10u;
+constexpr uint32_t kRvaOfflineLoginPopup3  = 0x021DE10u;
 constexpr uint32_t kRvaValidateSessionUid  = 0x021DDA0u;
+constexpr uint32_t kRvaMsgBoxPc            = 0x0E87C10u;
+constexpr uint32_t kRvaMsgBoxUi            = 0x00DBB90u;
 constexpr uint32_t kRvaQuitMsgBoxTick      = 0x023AD90u;
 constexpr uint32_t kRvaDwPortLoad          = 0x0E36605u;
 
@@ -458,7 +463,13 @@ uintptr_t g_origOfflineLoginKick = 0;
 uintptr_t g_origOfflineClientKick = 0;
 typedef void(__fastcall* OfflineSessionKickFn_t)(void* selfPlus10, void* edx);
 OfflineSessionKickFn_t g_origOfflineSessionKick = nullptr;
+typedef void(__fastcall* OfflineLoginPopupFn_t)(void* selfPlus10, void* edx, uint32_t arg1);
+OfflineLoginPopupFn_t g_origOfflineLoginPopup1 = nullptr;
+OfflineLoginPopupFn_t g_origOfflineLoginPopup2 = nullptr;
+OfflineLoginPopupFn_t g_origOfflineLoginPopup3 = nullptr;
 uintptr_t g_origValidateSessionUid = 0;
+uintptr_t g_origMsgBoxPc = 0;
+uintptr_t g_origMsgBoxUi = 0;
 typedef void(__fastcall* QuitMsgBoxTickFn_t)(void* self, void* edx, uint32_t arg1);
 QuitMsgBoxTickFn_t g_origQuitMsgBoxTick = nullptr;
 bool g_disconnectHookInstalled = false;
@@ -588,7 +599,7 @@ void __fastcall HookQuitMsgBoxTick(void* self, void* edx, uint32_t arg1)
 // When offline over TcpNetDriver, no Demonware session exists so it returns 0 and the host kicks the client + closes
 // ControlChannel (leaving State=USOCK_Closed). Returning 1 when ShouldSuppressOfflineKick allows lets BanList (+0xE890C0) still enforce bans.
 
-static bool ShouldSuppressOfflineKick(const char* kind, uint32_t rva, const void* selfPlus10)
+static bool ShouldSuppressOfflineKick(const char* kind, uint32_t rva, const void* selfPlus10, bool suppressOfflineMenu = false)
 {
     const DWORD now = GetTickCount();
     const bool entering = (g_lobbyEntryUntil != 0 && (int)(g_lobbyEntryUntil - now) > 0);
@@ -598,7 +609,7 @@ static bool ShouldSuppressOfflineKick(const char* kind, uint32_t rva, const void
     bool hasNetDriver = false;
     ReadGWorldNetState(&nmWorld, &hasNetDriver);
     const int nm = (nmSelf >= 0) ? nmSelf : (nmWorld >= 0 ? nmWorld : LiveGameNetMode());
-    if (g_tcpPatched && !voluntary && (nm >= 2 || hasNetDriver || entering)) {
+    if (g_tcpPatched && !voluntary && (suppressOfflineMenu || nm >= 2 || hasNetDriver || entering)) {
         static DWORD lastLog = 0;
         static uint32_t lastRva = 0;
         if (now - lastLog > 1500 || lastRva != rva) {
@@ -691,6 +702,157 @@ void __fastcall HookOfflineSessionKick(void* selfPlus10, void* edx)
     g_origOfflineSessionKick(selfPlus10, edx);
 }
 
+void __fastcall HookOfflineLoginPopup1(void* selfPlus10, void* edx, uint32_t arg1)
+{
+    if (ShouldSuppressOfflineKick("login-popup1", kRvaOfflineLoginPopup1, selfPlus10, true)) return;
+    g_origOfflineLoginPopup1(selfPlus10, edx, arg1);
+}
+
+void __fastcall HookOfflineLoginPopup2(void* selfPlus10, void* edx, uint32_t arg1)
+{
+    if (ShouldSuppressOfflineKick("login-popup2", kRvaOfflineLoginPopup2, selfPlus10, true)) return;
+    g_origOfflineLoginPopup2(selfPlus10, edx, arg1);
+}
+
+void __fastcall HookOfflineLoginPopup3(void* selfPlus10, void* edx, uint32_t arg1)
+{
+    if (ShouldSuppressOfflineKick("login-popup3", kRvaOfflineLoginPopup3, selfPlus10, true)) return;
+    g_origOfflineLoginPopup3(selfPlus10, edx, arg1);
+}
+
+static bool ReadLowerFStringSafe(const void* fstrPtr, wchar_t* out, size_t cap)
+{
+    if (!out || cap < 2) return false;
+    out[0] = 0;
+    if ((uintptr_t)fstrPtr < 0x10000u) return false;
+    __try {
+        struct FStrRaw { const wchar_t* data; int32_t num; int32_t max; };
+        const FStrRaw* fs = (const FStrRaw*)fstrPtr;
+        if ((uintptr_t)fs->data < 0x10000u || fs->num <= 1 || fs->num >= 2048 || fs->max < fs->num) return false;
+        size_t len = (size_t)(fs->num - 1);
+        if (len >= cap) len = cap - 1;
+        for (size_t i = 0; i < len; ++i) {
+            wchar_t ch = fs->data[i];
+            if (!ch) { len = i; break; }
+            out[i] = (wchar_t)towlower(ch);
+        }
+        out[len] = 0;
+        return len > 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out[0] = 0;
+        return false;
+    }
+}
+
+static bool __cdecl ShouldSuppressOfflineMsgBox(uint32_t rva, const void* s0Ptr, const void* s1Ptr)
+{
+    if (!g_tcpPatched) return false;
+    const DWORD now = GetTickCount();
+    const bool entering = (g_lobbyEntryUntil != 0 && (int)(g_lobbyEntryUntil - now) > 0);
+    const bool voluntary = !entering && (g_voluntaryLeaveUntil != 0 && (int)(g_voluntaryLeaveUntil - now) > 0);
+    if (voluntary) return false;
+
+    wchar_t b0[512] = {}, b1[512] = {};
+    const bool has0 = ReadLowerFStringSafe(s0Ptr, b0, sizeof(b0) / sizeof(b0[0]));
+    const bool has1 = ReadLowerFStringSafe(s1Ptr, b1, sizeof(b1) / sizeof(b1[0]));
+    if (!has0 && !has1) return false;
+
+    auto containsAny = [](const wchar_t* s, const wchar_t* const* terms, size_t count) -> bool {
+        if (!s || !s[0]) return false;
+        for (size_t i = 0; i < count; ++i) {
+            if (wcsstr(s, terms[i])) return true;
+        }
+        return false;
+    };
+
+    static const wchar_t* const kOfflineTerms[] = {
+        L"\x0432\x043E\x0439\x0442\x0438 \x0432 \x0441\x0438\x0441\x0442\x0435\x043C\x0443",       // войти в систему
+        L"\x0434\x043B\x044F \x0438\x0433\x0440\x044B \x0432 \x0441\x0435\x0442\x0438",           // для игры в сети
+        L"\x0441\x0435\x0442\x0435\x0432\x043E\x0435 \x0441\x043E\x0435\x0434\x0438\x043D\x0435\x043D\x0438\x0435", // сетевое соединение
+        L"\x0443\x0447\x0435\x0442\x043D",                                                       // учетн
+        L"\x0443\x0447\x0451\x0442\x043D",                                                       // учётн
+        L"signed in", L"sign in", L"log in", L"play online", L"online service",
+        L"network cable", L"connection to the server", L"demonware"
+    };
+    static const wchar_t* const kConnTitles[] = {
+        L"\x043E\x0448\x0438\x0431\x043A\x0430 \x0441\x043E\x0435\x0434\x0438\x043D\x0435\x043D\x0438\x044F", // ошибка соединения
+        L"connection failed", L"connection error"
+    };
+    static const wchar_t* const kKeepReasons[] = {
+        L"host", L"\x0445\x043E\x0441\x0442",       // хост
+        L"kick", L"\x0438\x0441\x043A\x043B\x044E\x0447", // исключ
+        L"full", L"\x0437\x0430\x043F\x043E\x043B\x043D", // заполн
+        L"version", L"\x0432\x0435\x0440\x0441"     // верс
+    };
+
+    bool suppress = containsAny(b0, kOfflineTerms, sizeof(kOfflineTerms) / sizeof(kOfflineTerms[0])) ||
+                    containsAny(b1, kOfflineTerms, sizeof(kOfflineTerms) / sizeof(kOfflineTerms[0]));
+    if (!suppress && has0 && has1) {
+        const bool isConnTitle = containsAny(b0, kConnTitles, sizeof(kConnTitles) / sizeof(kConnTitles[0])) ||
+                                 containsAny(b1, kConnTitles, sizeof(kConnTitles) / sizeof(kConnTitles[0]));
+        const bool keepReal = containsAny(b0, kKeepReasons, sizeof(kKeepReasons) / sizeof(kKeepReasons[0])) ||
+                              containsAny(b1, kKeepReasons, sizeof(kKeepReasons) / sizeof(kKeepReasons[0]));
+        if (isConnTitle && !keepReal) suppress = true;
+    }
+
+    if (suppress) {
+        static DWORD lastLog = 0;
+        if (now - lastLog > 1200) {
+            lastLog = now;
+            Log("net: suppressed offline login popup (RVA +0x%X) title='%ls' body='%ls'", rva, b0, b1);
+        }
+    }
+    return suppress;
+}
+
+__declspec(naked) void HookMsgBoxPcStub()
+{
+    __asm {
+        pushad
+        pushfd
+        mov eax, [esp + 0x28]
+        push eax
+        push edx
+        push 0x0E87C10
+        call ShouldSuppressOfflineMsgBox
+        add esp, 12
+        test al, al
+        jz pass_through
+        popfd
+        popad
+        ret 4
+    pass_through:
+        popfd
+        popad
+        jmp dword ptr [g_origMsgBoxPc]
+    }
+}
+
+__declspec(naked) void HookMsgBoxUiStub()
+{
+    __asm {
+        pushad
+        pushfd
+        mov ecx, [esp + 0x2C]
+        mov eax, [esp + 0x28]
+        push ecx
+        push eax
+        push 0x00DBB90
+        call ShouldSuppressOfflineMsgBox
+        add esp, 12
+        test al, al
+        jz pass_through
+        popfd
+        popad
+        mov eax, 0x10
+        ret 0xC
+    pass_through:
+        popfd
+        popad
+        jmp dword ptr [g_origMsgBoxUi]
+    }
+}
+
 void InstallDisconnectHook()
 {
     if (g_disconnectHookInstalled) return;
@@ -757,6 +919,44 @@ void InstallDisconnectHook()
         Log("net: OfflineSessionKick hook=%s (RVA +0x%X)", ss == MH_OK ? "ok" : "fail", kRvaOfflineSessionKick);
     } else {
         Log("net: OfflineSessionKick hook skipped (unexpected bytes at RVA +0x%X)", kRvaOfflineSessionKick);
+    }
+
+    auto installPopupHook = [&](const char* name, uint32_t rva, const uint8_t want[16],
+                                OfflineLoginPopupFn_t hookFn, OfflineLoginPopupFn_t* origOut) {
+        uint8_t* p = base + rva;
+        if (!memcmp(p, want, 16)) {
+            MH_STATUS hs = MH_CreateHook(p, (void*)hookFn, (void**)origOut);
+            if (hs == MH_OK) hs = MH_EnableHook(p);
+            Log("net: %s hook=%s (RVA +0x%X)", name, hs == MH_OK ? "ok" : "fail", rva);
+        } else {
+            Log("net: %s hook skipped (unexpected bytes at RVA +0x%X)", name, rva);
+        }
+    };
+    static const uint8_t kWantPop1[16] = { 0x81, 0xEC, 0x20, 0x01, 0x00, 0x00, 0x53, 0x55, 0x8B, 0xE9, 0x8B, 0x85, 0x88, 0x00, 0x00, 0x00 };
+    static const uint8_t kWantPop2[16] = { 0x83, 0xEC, 0x60, 0x53, 0x8B, 0xD9, 0x8B, 0x83, 0x88, 0x00, 0x00, 0x00, 0x85, 0xC0, 0x74, 0x17 };
+    static const uint8_t kWantPop3[16] = { 0x83, 0xEC, 0x74, 0x53, 0x55, 0x8B, 0xE9, 0x8B, 0x85, 0x88, 0x00, 0x00, 0x00, 0x33, 0xDB, 0x56 };
+    installPopupHook("OfflineLoginPopup1", kRvaOfflineLoginPopup1, kWantPop1, HookOfflineLoginPopup1, &g_origOfflineLoginPopup1);
+    installPopupHook("OfflineLoginPopup2", kRvaOfflineLoginPopup2, kWantPop2, HookOfflineLoginPopup2, &g_origOfflineLoginPopup2);
+    installPopupHook("OfflineLoginPopup3", kRvaOfflineLoginPopup3, kWantPop3, HookOfflineLoginPopup3, &g_origOfflineLoginPopup3);
+
+    uint8_t* mp = base + kRvaMsgBoxPc;
+    static const uint8_t kWantMsgPc[16] = { 0x51, 0x57, 0x8B, 0xF8, 0x8B, 0x87, 0x88, 0x00, 0x00, 0x00, 0x85, 0xC0, 0x74, 0x0F, 0x80, 0xB8 };
+    if (!memcmp(mp, kWantMsgPc, 16)) {
+        MH_STATUS mps = MH_CreateHook(mp, (void*)HookMsgBoxPcStub, (void**)&g_origMsgBoxPc);
+        if (mps == MH_OK) mps = MH_EnableHook(mp);
+        Log("net: MsgBoxPc hook=%s (RVA +0x%X)", mps == MH_OK ? "ok" : "fail", kRvaMsgBoxPc);
+    } else {
+        Log("net: MsgBoxPc hook skipped (unexpected bytes at RVA +0x%X)", kRvaMsgBoxPc);
+    }
+
+    uint8_t* mu = base + kRvaMsgBoxUi;
+    static const uint8_t kWantMsgUi[16] = { 0x51, 0x57, 0x6A, 0x00, 0x68, 0xF8, 0x66, 0x65, 0x12, 0x68, 0x9C, 0xF6, 0xB6, 0x12, 0xE8, 0xFD };
+    if (!memcmp(mu, kWantMsgUi, 16)) {
+        MH_STATUS mus = MH_CreateHook(mu, (void*)HookMsgBoxUiStub, (void**)&g_origMsgBoxUi);
+        if (mus == MH_OK) mus = MH_EnableHook(mu);
+        Log("net: MsgBoxUi hook=%s (RVA +0x%X)", mus == MH_OK ? "ok" : "fail", kRvaMsgBoxUi);
+    } else {
+        Log("net: MsgBoxUi hook skipped (unexpected bytes at RVA +0x%X)", kRvaMsgBoxUi);
     }
 }
 
@@ -1035,7 +1235,8 @@ std::string BuildTravelUrl(int modeIdx, int mapIdx)
         if (o.timeLimit > 0) rules += "?TimeLimit=" + std::to_string(o.timeLimit * 60);
         if (o.pointsToWin > 0) rules += "?PointsToWin=" + std::to_string(o.pointsToWin);
     } else if (kModes[m].group == kMapBoss) {
-        rules += "?TimeLimit=360?BossMode=1";
+        const int bossSec = (o.timeLimit > 0) ? (o.timeLimit * 60) : 360;
+        rules += "?TimeLimit=" + std::to_string(bossSec) + "?BossMode=1";
         rules += "?BossFaction=" + std::to_string(o.bossFaction ? 1 : 0);
         rules += "?BossRot=" + std::to_string(o.bossSelection ? 1 : 0);
     }

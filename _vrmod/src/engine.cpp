@@ -1523,13 +1523,22 @@ uintptr_t EngineFindAnimSlotOnComp(uintptr_t skelComp)
     if (oNodeSkel == -2) oNodeSkel = PropOffset("Engine.AnimNode.SkelComponent");
     if (!clsSlot || !IsObj(clsSlot)) clsSlot = FindObject("AnimNodeSlot", FindObject("Class"));
     if (oNodeSkel < 0 || !clsSlot) return 0;
+    uintptr_t best = 0, first = 0;
+    int bestScore = -1;
     uint32_t cnt = ObjCount();
     for (uint32_t i = 0; i < cnt; ++i) {
         uintptr_t o = ObjAt(i);
         if (!o || !IsObj(o) || !IsA(o, clsSlot)) continue;
-        if (U32(o + oNodeSkel) == skelComp) return o;
+        if (U32(o + oNodeSkel) != skelComp) continue;
+        if (!first) first = o;
+        char nm[96] = "";
+        ObjName(o, nm, sizeof nm);
+        int score = 0;
+        if (SubCI(nm, "FullBody") || SubCI(nm, "Transform") || SubCI(nm, "Base") || SubCI(nm, "Main")) score = 10;
+        else if (!SubCI(nm, "Upper") && !SubCI(nm, "Face") && !SubCI(nm, "Additive") && !SubCI(nm, "Weapon")) score = 5;
+        if (score > bestScore) { bestScore = score; best = o; }
     }
-    return 0;
+    return best ? best : first;
 }
 
 bool EngineTickReverseSlotAnim(uintptr_t skelComp, uint32_t animFName, float normForward01)
@@ -1609,21 +1618,36 @@ bool EngineTickReverseSlotAnim(uintptr_t skelComp, uint32_t animFName, float nor
                 }
             }
         }
-        float startT = (tHide > 0.25f) ? std::min(tHide - 0.25f, 1.15f) : (len * 0.35f);
-        startT = std::min(std::max(startT, 0.35f), 1.25f);
+        float startT = (tHide > 0.35f) ? std::min(tHide - 0.05f, len * 0.85f) : (len * 0.85f);
+        startT = std::min(std::max(startT, 0.65f), len * 0.92f);
         s_cachedStartT = startT;
         Log("engine: reverse tf window startT=%.3fs (tHide=%.3fs, len=%.3fs)", startT, tHide, len);
     }
-    // Scrub smoothly back to t=0.0f (the pristine assembled Tank pose), well below any ToggleHidden notify
+    // Scrub smoothly back to t=0.0f (the pristine assembled Tank pose) via SetPosition(revT, false)
+    // so UE3 invalidates the bone pose cache every frame WITHOUT firing ToggleHidden notifies!
     float revT = s_cachedStartT * (1.0f - p01);
     if (oRate >= 0) {
-        float z = 0.0f;
-        memcpy((void*)(node + oRate), &z, 4);
+        float tiny = 0.0001f;
+        memcpy((void*)(node + oRate), &tiny, 4);
     }
     if (oPlay >= 0 && mPlay) *(volatile uint32_t*)(node + oPlay) |= mPlay;
     if (oLoop >= 0 && mLoop) *(volatile uint32_t*)(node + oLoop) &= ~mLoop;
-    if (oPrevT >= 0) memcpy((void*)(node + oPrevT), &revT, 4);
-    memcpy((void*)(node + oCurT), &revT, 4);
+    static uintptr_t s_fnSetPos = 0;
+    static uint16_t s_szSetPos = 0;
+    if (!s_fnSetPos || !IsObj(s_fnSetPos)) {
+        uintptr_t fnCls = FindObject("Function", FindObject("Class"));
+        s_fnSetPos = fnCls ? FindObject("Engine.AnimNodeSequence.SetPosition", fnCls) : 0;
+        if (s_fnSetPos) s_szSetPos = EngineFuncParmsSize(s_fnSetPos);
+    }
+    if (s_fnSetPos && s_szSetPos >= 4 && s_szSetPos <= 16) {
+        alignas(16) uint8_t pbuf[16] = {};
+        memcpy(pbuf, &revT, 4);
+        // bFireNotifies = false (zeroed)
+        EngineProcessEvent(node, s_fnSetPos, pbuf);
+    } else {
+        if (oPrevT >= 0) memcpy((void*)(node + oPrevT), &revT, 4);
+        memcpy((void*)(node + oCurT), &revT, 4);
+    }
     return true;
 }
 
@@ -1747,11 +1771,298 @@ bool EngineRBClampUpwardVel(uintptr_t primComp, const float curVelUU[3], float m
         float clamped[3] = { curVelUU[0], curVelUU[1], maxUpZ };
         if (EngineRBSetLinearVelocity(primComp, clamped, 0)) did = true;
     }
-    if (maxAngSpeed >= 0.0f) {
+    if (maxAngSpeed >= 0.0f && maxAngSpeed <= 1.0f) {
         float zeroW[3] = { 0.0f, 0.0f, 0.0f };
-        if (maxAngSpeed < 0.05f && EngineRBSetAngularVelocity(primComp, zeroW, 0)) did = true;
+        if (EngineRBSetAngularVelocity(primComp, zeroW, 0)) did = true;
     }
     return did;
+}
+
+bool EngineRBLevelOrientation(uintptr_t primComp, float yawRad, float maxTiltRad)
+{
+    if (!primComp || !IsObj(primComp)) return false;
+    float m[16] = {};
+    if (!EngineCompLocalToWorld(primComp, m)) return false;
+    // Local Z axis in world space is m[8..10]; check if tilted past maxTiltRad
+    float zLen = sqrtf(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+    if (zLen < 1e-4f) return false;
+    float upZ = m[10] / zLen;
+    if (upZ >= cosf(maxTiltRad)) return false;
+    float halfY = yawRad * 0.5f;
+    float levelQ[4] = { 0.0f, 0.0f, sinf(halfY), cosf(halfY) };
+    bool ok = EngineRBSetRotation(primComp, levelQ, 0);
+    float zeroW[3] = { 0.0f, 0.0f, 0.0f };
+    EngineRBSetAngularVelocity(primComp, zeroW, 0);
+    return ok;
+}
+
+uintptr_t EngineFindShockwaveParticleSystem()
+{
+    static uintptr_t s_cached = 0;
+    if (s_cached && IsObj(s_cached)) return s_cached;
+    s_cached = 0;
+    uintptr_t clsPS = FindObject("ParticleSystem", FindObject("Class"));
+    if (!clsPS) return 0;
+    struct Cand { uintptr_t obj; int score; char path[192]; };
+    Cand top[8] = {};
+    int topN = 0;
+    uint32_t cnt = ObjCount();
+    for (uint32_t i = 0; i < cnt; ++i) {
+        uintptr_t o = ObjAt(i);
+        if (!o || !IsObj(o) || !IsA(o, clsPS)) continue;
+        char path[192] = "";
+        if (!ObjPath(o, path, sizeof path) || !path[0]) continue;
+        if (SubCI(path, "Default__")) continue;
+        int score = 0;
+        if (SubCI(path, "Shockwave")) score += 45;
+        if (SubCI(path, "Stomp") || SubCI(path, "GroundSlam") || SubCI(path, "Slam")) score += 40;
+        if (SubCI(path, "SoldierTank")) score += 20;
+        if (SubCI(path, "Explosion") || SubCI(path, "Explode")) score += 22;
+        if (SubCI(path, "TankCannon") || SubCI(path, "Rocket")) score += 16;
+        if (SubCI(path, "Impact") || SubCI(path, "Debris") || SubCI(path, "Blast")) score += 14;
+        if (SubCI(path, "Warcry") || SubCI(path, "Ring") || SubCI(path, "Wave")) score += 12;
+        if (SubCI(path, "_Trail") || SubCI(path, "Tracer") || SubCI(path, "Muzzle") ||
+            SubCI(path, "Casing") || SubCI(path, "Shell") || SubCI(path, "HUD") || SubCI(path, "Icon"))
+            score -= 35;
+        if (score <= 0) continue;
+        if (topN < 8 || score > top[topN - 1].score) {
+            int pos = topN < 8 ? topN++ : 7;
+            while (pos > 0 && score > top[pos - 1].score) {
+                top[pos] = top[pos - 1];
+                --pos;
+            }
+            top[pos].obj = o;
+            top[pos].score = score;
+            memcpy(top[pos].path, path, sizeof(path));
+        }
+    }
+    uintptr_t best = (topN > 0) ? top[0].obj : 0;
+    int bestScore = (topN > 0) ? top[0].score : 0;
+    if (!best) {
+        uintptr_t warCdo = FindObject("TransGame.Default__TnAbilityWarcry");
+        int oEff = PropOffset("TransGame.TnAbility.OnTriggerEffect");
+        if (warCdo && oEff >= 0) {
+            uintptr_t eff = U32(warCdo + oEff);
+            if (eff && IsObj(eff) && IsA(eff, clsPS)) best = eff;
+        }
+    }
+    s_cached = best;
+    for (int i = 0; i < topN; ++i) {
+        Log("engine: ps cand[%d] score=%d obj=%08X path=%s", i, top[i].score, (unsigned)top[i].obj, top[i].path);
+    }
+    if (best) {
+        char p[192] = "";
+        ObjPath(best, p, sizeof p);
+        Log("engine: shockwave ParticleSystem=%08X (score=%d, path=%s)", (unsigned)best, bestScore, p);
+    }
+    return best;
+}
+
+uintptr_t EngineFindExplosionParticleSystem()
+{
+    static uintptr_t s_cachedExp = 0;
+    if (s_cachedExp && IsObj(s_cachedExp)) return s_cachedExp;
+    s_cachedExp = 0;
+    uintptr_t clsPS = FindObject("ParticleSystem", FindObject("Class"));
+    if (!clsPS) return 0;
+    struct Cand { uintptr_t obj; int score; char path[192]; };
+    Cand top[5] = {};
+    int topN = 0;
+    uint32_t cnt = ObjCount();
+    for (uint32_t i = 0; i < cnt; ++i) {
+        uintptr_t o = ObjAt(i);
+        if (!o || !IsObj(o) || !IsA(o, clsPS)) continue;
+        char path[192] = "";
+        if (!ObjPath(o, path, sizeof path) || !path[0]) continue;
+        if (SubCI(path, "Default__")) continue;
+        int score = 0;
+        if (SubCI(path, "Explosion") || SubCI(path, "Explode")) score += 45;
+        if (SubCI(path, "Blast") || SubCI(path, "Detonat")) score += 30;
+        if (SubCI(path, "TankCannon") || SubCI(path, "Rocket") || SubCI(path, "Artillery") || SubCI(path, "Grenade")) score += 24;
+        if (SubCI(path, "SoldierTank") || SubCI(path, "Destroyer")) score += 16;
+        if (SubCI(path, "Shockwave") || SubCI(path, "Fire") || SubCI(path, "Burst")) score += 12;
+        if (SubCI(path, "_Trail") || SubCI(path, "Tracer") || SubCI(path, "Muzzle") ||
+            SubCI(path, "Casing") || SubCI(path, "Shell") || SubCI(path, "HUD") ||
+            SubCI(path, "Icon") || SubCI(path, "Small") || SubCI(path, "Sparks"))
+            score -= 40;
+        if (score <= 0) continue;
+        if (topN < 5 || score > top[topN - 1].score) {
+            int pos = topN < 5 ? topN++ : 4;
+            while (pos > 0 && score > top[pos - 1].score) {
+                top[pos] = top[pos - 1];
+                --pos;
+            }
+            top[pos].obj = o;
+            top[pos].score = score;
+            memcpy(top[pos].path, path, sizeof(path));
+        }
+    }
+    uintptr_t best = (topN > 0) ? top[0].obj : 0;
+    s_cachedExp = best;
+    for (int i = 0; i < topN; ++i) {
+        Log("engine: exp cand[%d] score=%d obj=%08X path=%s", i, top[i].score, (unsigned)top[i].obj, top[i].path);
+    }
+    return best;
+}
+
+bool EngineSpawnEmitterAtLocation(uintptr_t worldInfo, uintptr_t particleSys, const float loc[3], const int rot[3], float scale)
+{
+    if (!worldInfo || !particleSys || !loc || !IsObj(worldInfo) || !IsObj(particleSys)) return false;
+    if (!isfinite(loc[0]) || !isfinite(loc[1]) || !isfinite(loc[2])) return false;
+
+    static bool s_init = false;
+    static uintptr_t s_emCls = 0, s_defEm = 0, s_defPsc = 0;
+    static uintptr_t s_fnSetTpl = 0, s_fnActSys = 0, s_fnSetHidden = 0;
+    static uint16_t s_szSetTpl = 0, s_szActSys = 0, s_szSetHidden = 0;
+    static int s_offSetTpl = -1, s_offActReset = -1, s_offHidden = -1;
+    static uint32_t mActReset = 0, mHiddenArg = 0;
+    static int oPsc = -1, oTpl = -1, oDrawScale = -1, oLifeSpan = -1, oAutoAct = -1;
+    static int oPscScale = -1, oPscNeedsReatt = -1, oEmInst = -1, oPscIsAct = -1, oPscAtt = -1, oPscSup = -1;
+    static uint32_t mAutoAct = 0, mPscNeedsReatt = 0, mPscIsAct = 0, mPscAtt = 0, mPscSup = 0;
+    static bool s_loggedOnce = false;
+
+    auto resolvePscFuncs = [&](uintptr_t pscCls) {
+        if (!pscCls || !IsObj(pscCls)) return;
+        if (!s_fnSetTpl) {
+            s_fnSetTpl = EngineFindFunctionOnClass(pscCls, "SetTemplate");
+            if (s_fnSetTpl) {
+                s_szSetTpl  = EngineFuncParmsSize(s_fnSetTpl);
+                s_offSetTpl = EngineFuncParamOffset(s_fnSetTpl, "NewTemplate");
+                if (s_offSetTpl < 0) s_offSetTpl = EngineFuncParamOffset(s_fnSetTpl, "Template");
+                if (s_offSetTpl < 0 && s_szSetTpl >= 4 && s_szSetTpl <= 32) s_offSetTpl = 0;
+            }
+        }
+        if (!s_fnActSys) {
+            s_fnActSys = EngineFindFunctionOnClass(pscCls, "ActivateSystem");
+            if (s_fnActSys) {
+                s_szActSys = EngineFuncParmsSize(s_fnActSys);
+                s_offActReset = EngineFuncParamOffset(s_fnActSys, "bReset", &mActReset);
+            }
+        }
+    };
+
+    if (!s_init) {
+        s_init = true;
+        s_emCls  = FindObject("Engine.EmitterSpawnable");
+        s_defEm  = s_emCls ? FindObject("Engine.Default__EmitterSpawnable") : 0;
+        s_defPsc = s_defEm ? FindObject("Engine.Default__EmitterSpawnable.ParticleSystemComponent0") : 0;
+        if (!s_emCls) {
+            s_emCls  = FindObject("Engine.Emitter");
+            s_defEm  = s_emCls ? FindObject("Engine.Default__Emitter") : 0;
+            s_defPsc = s_defEm ? FindObject("Engine.Default__Emitter.ParticleSystemComponent0") : 0;
+        }
+        oPsc           = PropOffset("Engine.Emitter.ParticleSystemComponent");
+        oTpl           = PropOffset("Engine.ParticleSystemComponent.Template");
+        oDrawScale     = PropOffset("Engine.Actor.DrawScale");
+        oLifeSpan      = PropOffset("Engine.Actor.LifeSpan");
+        oAutoAct       = PropOffset("Engine.ParticleSystemComponent.bAutoActivate", &mAutoAct);
+        oPscScale      = PropOffset("Engine.PrimitiveComponent.Scale");
+        oPscNeedsReatt = PropOffset("Engine.ActorComponent.bNeedsReattach", &mPscNeedsReatt);
+        oEmInst        = PropOffset("Engine.ParticleSystemComponent.EmitterInstances");
+        oPscIsAct      = PropOffset("Engine.ParticleSystemComponent.bIsActive", &mPscIsAct);
+        oPscAtt        = PropOffset("Engine.ActorComponent.bAttached", &mPscAtt);
+        oPscSup        = PropOffset("Engine.ParticleSystemComponent.bSuppressSpawning", &mPscSup);
+        uintptr_t pscCls = FindObject("Engine.ParticleSystemComponent");
+        if (!pscCls && s_defPsc && IsObj(s_defPsc)) pscCls = ObjClass(s_defPsc);
+        resolvePscFuncs(pscCls);
+        if (s_emCls) {
+            s_fnSetHidden = EngineFindFunctionOnClass(s_emCls, "SetHidden");
+            if (s_fnSetHidden) {
+                s_szSetHidden = EngineFuncParmsSize(s_fnSetHidden);
+                s_offHidden = EngineFuncParamOffset(s_fnSetHidden, "bNewHidden", &mHiddenArg);
+            }
+        }
+        Log("engine: EmitterSpawnable=%08X def=%08X defPsc=%08X oPsc=0x%X oTpl=0x%X setTpl=%08X(%u) act=%08X(%u)",
+            (unsigned)s_emCls, (unsigned)s_defEm, (unsigned)s_defPsc, oPsc, oTpl,
+            (unsigned)s_fnSetTpl, (unsigned)s_szSetTpl, (unsigned)s_fnActSys, (unsigned)s_szActSys);
+    }
+    if (!s_emCls || !IsObj(s_emCls)) return false;
+
+    const float wantScale = fminf(fmaxf(scale, 0.1f), 12.0f);
+    uint32_t origTpl = 0;
+    float origScale = 1.0f, origPscScale = 1.0f;
+    uint32_t origAuto = 0, origDefFlags = 0, origPscFlags = 0;
+    const bool tweakTpl      = (s_defPsc && IsObj(s_defPsc) && oTpl >= 0);
+    const bool tweakDs       = (s_defEm  && IsObj(s_defEm)  && oDrawScale >= 0);
+    const bool tweakAuto     = (s_defPsc && IsObj(s_defPsc) && oAutoAct >= 0 && mAutoAct);
+    const bool tweakDefHid   = (s_defEm  && IsObj(s_defEm));
+    const bool tweakPscHid   = (s_defPsc && IsObj(s_defPsc));
+    const bool tweakPscScale = (s_defPsc && IsObj(s_defPsc) && oPscScale >= 0);
+    if (tweakTpl)      { origTpl = U32(s_defPsc + oTpl); *(volatile uint32_t*)(s_defPsc + oTpl) = (uint32_t)particleSys; }
+    if (tweakDs)       { Rd(s_defEm + oDrawScale, &origScale, 4); *(volatile float*)(s_defEm + oDrawScale) = wantScale; }
+    if (tweakPscScale) { Rd(s_defPsc + oPscScale, &origPscScale, 4); *(volatile float*)(s_defPsc + oPscScale) = wantScale; }
+    if (tweakAuto)     { origAuto = U32(s_defPsc + oAutoAct); *(volatile uint32_t*)(s_defPsc + oAutoAct) = (origAuto | mAutoAct) & ~mPscSup; }
+    if (tweakDefHid)   { origDefFlags = U32(s_defEm + 0x78u); *(volatile uint32_t*)(s_defEm + 0x78u) = origDefFlags & ~5u; }
+    if (tweakPscHid)   { origPscFlags = U32(s_defPsc + 0xF0u); *(volatile uint32_t*)(s_defPsc + 0xF0u) = origPscFlags & ~4u; }
+
+    int useRot[3] = { rot ? rot[0] : 0, rot ? rot[1] : 0, rot ? rot[2] : 0 };
+    uintptr_t act = EngineSpawnActor(s_emCls, loc, useRot, 0, true);
+
+    if (tweakTpl)      *(volatile uint32_t*)(s_defPsc + oTpl) = origTpl;
+    if (tweakDs)       *(volatile float*)(s_defEm + oDrawScale) = origScale;
+    if (tweakPscScale) *(volatile float*)(s_defPsc + oPscScale) = origPscScale;
+    if (tweakAuto)     *(volatile uint32_t*)(s_defPsc + oAutoAct) = origAuto;
+    if (tweakDefHid)   *(volatile uint32_t*)(s_defEm + 0x78u) = origDefFlags;
+    if (tweakPscHid)   *(volatile uint32_t*)(s_defPsc + 0xF0u) = origPscFlags;
+
+    if (!act || !IsObj(act)) return false;
+
+    *(volatile uint32_t*)(act + 0x78u) &= ~5u;   // clear bStatic + bHidden fallback
+    if (s_fnSetHidden && s_szSetHidden <= 16) {
+        alignas(16) uint8_t hbuf[16] = {};
+        (void)s_offHidden; (void)mHiddenArg;
+        EngineProcessEvent(act, s_fnSetHidden, hbuf);
+    }
+    if (oDrawScale >= 0) *(volatile float*)(act + oDrawScale) = wantScale;
+    if (oLifeSpan >= 0)  *(volatile float*)(act + oLifeSpan)  = 4.0f;
+
+    uintptr_t psc = (oPsc >= 0) ? U32(act + oPsc) : 0;
+    if (psc && IsObj(psc)) {
+        if (!s_fnSetTpl || !s_fnActSys) resolvePscFuncs(ObjClass(psc));
+        *(volatile uint32_t*)(psc + 0xF0u) &= ~4u;   // clear PrimitiveComponent.HiddenGame
+        if (oPscScale >= 0) *(volatile float*)(psc + oPscScale) = wantScale;
+        if (oAutoAct >= 0 && mAutoAct) {
+            uint32_t av = U32(psc + oAutoAct) | mAutoAct;
+            *(volatile uint32_t*)(psc + oAutoAct) = av;
+        }
+        if (s_fnSetTpl && s_szSetTpl >= 4 && s_szSetTpl <= 64 && s_offSetTpl >= 0 && (uint16_t)(s_offSetTpl + 4) <= s_szSetTpl) {
+            if (oTpl >= 0) *(volatile uint32_t*)(psc + oTpl) = 0;   // ensure SetTemplate initializes rather than early-returning
+            alignas(16) uint8_t tbuf[64] = {};
+            uint32_t ps32 = (uint32_t)particleSys;
+            memcpy(tbuf + s_offSetTpl, &ps32, 4);
+            EngineProcessEvent(psc, s_fnSetTpl, tbuf);
+        } else if (oTpl >= 0) {
+            *(volatile uint32_t*)(psc + oTpl) = (uint32_t)particleSys;
+        }
+        if (s_fnActSys && s_szActSys <= 64) {
+            alignas(16) uint8_t abuf[64] = {};
+            if (s_offActReset >= 0 && mActReset && (uint16_t)(s_offActReset + 4) <= s_szActSys) {
+                memcpy(abuf + s_offActReset, &mActReset, 4);
+            } else if (s_szActSys >= 4) {
+                uint32_t one = 1;
+                memcpy(abuf, &one, 4);
+            }
+            EngineProcessEvent(psc, s_fnActSys, abuf);
+        }
+        if (oPscNeedsReatt >= 0 && mPscNeedsReatt) {
+            uint32_t nv = U32(psc + oPscNeedsReatt) | mPscNeedsReatt;
+            *(volatile uint32_t*)(psc + oPscNeedsReatt) = nv;
+        }
+    }
+
+    if (!s_loggedOnce) {
+        s_loggedOnce = true;
+        uint32_t postTpl = (psc && IsObj(psc) && oTpl >= 0) ? U32(psc + oTpl) : 0;
+        uint32_t emInstN = (psc && IsObj(psc) && oEmInst >= 0) ? U32(psc + oEmInst + 4) : 0;
+        int isAtt = (psc && IsObj(psc) && oPscAtt >= 0 && mPscAtt && (U32(psc + oPscAtt) & mPscAtt)) ? 1 : 0;
+        int isAct = (psc && IsObj(psc) && oPscIsAct >= 0 && mPscIsAct && (U32(psc + oPscIsAct) & mPscIsAct)) ? 1 : 0;
+        int isHid = (psc && IsObj(psc) && (U32(psc + 0xF0u) & 4u)) ? 1 : 0;
+        int isSup = (psc && IsObj(psc) && oPscSup >= 0 && mPscSup && (U32(psc + oPscSup) & mPscSup)) ? 1 : 0;
+        Log("engine: spawned EmitterSpawnable=%08X psc=%08X ps=%08X postTpl=%08X emInst=%u att=%d act=%d hid=%d sup=%d scale=%.2f at (%.0f,%.0f,%.0f)",
+            (unsigned)act, (unsigned)psc, (unsigned)particleSys, (unsigned)postTpl,
+            emInstN, isAtt, isAct, isHid, isSup, wantScale, loc[0], loc[1], loc[2]);
+    }
+    return true;
 }
 
 void EngineDumpMeshBones(uintptr_t skelMesh, const char* tag)

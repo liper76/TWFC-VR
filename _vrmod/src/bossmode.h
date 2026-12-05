@@ -21,11 +21,14 @@ bool BossModeLocalIsBoss();
 bool BossModeIsDestroyerPawn(uintptr_t pawn);
 bool BossModeIsInTank();
 bool BossModeReverseTfActive();
+bool BossModeStompProgress(float& t01Out);
 bool BossModeBossIsAutobot();
 uint8_t BossModeArmorIntactMask();
 bool BossModeTankLockoutActive(float* outRemSec = nullptr);
 
 bool BossModeGetHudState(VrNetBossPkt& out, bool& outIsBoss);
+bool BossModeGetAbilityHud(float& outAb0Cd, float& outAb0Max, float& outAb1Cd, float& outAb1Max,
+                           bool& outBarrageActive, float& outBarrageRemSec, float& outBarrageMaxSec);
 bool BossModeShouldForceThirdPerson(uintptr_t pawn);
 
 // VR Grab & Throw hooks for Destroyer Robot form (called by pull.cpp)

@@ -2803,7 +2803,7 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
             if (ReadActorLocation(viewTarget, pL) && fabsf(g_plCylCenterDeltaUU.load(std::memory_order_relaxed)) < 1.0f &&
                 g_plLegTuck01.load(std::memory_order_relaxed) < 0.02f && g_pl.crouchDropUU < 10.0f) {
                 const float maxProbe = destGiant ? 1400.0f : 420.0f;
-                const float minValid = destGiant ? 360.0f : 55.0f;
+                const float minValid = destGiant ? 45.0f : 55.0f;
                 const float maxValid = destGiant ? 1050.0f : 360.0f;
                 float pA[3] = { pL.x, pL.y, pL.z }, pB[3] = { pL.x, pL.y, pL.z - maxProbe };
                 float hp[3] = {}, hn[3] = {}, ht = 1.0f;
@@ -2816,16 +2816,17 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
                 }
             }
         }
-        // True Destroyer head height above feet (~1400-1480 uu) minus live floor distance (~500 uu) -> eyes sit in Destroyer's head
+        // True Destroyer head height above feet -> eyes sit right at Destroyer's visor (1.15x body scale, middle ground height)
         if (destGiant) {
             float headH = IKRobotHeadAboveFeet();
-            if (headH < 900.0f) headH = 1420.0f;
-            effEyeUp = fminf(fmaxf(headH - s_floorDist, 760.0f), 1020.0f);
-            effEyeFwd = fmaxf(g_cfg.eyeForward * 3.0f, 165.0f);
+            if (headH < 900.0f) headH = 1612.0f;
+            float standEyeH = headH * 1.15f - 25.0f;
+            effEyeUp = fminf(fmaxf(standEyeH - s_floorDist, 1180.0f), 1780.0f);
+            effEyeFwd = fmaxf(g_cfg.eyeForward * 2.5f, 145.0f);
         }
         float eyeToFloorUU = s_floorDist + effEyeUp;
         const float safeStandM = fmaxf(floorStandM, 1.42f);
-        float floorScale = fminf(fmaxf(eyeToFloorUU / safeStandM, 130.0f), destGiant ? 1150.0f : 215.0f);
+        float floorScale = fminf(fmaxf(eyeToFloorUU / safeStandM, 130.0f), destGiant ? 1680.0f : 215.0f);
         const float rSpan = IKRobotArmSpan();
         if (rSpan > 40.0f && !destGiant) {
             float spanCap = (rSpan / fmaxf(g_cfg.userArmSpan, 1.45f)) * 1.05f;
@@ -3002,7 +3003,9 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
                 } else if (g_pl.stickCrouchM < -0.001f) {
                     g_pl.stickCrouchM = fminf(0.0f, g_pl.stickCrouchM + standHeightM * 2.5f * pdt);
                 }
-                float clampedRelM = fminf(fmaxf(physRelM + g_pl.stickCrouchM, minRelM), 0.0f);
+                // 9 cm standing deadzone so standing normally or looking down at your legs produces ZERO crouch bend
+                const float effPhysRelM = fminf(physRelM + 0.09f, 0.0f);
+                float clampedRelM = fminf(fmaxf(effPhysRelM + g_pl.stickCrouchM, minRelM), 0.0f);
                 if (g_pl.dbgCrouchFrac >= 0.0f) clampedRelM = -g_pl.dbgCrouchFrac * standHeightM * 0.72f;
                 const float dropM = fmaxf(-clampedRelM, 0.0f);
                 g_pl.crouchFrac01 = fminf(fmaxf(dropM / fmaxf(standHeightM * 0.72f, 0.25f), 0.0f), 1.0f);
@@ -3026,8 +3029,33 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
             if (!vehicle && !onTurret) {
                 const float plCylDelta = g_plCylCenterDeltaUU.load(std::memory_order_relaxed);
                 const float plLandDip  = g_plLandDipUU.load(std::memory_order_relaxed);
-                const float baseShiftZ = (-plCylDelta) + g_pl.crouchBaseShiftUU - plLandDip * 0.68f;
+                float baseShiftZ = (-plCylDelta) + g_pl.crouchBaseShiftUU - plLandDip * 0.68f;
                 want.z += baseShiftZ;
+                // Ceiling head collision: only true flat overhead ceilings (chn[2] < -0.82), tight 4 uu ray from shoulder height
+                // so slanted wall bevels/pipes near walls NEVER squish the character into the floor!
+                {
+                    const float headMargin = isDestroyer ? 55.0f : 18.0f;
+                    const float sweepR = 4.0f;
+                    const float startZ = pawn.z + (isDestroyer ? 380.0f : 30.0f);
+                    const float minAllowedEyeZ = pawn.z + (isDestroyer ? 350.0f : 35.0f);
+                    const float rawEyeZ = want.z + head.z * ws;
+                    if (rawEyeZ > startZ + 10.0f) {
+                        float cA[3] = { want.x, want.y, startZ };
+                        float cB[3] = { want.x, want.y, rawEyeZ + headMargin };
+                        float chp[3] = {}, chn[3] = {}, cht = 1.0f;
+                        if (WorldWallSweep((uintptr_t)viewTarget, cA, cB, sweepR, chp, chn, &cht) &&
+                            cht < 0.99f && chn[2] < -0.82f) {
+                            const float maxEyeZ = fmaxf(chp[2] - headMargin, minAllowedEyeZ);
+                            const float excess = rawEyeZ - maxEyeZ;
+                            if (excess > 0.0f) {
+                                want.z -= excess;
+                                baseShiftZ -= excess;
+                                g_pl.crouchDropUU += excess;
+                                g_plHeadDropUU.store(g_pl.crouchDropUU, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                }
                 g_baseVertShiftUU.store(baseShiftZ, std::memory_order_relaxed);
             } else {
                 g_baseVertShiftUU.store(0.0f, std::memory_order_relaxed);
@@ -3058,7 +3086,7 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
                     const float pullUp = isDestroyer ? fminf(0.55f * ws, 260.0f) : (0.55f * ws);
                     Vec3 goal = (isDestroyer && vehicle)
                         ? Vec3{ pawn.x - cosf(liveYaw) * (pullBack + 280.0f), pawn.y - sinf(liveYaw) * (pullBack + 280.0f),
-                                pawn.z - 120.0f }
+                                pawn.z + pullUp + height * 0.45f }
                         : Vec3{ pawn.x - cosf(liveYaw) * pullBack, pawn.y - sinf(liveYaw) * pullBack,
                                 pawn.z + pullUp + (vehicle ? height : effEyeUp) * 0.50f };
                     float pa[3] = { want.x, want.y, want.z }, pb[3] = { goal.x, goal.y, goal.z };
@@ -3364,19 +3392,23 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
             shotRayO = { g_latchBase.x + hw.x, g_latchBase.y + hw.y, g_latchBase.z + hw.z };
             shotDir = Mul(body, XrRotToUE(QuatToMat(aR.qx, aR.qy, aR.qz, aR.qw))).col(0);
         }
+        static float s_tankHullYaw = 0.0f;
         if (destTank) {
             if (eye.eye == 0) {
                 float rawTurY = atan2f(shotDir.y, shotDir.x);
                 float rawTurP = asinf(fminf(fmaxf(shotDir.z, -0.999f), 0.999f));
                 rawTurP = fminf(fmaxf(rawTurP, -18.0f * 0.0174533f), 45.0f * 0.0174533f);
+                float rawHullY = atan2f(steerDir.y, steerDir.x);
                 if (!s_tankInit || s_tankPawn != viewTarget) {
                     s_tankPawn = viewTarget;
                     s_tankTurretYaw = rawTurY;
                     s_tankTurretPitch = rawTurP;
+                    int pRotInit[3] = {};
+                    s_tankHullYaw = ReadActorRotation(viewTarget, pRotInit) ? (pRotInit[1] * kUURotToRad) : rawHullY;
                     s_tankInit = true;
                 } else {
                     const float dtT = fminf(fmaxf(pairDtCur, 0.001f), 0.1f);
-                    // ONLY Tank cannon barrel has H + V aiming inertia (hull steering has no extra lag)
+                    // Heavy Tank cannon barrel H + V aiming inertia
                     const float kTur = 1.0f - expf(-dtT / 0.14f);
                     float dTurY = remainderf(rawTurY - s_tankTurretYaw, 6.2831853f) * kTur;
                     float maxTurY = (52.0f * 0.0174533f) * dtT;
@@ -3387,6 +3419,13 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
                     float maxTurP = (40.0f * 0.0174533f) * dtT;
                     if (fabsf(dTurP) > maxTurP) dTurP = copysignf(maxTurP, dTurP);
                     s_tankTurretPitch = fminf(fmaxf(s_tankTurretPitch + dTurP, -18.0f * 0.0174533f), 45.0f * 0.0174533f);
+
+                    // Heavy Tank hull/base yaw also rotates slowly toward head gaze (never snaps instantly)
+                    const float kHull = 1.0f - expf(-dtT / 0.26f);
+                    float dHullY = remainderf(rawHullY - s_tankHullYaw, 6.2831853f) * kHull;
+                    float maxHullY = (38.0f * 0.0174533f) * dtT;
+                    if (fabsf(dHullY) > maxHullY) dHullY = copysignf(maxHullY, dHullY);
+                    s_tankHullYaw = remainderf(s_tankHullYaw + dHullY, 6.2831853f);
                 }
                 g_tankTurretYawRad.store(s_tankTurretYaw, std::memory_order_relaxed);
                 g_tankTurretPitchRad.store(s_tankTurretPitch, std::memory_order_relaxed);
@@ -3459,16 +3498,17 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
         }
         rayToRot(shotRayO, shotDir, vehTop, shotP, shotY);
 
-        // Redirect vehicle hitscan traces dead onto the right-hand reticle target, AND use a 180 ms fire window
-        // so projectiles spawned right after trigger pull also inherit the exact right-hand shot aim.
-        Vec3 shotTarget = { shotRayO.x + shotDir.x * dHit, shotRayO.y + shotDir.y * dHit, shotRayO.z + shotDir.z * dHit };
+        // Redirect vehicle hitscan traces & dual-barrel projectiles dead onto the exact same world target point
+        const float dTarget = destTank ? fmaxf(dHit, 800.0f) : dHit;
+        Vec3 shotTarget = { shotRayO.x + shotDir.x * dTarget, shotRayO.y + shotDir.y * dTarget, shotRayO.z + shotDir.z * dTarget };
         Vec3 shotToTarget = { shotTarget.x - vehTop.x, shotTarget.y - vehTop.y, shotTarget.z - vehTop.z };
-        WeaponsSetVehicleShot(haveShotHand, &vehTop.x, &shotToTarget.x);
+        WeaponsSetVehicleShot(haveShotHand, &vehTop.x, &shotToTarget.x, &shotTarget.x);
 
-        // Never turn vehicle hull toward right-hand shot direction; Tank hull follows HEAD gaze directly while ONLY cannon barrel has inertia!
+        // Heavy Tank hull follows slow s_tankHullYaw; turret follows slow s_tankTurretYaw/Pitch
         const bool useShotAim = isTank && !destTank;
         int aimP = useShotAim ? shotP : steerP;
-        int aimY = useShotAim ? shotY : steerY;
+        int aimY = (destTank && s_tankInit) ? ((int)(s_tankHullYaw / kUURotToRad) & 0xFFFF)
+                                            : (useShotAim ? shotY : steerY);
         if (destTank || (!isTank && !isJet)) {
             aimP = 0;   // keep ground cars & Tank hull level when cruising/boosting/shooting
         }
@@ -3500,7 +3540,7 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
                 g_vehicleSteer = flat < 0.01f ? 0.0f : fminf(fmaxf(off / (25.0f * 0.0174533f), -1.0f), 1.0f);
             } else if (destTank && s_tankInit) {
                 int err = (short)(uint16_t)((aimY - vyaw) & 0xFFFF);
-                g_vehicleSteer = fminf(fmaxf(err * kUURotToRad / (28.0f * 0.0174533f), -0.55f), 0.55f);
+                g_vehicleSteer = fminf(fmaxf(err * kUURotToRad / (35.0f * 0.0174533f), -0.38f), 0.38f);
             } else {
                 int err = (short)(uint16_t)((steerY - vyaw) & 0xFFFF);
                 g_vehicleSteer = fminf(fmaxf(err * kUURotToRad / (25.0f * 0.0174533f), -1.0f), 1.0f);

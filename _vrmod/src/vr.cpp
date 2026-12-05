@@ -1785,7 +1785,10 @@ static void UpdateInput()
         const bool tankNow = vehicleNow && (IKVehicleIsTank() || isBossDest);
         const bool onTurretNow = WeaponsOnTurret();
         const bool robotPlay = gameplay && !g_setup.active && !WheelIsOpen() && !vehicleNow && !onTurretNow;
-        if (isBossDest && vehicleNow) p.bLeftTrigger = 0;   // Destroyer Tank has no boost button
+        if (isBossDest && vehicleNow && gameplay && !g_setup.active && !WheelIsOpen()) {
+            p.bLeftTrigger = 0;
+            p.wButtons &= ~XINPUT_GAMEPAD_A;   // Destroyer Tank has no boost or hover-jump thruster
+        }
         g_rightTrigHeld.store(gameplay && !g_setup.active && p.bRightTrigger > 40, std::memory_order_relaxed);
         const bool boostNow = gameplay && vehicleNow && !tankNow && !g_setup.active && g_cfg.vehicleLeftSteer != 0 &&
                               (p.bLeftTrigger > 30);
@@ -6521,24 +6524,42 @@ void VRForceControlBanner(int kind)
     g_debugBannerKind.store(kind, std::memory_order_relaxed);
 }
 
+static bool TryQueryInteractionProfile(char prof[256])
+{
+    __try {
+        PFN_xrGetCurrentInteractionProfile pGetProf = nullptr;
+        PFN_xrPathToString pPathToStr = nullptr;
+        if (XR_FAILED(xrGetInstanceProcAddr(xr.instance, "xrGetCurrentInteractionProfile", (PFN_xrVoidFunction*)&pGetProf)) || !pGetProf)
+            return false;
+        if (XR_FAILED(xrGetInstanceProcAddr(xr.instance, "xrPathToString", (PFN_xrVoidFunction*)&pPathToStr)) || !pPathToStr)
+            return false;
+        for (int h = 1; h >= 0; h--) {
+            if (!xr.hand[h]) continue;
+            XrInteractionProfileState st = { XR_TYPE_INTERACTION_PROFILE_STATE };
+            if (XR_SUCCEEDED(pGetProf(xr.session, xr.hand[h], &st)) && st.interactionProfile != XR_NULL_PATH) {
+                uint32_t outLen = 0;
+                if (XR_SUCCEEDED(pPathToStr(xr.instance, st.interactionProfile, 256, &outLen, prof)) && prof[0])
+                    return true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        prof[0] = 0;
+    }
+    return false;
+}
+
 static void DetectActiveController()
 {
     if (!xr.instance || !xr.session) return;
-    char prof[256] = {};
-    for (int h = 1; h >= 0; h--) {
-        if (!xr.hand[h]) continue;
-        XrInteractionProfileState st = { XR_TYPE_INTERACTION_PROFILE_STATE };
-        if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(xr.session, xr.hand[h], &st)) && st.interactionProfile != XR_NULL_PATH) {
-            uint32_t outLen = 0;
-            if (XR_SUCCEEDED(xrPathToString(xr.instance, st.interactionProfile, sizeof(prof), &outLen, prof)) && prof[0])
-                break;
-        }
-    }
     char sysName[XR_MAX_SYSTEM_NAME_SIZE] = {};
     if (xr.system) {
         XrSystemProperties sp = { XR_TYPE_SYSTEM_PROPERTIES };
         if (XR_SUCCEEDED(xrGetSystemProperties(xr.instance, xr.system, &sp)))
             strcpy_s(sysName, sizeof(sysName), sp.systemName);
+    }
+    char prof[256] = {};
+    if (!ContainsCI_VR(sysName, "MockXR")) {
+        TryQueryInteractionProfile(prof);
     }
 
     VRControllerType det = kCtrlQuest;
@@ -7013,6 +7034,37 @@ static bool CopyHud(ID3D11ShaderResourceView* srv, ID3D11ShaderResourceView* sub
         D3D11_VIEWPORT vp = { ax - ax * k, ay - ay * k, (float)cw * k, (float)ch * k, 0.0f, 1.0f };
         xr.blit.Draw(xr.device, imm, subs, g_hudChain.rtvs[idx], cw, ch, xr.linearize, true,
                      nullptr, true, false, 1.0f, nullptr, &vp, !srv);
+    }
+    // Embed Destroyer Boss Fight HUD directly into the native top-center HUD layer (no detached floating VR quad!)
+    {
+        VrNetBossPkt bst;
+        bool bIsBoss = false;
+        if (BossModeGetHudState(bst, bIsBoss)) {
+            static ID3D11Device* s_bhDev = nullptr;
+            static ID3D11Texture2D* s_bhTex = nullptr;
+            static ID3D11ShaderResourceView* s_bhSrv = nullptr;
+            static std::vector<uint32_t> s_bhPx;
+            if (s_bhDev != xr.device) {
+                SafeRelease(s_bhSrv); SafeRelease(s_bhTex);
+                s_bhDev = xr.device;
+                D3D11_TEXTURE2D_DESC td = { 512, 160, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, { 1, 0 },
+                                            D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+                if (SUCCEEDED(xr.device->CreateTexture2D(&td, nullptr, &s_bhTex)))
+                    xr.device->CreateShaderResourceView(s_bhTex, nullptr, &s_bhSrv);
+            }
+            if (s_bhTex && s_bhSrv) {
+                extern void RenderBossHudPixelsFwd(std::vector<uint32_t>& px, UINT W, UINT H, const VrNetBossPkt& st, bool isBoss, bool rgba);
+                RenderBossHudPixelsFwd(s_bhPx, 512, 160, bst, bIsBoss, false);
+                if (!s_bhPx.empty()) {
+                    imm->UpdateSubresource(s_bhTex, 0, nullptr, s_bhPx.data(), 512 * 4, 0);
+                    const float bw = (float)cw * 0.34f;
+                    const float bh = bw * (160.0f / 512.0f);
+                    D3D11_VIEWPORT vp = { ((float)cw - bw) * 0.5f, (float)ch * 0.03f, bw, bh, 0.0f, 1.0f };
+                    xr.blit.Draw(xr.device, imm, s_bhSrv, g_hudChain.rtvs[idx], cw, ch, xr.linearize, true,
+                                 nullptr, true, false, 1.0f, nullptr, &vp, false);
+                }
+            }
+        }
     }
     imm->Release();
     XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
@@ -8055,19 +8107,28 @@ static void RenderBossHudPixels(std::vector<uint32_t>& px, UINT W, UINT H, const
             RECT rXf = { 268, 112, (int)W - 18, 144 };
             DrawTextW(dc, Tr(L"\x0422\x0420\x0410\x041D\x0421\x0424\x041E\x0420\x041C.: LS / F", L"TRANSFORM: LS / F"), -1, &rXf, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         } else {
-            fillR(16, 112, 184, 144, RGB(20, 44, 52));
-            SelectObject(dc, smF); SetTextColor(dc, RGB(255, 198, 86));
-            RECT rC1 = { 18, 112, 182, 144 };
-            DrawTextW(dc, Tr(L"\x0423\x0414.\x0412\x041E\x041B\x041D\x0410 / EMP", L"SHOCKWAVE / EMP"), -1, &rC1, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            fillR(190, 112, 376, 144, st.tankLockRemSec > 0.05f ? RGB(92, 22, 22) : RGB(20, 44, 52));
-            SetTextColor(dc, st.tankLockRemSec > 0.05f ? RGB(255, 160, 140) : RGB(125, 245, 175));
-            RECT rC2 = { 192, 112, 374, 144 };
-            if (st.tankLockRemSec > 0.05f)
+            float ab0Cd = 0, ab0Max = 12, ab1Cd = 0, ab1Max = 16, barRem = 0, barMax = 3.5f;
+            bool barAct = false;
+            BossModeGetAbilityHud(ab0Cd, ab0Max, ab1Cd, ab1Max, barAct, barRem, barMax);
+            if (barAct) {
+                fillR(16, 112, 198, 144, RGB(96, 56, 12));
+                SelectObject(dc, smF); SetTextColor(dc, RGB(255, 224, 96));
+                swprintf_s(buf, Tr(L"[B] \x0417\x0410\x041B\x041F: %.1fs!", L"[B] BARRAGE: %.1fs!"), barRem);
+                RECT rB = { 18, 112, 196, 144 };
+                DrawTextW(dc, buf, -1, &rB, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            } else {
+                drawCd(16, 198, Tr(L"[B] \x0417\x0410\x041B\x041F", L"[B] BARRAGE"), ab1Cd, RGB(96, 225, 255));
+            }
+            drawCd(204, 366, Tr(L"[R3] \x0412\x041E\x041B\x041D\x0410", L"[R3] SLAM"), ab0Cd, RGB(255, 198, 86));
+            if (st.tankLockRemSec > 0.05f) {
+                fillR(372, 112, (int)W - 16, 144, RGB(92, 22, 22));
+                SelectObject(dc, smF); SetTextColor(dc, RGB(255, 160, 140));
                 swprintf_s(buf, Tr(L"\x0411\x041B\x041E\x041A: %.0fs", L"LOCK: %.0fs"), st.tankLockRemSec);
-            else
-                swprintf_s(buf, L"%ls", Tr(L"\x0422\x0410\x041D\x041A: \x0413\x041E\x0422\x041E\x0412", L"TANK: READY"));
-            DrawTextW(dc, buf, -1, &rC2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            drawCd(382, (int)W - 16, Tr(L"\x0425\x0412\x0410\x0422", L"GRAB"), st.cdGrab, RGB(255, 212, 110));
+                RECT rL = { 374, 112, (int)W - 18, 144 };
+                DrawTextW(dc, buf, -1, &rL, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            } else {
+                drawCd(372, (int)W - 16, Tr(L"\x0425\x0412\x0410\x0422", L"GRAB"), st.cdGrab, RGB(255, 212, 110));
+            }
         }
     }
 
@@ -8091,6 +8152,11 @@ static void RenderBossHudPixels(std::vector<uint32_t>& px, UINT W, UINT H, const
     SelectObject(dc, oldBmp);
     DeleteObject(bmp);
     DeleteDC(dc);
+}
+
+void RenderBossHudPixelsFwd(std::vector<uint32_t>& px, UINT W, UINT H, const VrNetBossPkt& st, bool isBoss, bool rgba)
+{
+    RenderBossHudPixels(px, W, H, st, isBoss, rgba);
 }
 
 static bool BuildBossHud(XrCompositionLayerQuad& q)
@@ -8949,9 +9015,8 @@ static void PresentStereo(ID3D11Texture2D* bb, const EyeFrame& f)
     proj.space = xr.localSpace;
     proj.viewCount = 2;
     proj.views = pv;
-    XrCompositionLayerQuad reticle, hud, bossHud;
+    XrCompositionLayerQuad reticle, hud;
     bool haveReticle = fs.shouldRender && BuildReticle(fs.predictedDisplayTime, reticle);
-    bool haveBossHud = fs.shouldRender && BuildBossHud(bossHud);
     // head pose for the HUD panel: between the two eyes, oriented like the left eye
     XrPosef head = g_eyeDone[0].pose;
     head.orientation = g_eyeDone[0].real;
@@ -8987,7 +9052,6 @@ static void PresentStereo(ID3D11Texture2D* bb, const EyeFrame& f)
                haveGrips ? (XrCompositionLayerBaseHeader*)&grips[0] : nullptr,
                haveGrips ? (XrCompositionLayerBaseHeader*)&grips[1] : nullptr,
                haveHud ? (XrCompositionLayerBaseHeader*)&hud : nullptr,
-               haveBossHud ? (XrCompositionLayerBaseHeader*)&bossHud : nullptr,
                havePromptBadge ? (XrCompositionLayerBaseHeader*)&promptBadge : nullptr,
                haveTipBanner ? (XrCompositionLayerBaseHeader*)&tipBanner : nullptr,
                havePullMark ? (XrCompositionLayerBaseHeader*)&pullMark : nullptr,
