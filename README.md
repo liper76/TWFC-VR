@@ -2,7 +2,7 @@
 
 A full 6-DoF PC VR + Multiplayer mod for **Transformers: War for Cybertron** (2010), featuring synchronized stereo eye rendering, forearms-only VRIK body & wall climbing, a left-wrist item/grenade dock, physical melee, holographic weapon selection for both robot and vehicle/jet forms, a 360° Cybertron VR menu room, and online multiplayer across all 10 WFC modes.
 
-[Русская версия (Russian)](README.ru.md)
+[Русская версия (Russian)](README.ru.md) · [Modding SDK Guide (RU)](SDK.md)
 
 > [!WARNING]
 > **Multiplayer has NOT been tested yet.**
@@ -121,6 +121,8 @@ Download the latest installers from [Releases](https://github.com/liper76/TWFC-V
 | `_vrmod\docs\` | Controller render, `wfc_cybertron.jpg` dome, and `controls_en.png` / `controls_ru.png` |
 | `_vrmod\tools\` | MockXR test scripts, off-screen runner, diagnostic utilities |
 | `BinariesVR\dgVoodoo.conf` | Pre-tuned dgVoodoo configuration used by VR mode |
+| `SDK.md` | Full Multiplayer Modding SDK guide (custom maps, modes, characters, RU) |
+| `TWFC_SDK\` | Blender 3.x/4.x addon (`io_twfc_sdk.py`), zero-dep CLI (`twfc_sdk.py`), and starter templates |
 
 ## Building from Source
 

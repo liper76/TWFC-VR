@@ -6,6 +6,8 @@
 !/.gitattributes
 !/README.md
 !/README.ru.md
+!/SDK.md
+!/TWFC_SDK/
 !/VR mod - instructions.txt
 !/VR-мод — инструкция.txt
 !/Launch VR.bat
@@ -29,6 +31,7 @@
 *.dll
 *.exe
 *.obj
+!/TWFC_SDK/examples/*.obj
 *.lib
 *.exp
 *.pdb
