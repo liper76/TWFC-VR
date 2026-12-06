@@ -135,6 +135,7 @@ static DWORD GetStateImpl(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
             ServerBrowserHandleGamepad(st->Gamepad);
             return r;
         }
+        if (user == 0) ServerBrowserConsumePostCloseGamepad(st->Gamepad);
         if (user == 0 && !CameraInGameplay() && (st->Gamepad.wButtons & XINPUT_GAMEPAD_A))
             NetMarkVoluntaryLeave(5000);
         RouteTurning(user, st);

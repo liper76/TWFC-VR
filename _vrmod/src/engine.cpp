@@ -1382,6 +1382,55 @@ bool EngineSetCurrentWeapon(uintptr_t invManager, uintptr_t desiredWeapon)
     return EngineProcessEvent(invManager, fnSet, buf);
 }
 
+void* EngineRealloc(void* ptr, uint32_t newBytes)
+{
+    if (!g_imgLo || newBytes == 0) return nullptr;
+    __try {
+        void* gmalloc = *(void**)(g_imgLo + 0x2200204u);
+        if (!gmalloc || (uintptr_t)gmalloc < 0x10000u) return nullptr;
+        typedef void* (__thiscall* ReallocFn)(void*, void*, uint32_t, uint32_t);
+        ReallocFn reallocFn = (*(ReallocFn**)gmalloc)[3];   // FMalloc::Realloc (vtable + 0x0C)
+        return reallocFn ? reallocFn(gmalloc, ptr, newBytes, 8u) : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+uintptr_t EngineCreateInventory(uintptr_t invManager, uintptr_t itemClass)
+{
+    if (!invManager || !itemClass || !IsObj(invManager) || !IsObj(itemClass)) return 0;
+    static bool init;
+    static uintptr_t fnCreate;
+    static uint16_t parmsSz;
+    static int oCls = -1, oDoNotAct = -1, oRet = -1;
+    if (!init) {
+        init = true;
+        fnCreate = FindObject("Engine.InventoryManager.CreateInventory");
+        if (fnCreate) {
+            parmsSz = EngineFuncParmsSize(fnCreate);
+            oCls = EngineFuncParamOffset(fnCreate, "NewInventoryItemClass");
+            if (oCls < 0) oCls = EngineFuncParamOffset(fnCreate, "InventoryItemClass");
+            oDoNotAct = EngineFuncParamOffset(fnCreate, "bDoNotActivate");
+            oRet = EngineFuncParamOffset(fnCreate, "ReturnValue");
+            if (oCls < 0 && parmsSz >= 8 && parmsSz <= 48) oCls = 0;
+            if (oRet < 0 && parmsSz >= 8 && parmsSz <= 48) oRet = parmsSz - 4;
+        }
+    }
+    if (!fnCreate || parmsSz == 0 || parmsSz > 64 || oCls < 0 || oRet < 0 || (uint32_t)(oRet + 4) > parmsSz)
+        return 0;
+    alignas(16) uint8_t buf[64] = {};
+    uint32_t clsVal = (uint32_t)itemClass;
+    memcpy(buf + oCls, &clsVal, 4);
+    if (oDoNotAct >= 0 && (uint32_t)(oDoNotAct + 4) <= parmsSz) {
+        uint32_t one = 1u;
+        memcpy(buf + oDoNotAct, &one, 4);
+    }
+    if (!EngineProcessEvent(invManager, fnCreate, buf)) return 0;
+    uint32_t ret = 0;
+    memcpy(&ret, buf + oRet, 4);
+    return (uintptr_t)ret;
+}
+
 bool EngineSetCylinderSize(uintptr_t cylComp, float newRadius, float newHeight)
 {
     static uintptr_t cylCls;
@@ -1486,11 +1535,23 @@ bool EngineStopSlotAnim(uintptr_t animNodeSlot, float blendOut)
 uint32_t EngineFindAnimSeqFName(const char* seqObjPathOrSubstr)
 {
     if (!EngineReady() || !seqObjPathOrSubstr || !seqObjPathOrSubstr[0]) return 0;
+    struct SeqCacheEnt { char key[96]; uint32_t fn; };
+    static SeqCacheEnt s_cache[16] = {};
+    static int s_cacheN = 0;
+    for (int i = 0; i < s_cacheN; ++i) {
+        if (!_stricmp(s_cache[i].key, seqObjPathOrSubstr)) {
+            char chk[96] = "";
+            if (s_cache[i].fn && FNameStr(s_cache[i].fn, chk, sizeof chk))
+                return s_cache[i].fn;
+        }
+    }
     static int oSeqName = -2;
     if (oSeqName == -2) oSeqName = PropOffset("Engine.AnimSequence.SequenceName");
     if (oSeqName < 0) oSeqName = 0x28;
-    uintptr_t clsSeq = FindObject("AnimSequence", FindObject("Class"));
+    static uintptr_t clsSeq = 0;
+    if (!clsSeq || !IsObj(clsSeq)) clsSeq = FindObject("AnimSequence", FindObject("Class"));
     uintptr_t seq = FindObject(seqObjPathOrSubstr, clsSeq);
+    uint32_t foundFn = 0;
     if (!seq) {
         uint32_t cnt = ObjCount();
         for (uint32_t i = 0; i < cnt; ++i) {
@@ -1499,7 +1560,8 @@ uint32_t EngineFindAnimSeqFName(const char* seqObjPathOrSubstr)
             uint32_t fn = U32(o + oSeqName);
             char sn[128] = "";
             if (fn && FNameStr(fn, sn, sizeof sn) && SubCI(sn, seqObjPathOrSubstr)) {
-                return fn;
+                foundFn = fn;
+                break;
             }
             char nm[128] = "";
             if (ObjName(o, nm, sizeof nm) && SubCI(nm, seqObjPathOrSubstr)) {
@@ -1508,11 +1570,69 @@ uint32_t EngineFindAnimSeqFName(const char* seqObjPathOrSubstr)
             }
         }
     }
-    if (seq && IsObj(seq)) {
-        uint32_t fn = U32(seq + oSeqName);
-        if (fn) return fn;
+    if (!foundFn && seq && IsObj(seq)) {
+        foundFn = U32(seq + oSeqName);
     }
-    return 0;
+    if (foundFn) {
+        int slot = s_cacheN < 16 ? s_cacheN++ : 15;
+        strncpy_s(s_cache[slot].key, seqObjPathOrSubstr, _TRUNCATE);
+        s_cache[slot].fn = foundFn;
+    }
+    return foundFn;
+}
+
+static void CollectAnimNodes(uintptr_t skelComp, std::vector<uintptr_t>& out)
+{
+    out.clear();
+    if (!skelComp || !IsObj(skelComp)) return;
+    static int oAnims = -2, oChildren = -2, oChildAnim = -2;
+    static uint16_t childStride = 0;
+    static uintptr_t clsBlend = 0;
+    static bool s_logged = false;
+    if (oAnims == -2) {
+        oAnims = PropOffset("Engine.SkeletalMeshComponent.Animations");
+        oChildren = PropOffset("Engine.AnimNodeBlendBase.Children");
+        clsBlend = FindObject("AnimNodeBlendBase", FindObject("Class"));
+        uintptr_t stChild = FindObject("Engine.AnimNodeBlendBase.AnimBlendChild");
+        if (!stChild) stChild = FindObject("AnimBlendChild");
+        if (stChild && IsObj(stChild)) {
+            uint16_t ps = 0;
+            if (Rd(stChild + kOffPropSize, &ps, 2) && ps >= 12 && ps <= 128) childStride = ps;
+            oChildAnim = FindPropInStruct(stChild, "Anim", nullptr);
+            if (oChildAnim < 0 || oChildAnim + 4 > (int)childStride) { childStride = 0; oChildAnim = -1; }
+        }
+    }
+    if (oAnims < 0) return;
+    uintptr_t root = U32(skelComp + oAnims);
+    if (root && IsObj(root)) {
+        std::vector<uintptr_t> stack;
+        stack.reserve(64);
+        out.reserve(64);
+        stack.push_back(root);
+        while (!stack.empty() && out.size() < 256) {
+            uintptr_t n = stack.back();
+            stack.pop_back();
+            if (!n || !IsObj(n)) continue;
+            bool seen = false;
+            for (uintptr_t v : out) { if (v == n) { seen = true; break; } }
+            if (seen) continue;
+            out.push_back(n);
+            if (oChildren >= 0 && childStride > 0 && oChildAnim >= 0 && clsBlend && IsA(n, clsBlend)) {
+                TArr ch = {};
+                if (ReadArr(n + oChildren, ch) && ch.data >= 0x10000 && ch.num > 0 && ch.num <= 64) {
+                    for (uint32_t k = 0; k < ch.num; ++k) {
+                        uintptr_t c = U32(ch.data + k * (uint32_t)childStride + (uint32_t)oChildAnim);
+                        if (c && IsObj(c)) stack.push_back(c);
+                    }
+                }
+            }
+        }
+    }
+    if (!s_logged) {
+        s_logged = true;
+        Log("engine: CollectAnimNodes comp=%08X root=%08X visited=%u stride=%u oAnim=%d",
+            (unsigned)skelComp, (unsigned)root, (unsigned)out.size(), (unsigned)childStride, oChildAnim);
+    }
 }
 
 uintptr_t EngineFindAnimSlotOnComp(uintptr_t skelComp)
@@ -1520,16 +1640,27 @@ uintptr_t EngineFindAnimSlotOnComp(uintptr_t skelComp)
     if (!EngineReady() || !skelComp || !IsObj(skelComp)) return 0;
     static int oNodeSkel = -2;
     static uintptr_t clsSlot = 0;
-    if (oNodeSkel == -2) oNodeSkel = PropOffset("Engine.AnimNode.SkelComponent");
+    if (oNodeSkel == -2) {
+        oNodeSkel = PropOffset("Engine.AnimNode.SkelComponent");
+    }
     if (!clsSlot || !IsObj(clsSlot)) clsSlot = FindObject("AnimNodeSlot", FindObject("Class"));
     if (oNodeSkel < 0 || !clsSlot) return 0;
+
+    struct SlotCacheEnt { uintptr_t comp; uintptr_t slot; };
+    static SlotCacheEnt s_slotCache[4] = {};
+    static int s_slotHead = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (s_slotCache[i].comp == skelComp && s_slotCache[i].slot && IsObj(s_slotCache[i].slot) &&
+            U32(s_slotCache[i].slot + oNodeSkel) == skelComp) {
+            return s_slotCache[i].slot;
+        }
+    }
+
     uintptr_t best = 0, first = 0;
     int bestScore = -1;
-    uint32_t cnt = ObjCount();
-    for (uint32_t i = 0; i < cnt; ++i) {
-        uintptr_t o = ObjAt(i);
-        if (!o || !IsObj(o) || !IsA(o, clsSlot)) continue;
-        if (U32(o + oNodeSkel) != skelComp) continue;
+    auto consider = [&](uintptr_t o) {
+        if (!o || !IsObj(o) || !IsA(o, clsSlot)) return;
+        if (U32(o + oNodeSkel) != skelComp) return;
         if (!first) first = o;
         char nm[96] = "";
         ObjName(o, nm, sizeof nm);
@@ -1537,8 +1668,22 @@ uintptr_t EngineFindAnimSlotOnComp(uintptr_t skelComp)
         if (SubCI(nm, "FullBody") || SubCI(nm, "Transform") || SubCI(nm, "Base") || SubCI(nm, "Main")) score = 10;
         else if (!SubCI(nm, "Upper") && !SubCI(nm, "Face") && !SubCI(nm, "Additive") && !SubCI(nm, "Weapon")) score = 5;
         if (score > bestScore) { bestScore = score; best = o; }
+    };
+
+    std::vector<uintptr_t> nodes;
+    CollectAnimNodes(skelComp, nodes);
+    for (uintptr_t o : nodes) consider(o);
+    if (!best && !first) {
+        Log("engine: EngineFindAnimSlotOnComp fell back to ObjCount scan (visited=%u)", (unsigned)nodes.size());
+        uint32_t cnt = ObjCount();
+        for (uint32_t i = 0; i < cnt; ++i) consider(ObjAt(i));
     }
-    return best ? best : first;
+    uintptr_t res = best ? best : first;
+    if (res) {
+        s_slotCache[s_slotHead] = { skelComp, res };
+        s_slotHead = (s_slotHead + 1) & 3;
+    }
+    return res;
 }
 
 bool EngineTickReverseSlotAnim(uintptr_t skelComp, uint32_t animFName, float normForward01)
@@ -1569,14 +1714,26 @@ bool EngineTickReverseSlotAnim(uintptr_t skelComp, uint32_t animFName, float nor
     if (!node || !IsObj(node) || s_cachedComp != skelComp || s_cachedFN != animFName ||
         U32(node + oNodeSkel) != skelComp || U32(node + oSeqName) != animFName) {
         node = 0;
-        uint32_t cnt = ObjCount();
-        for (uint32_t i = 0; i < cnt; ++i) {
-            uintptr_t o = ObjAt(i);
+        std::vector<uintptr_t> nodes;
+        CollectAnimNodes(skelComp, nodes);
+        for (uintptr_t o : nodes) {
             if (!o || !IsObj(o) || !IsA(o, clsNodeSeq)) continue;
             if (U32(o + oNodeSkel) != skelComp) continue;
             if (U32(o + oSeqName) != animFName) continue;
             node = o;
             break;
+        }
+        if (!node) {
+            Log("engine: EngineTickReverseSlotAnim fell back to ObjCount scan (visited=%u)", (unsigned)nodes.size());
+            uint32_t cnt = ObjCount();
+            for (uint32_t i = 0; i < cnt; ++i) {
+                uintptr_t o = ObjAt(i);
+                if (!o || !IsObj(o) || !IsA(o, clsNodeSeq)) continue;
+                if (U32(o + oNodeSkel) != skelComp) continue;
+                if (U32(o + oSeqName) != animFName) continue;
+                node = o;
+                break;
+            }
         }
         s_cachedComp = skelComp;
         s_cachedFN = animFName;
@@ -1634,7 +1791,9 @@ bool EngineTickReverseSlotAnim(uintptr_t skelComp, uint32_t animFName, float nor
     if (oLoop >= 0 && mLoop) *(volatile uint32_t*)(node + oLoop) &= ~mLoop;
     static uintptr_t s_fnSetPos = 0;
     static uint16_t s_szSetPos = 0;
-    if (!s_fnSetPos || !IsObj(s_fnSetPos)) {
+    static bool s_setPosSearched = false;
+    if (!s_setPosSearched || (s_fnSetPos && !IsObj(s_fnSetPos))) {
+        s_setPosSearched = true;
         uintptr_t fnCls = FindObject("Function", FindObject("Class"));
         s_fnSetPos = fnCls ? FindObject("Engine.AnimNodeSequence.SetPosition", fnCls) : 0;
         if (s_fnSetPos) s_szSetPos = EngineFuncParmsSize(s_fnSetPos);
@@ -1905,7 +2064,82 @@ uintptr_t EngineFindExplosionParticleSystem()
     return best;
 }
 
-bool EngineSpawnEmitterAtLocation(uintptr_t worldInfo, uintptr_t particleSys, const float loc[3], const int rot[3], float scale)
+uintptr_t EngineFindProjectileTrailParticleSystem()
+{
+    static uintptr_t s_cachedTrail = 0;
+    if (s_cachedTrail && IsObj(s_cachedTrail)) return s_cachedTrail;
+    s_cachedTrail = 0;
+    uintptr_t clsPS = FindObject("ParticleSystem", FindObject("Class"));
+    if (!clsPS) return EngineFindExplosionParticleSystem();
+    uintptr_t best = 0;
+    int bestScore = 0;
+    char bestPath[192] = "";
+    uint32_t cnt = ObjCount();
+    for (uint32_t i = 0; i < cnt; ++i) {
+        uintptr_t o = ObjAt(i);
+        if (!o || !IsObj(o) || !IsA(o, clsPS)) continue;
+        char path[192] = "";
+        if (!ObjPath(o, path, sizeof path) || !path[0]) continue;
+        if (SubCI(path, "Default__")) continue;
+        int score = 0;
+        if (SubCI(path, "Trail_MangaRocket") || SubCI(path, "Trail_Corruptor")) score += 55;
+        if (SubCI(path, "TankCannon") && SubCI(path, "Trail")) score += 50;
+        if (SubCI(path, "Trail_") || SubCI(path, "Tracer") || SubCI(path, "Missile") ||
+            SubCI(path, "Rocket") || SubCI(path, "Plasma") || SubCI(path, "Laser") || SubCI(path, "Beam"))
+            score += 35;
+        if (SubCI(path, "Shell") || SubCI(path, "Bullet") || SubCI(path, "Projectile") || SubCI(path, "FX_TankCannon"))
+            score += 20;
+        if (SubCI(path, "HUD") || SubCI(path, "Icon") || SubCI(path, "Smoke") || SubCI(path, "Dust") ||
+            SubCI(path, "Steam") || SubCI(path, "Water") || SubCI(path, "Snow") || SubCI(path, "Rain") ||
+            SubCI(path, "Casing"))
+            score -= 40;
+        if (score > bestScore) {
+            bestScore = score;
+            best = o;
+            memcpy(bestPath, path, sizeof(bestPath));
+        }
+    }
+    if (!best) best = EngineFindExplosionParticleSystem();
+    s_cachedTrail = best;
+    if (best) Log("engine: projectile trail ParticleSystem=%08X (score=%d, path=%s)", (unsigned)best, bestScore, bestPath);
+    return best;
+}
+
+uintptr_t EngineFindMuzzleFlashParticleSystem()
+{
+    static uintptr_t s_cachedMuzzle = 0;
+    if (s_cachedMuzzle && IsObj(s_cachedMuzzle)) return s_cachedMuzzle;
+    s_cachedMuzzle = 0;
+    uintptr_t clsPS = FindObject("ParticleSystem", FindObject("Class"));
+    if (!clsPS) return EngineFindExplosionParticleSystem();
+    uintptr_t best = 0;
+    int bestScore = 0;
+    char bestPath[192] = "";
+    uint32_t cnt = ObjCount();
+    for (uint32_t i = 0; i < cnt; ++i) {
+        uintptr_t o = ObjAt(i);
+        if (!o || !IsObj(o) || !IsA(o, clsPS)) continue;
+        char path[192] = "";
+        if (!ObjPath(o, path, sizeof path) || !path[0]) continue;
+        if (SubCI(path, "Default__")) continue;
+        int score = 0;
+        if (SubCI(path, "Muzzle") || SubCI(path, "Squib_HomRocket") || SubCI(path, "OS_Rocket_Blast")) score += 50;
+        if (SubCI(path, "TankCannon") || SubCI(path, "Flash") || SubCI(path, "Fire") || SubCI(path, "Burst")) score += 35;
+        if (SubCI(path, "Explosion_GrenadeLauncher") || SubCI(path, "Blast")) score += 20;
+        if (SubCI(path, "HUD") || SubCI(path, "Icon") || SubCI(path, "Trail") || SubCI(path, "Smoke")) score -= 40;
+        if (score > bestScore) {
+            bestScore = score;
+            best = o;
+            memcpy(bestPath, path, sizeof(bestPath));
+        }
+    }
+    if (!best) best = EngineFindExplosionParticleSystem();
+    s_cachedMuzzle = best;
+    if (best) Log("engine: muzzle flash ParticleSystem=%08X (score=%d, path=%s)", (unsigned)best, bestScore, bestPath);
+    return best;
+}
+
+bool EngineSpawnEmitterAtLocation(uintptr_t worldInfo, uintptr_t particleSys, const float loc[3], const int rot[3], float scale, uintptr_t* outActor, float lifeSpan)
 {
     if (!worldInfo || !particleSys || !loc || !IsObj(worldInfo) || !IsObj(particleSys)) return false;
     if (!isfinite(loc[0]) || !isfinite(loc[1]) || !isfinite(loc[2])) return false;
@@ -2014,7 +2248,9 @@ bool EngineSpawnEmitterAtLocation(uintptr_t worldInfo, uintptr_t particleSys, co
         EngineProcessEvent(act, s_fnSetHidden, hbuf);
     }
     if (oDrawScale >= 0) *(volatile float*)(act + oDrawScale) = wantScale;
-    if (oLifeSpan >= 0)  *(volatile float*)(act + oLifeSpan)  = 4.0f;
+    const float wantLife = fminf(fmaxf(lifeSpan, 0.05f), 10.0f);
+    if (oLifeSpan >= 0)  *(volatile float*)(act + oLifeSpan)  = wantLife;
+    if (outActor) *outActor = act;
 
     uintptr_t psc = (oPsc >= 0) ? U32(act + oPsc) : 0;
     if (psc && IsObj(psc)) {
@@ -2063,6 +2299,115 @@ bool EngineSpawnEmitterAtLocation(uintptr_t worldInfo, uintptr_t particleSys, co
             emInstN, isAtt, isAct, isHid, isSup, wantScale, loc[0], loc[1], loc[2]);
     }
     return true;
+}
+
+bool EngineApplySkeletalMeshKit(uintptr_t skelComp, uintptr_t skelMesh, uintptr_t physAsset, uintptr_t animTree, uintptr_t animSet0)
+{
+    if (!skelComp || !skelMesh || !IsObj(skelComp) || !IsObj(skelMesh)) return false;
+
+    static int oMats = -2, oSkel = -2, oPhys = -2, oAnimSets = -2, oNeedsReatt = -2;
+    static uint32_t mNeedsReatt = 0;
+    if (oMats == -2) {
+        oMats       = PropOffset("Engine.MeshComponent.Materials");
+        oSkel       = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
+        oPhys       = PropOffset("Engine.SkeletalMeshComponent.PhysicsAsset");
+        oAnimSets   = PropOffset("Engine.SkeletalMeshComponent.AnimSets");
+        oNeedsReatt = PropOffset("Engine.ActorComponent.bNeedsReattach", &mNeedsReatt);
+    }
+
+    // Clear Barricade/donor material overrides so the new SkeletalMesh uses its own Destroyer materials
+    if (oMats >= 0) {
+        TArr mats = {};
+        if (ReadArr(skelComp + oMats, mats) && mats.num > 0 && mats.num <= 64) {
+            uint32_t zero = 0;
+            memcpy((void*)(skelComp + oMats + 4), &zero, 4);
+        }
+    }
+
+    uintptr_t cls = ObjClass(skelComp);
+    uintptr_t fnSetSkel = EngineFindFunctionOnClass(cls, "SetSkeletalMesh");
+    if (fnSetSkel) {
+        uint16_t sz = EngineFuncParmsSize(fnSetSkel);
+        int oNewMesh = EngineFuncParamOffset(fnSetSkel, "NewMesh");
+        if (oNewMesh < 0) oNewMesh = 0;
+        if (sz >= 4 && sz <= 64 && (uint16_t)(oNewMesh + 4) <= sz) {
+            alignas(16) uint8_t buf[64] = {};
+            uint32_t m32 = (uint32_t)skelMesh;
+            memcpy(buf + oNewMesh, &m32, 4);
+            EngineProcessEvent(skelComp, fnSetSkel, buf);
+        }
+    } else if (oSkel >= 0) {
+        uint32_t m32 = (uint32_t)skelMesh;
+        memcpy((void*)(skelComp + oSkel), &m32, 4);
+    }
+
+    if (physAsset && IsObj(physAsset)) {
+        uintptr_t fnSetPhys = EngineFindFunctionOnClass(cls, "SetPhysicsAsset");
+        if (fnSetPhys) {
+            uint16_t sz = EngineFuncParmsSize(fnSetPhys);
+            int oNewPa = EngineFuncParamOffset(fnSetPhys, "NewPhysicsAsset");
+            if (oNewPa < 0) oNewPa = 0;
+            uint32_t mForce = 0;
+            int oForce = EngineFuncParamOffset(fnSetPhys, "bForceReInit", &mForce);
+            if (sz >= 4 && sz <= 64 && (uint16_t)(oNewPa + 4) <= sz) {
+                alignas(16) uint8_t buf[64] = {};
+                uint32_t p32 = (uint32_t)physAsset;
+                memcpy(buf + oNewPa, &p32, 4);
+                if (oForce >= 0 && mForce && (uint16_t)(oForce + 4) <= sz) memcpy(buf + oForce, &mForce, 4);
+                EngineProcessEvent(skelComp, fnSetPhys, buf);
+            }
+        }
+        if (oPhys >= 0 && U32(skelComp + oPhys) != (uint32_t)physAsset) {
+            uint32_t p32 = (uint32_t)physAsset;
+            memcpy((void*)(skelComp + oPhys), &p32, 4);
+        }
+    }
+
+    if (animTree && IsObj(animTree)) {
+        uintptr_t fnSetAt = EngineFindFunctionOnClass(cls, "SetAnimTreeTemplate");
+        if (fnSetAt) {
+            uint16_t sz = EngineFuncParmsSize(fnSetAt);
+            int oNewAt = EngineFuncParamOffset(fnSetAt, "NewTemplate");
+            if (oNewAt < 0) oNewAt = 0;
+            if (sz >= 4 && sz <= 64 && (uint16_t)(oNewAt + 4) <= sz) {
+                alignas(16) uint8_t buf[64] = {};
+                uint32_t a32 = (uint32_t)animTree;
+                memcpy(buf + oNewAt, &a32, 4);
+                EngineProcessEvent(skelComp, fnSetAt, buf);
+            }
+        }
+    }
+
+    if (animSet0 && IsObj(animSet0) && oAnimSets >= 0) {
+        TArr sets = {};
+        if (ReadArr(skelComp + oAnimSets, sets) && sets.data >= 0x10000 && sets.max >= 1 && sets.max <= 64) {
+            uint32_t a32 = (uint32_t)animSet0;
+            memcpy((void*)sets.data, &a32, 4);
+            uint32_t one = 1;
+            memcpy((void*)(skelComp + oAnimSets + 4), &one, 4);
+        }
+        uintptr_t fnUpd = EngineFindFunctionOnClass(cls, "UpdateAnimations");
+        if (fnUpd) {
+            uint16_t sz = EngineFuncParmsSize(fnUpd);
+            if (sz <= 32) {
+                alignas(16) uint8_t buf[32] = {};
+                EngineProcessEvent(skelComp, fnUpd, buf);
+            }
+        }
+    }
+
+    if (oNeedsReatt >= 0 && mNeedsReatt) {
+        uint32_t nv = U32(skelComp + oNeedsReatt) | mNeedsReatt;
+        memcpy((void*)(skelComp + oNeedsReatt), &nv, 4);
+    }
+
+    uintptr_t postSkel = (oSkel >= 0) ? U32(skelComp + oSkel) : 0;
+    char smName[96] = "none";
+    if (postSkel && IsObj(postSkel)) ObjName(postSkel, smName, sizeof smName);
+    Log("engine: applied SkeletalMeshKit comp=%08X skel=%08X phys=%08X at=%08X aset=%08X -> postSkel=%08X (%s)",
+        (unsigned)skelComp, (unsigned)skelMesh, (unsigned)physAsset, (unsigned)animTree, (unsigned)animSet0,
+        (unsigned)postSkel, smName);
+    return postSkel == skelMesh;
 }
 
 void EngineDumpMeshBones(uintptr_t skelMesh, const char* tag)
@@ -2912,18 +3257,26 @@ uintptr_t EngineFindArticulatedHandDonorMesh(bool autobot)
 uintptr_t EngineFindRightArmHandDonorMesh(uintptr_t leftDonorMesh, bool autobot)
 {
     if (!EngineReady() || !leftDonorMesh || !IsObj(leftDonorMesh)) return 0;
+    const int side = autobot ? 1 : 0;
+    static uintptr_t s_decRMesh = 0, s_autRMesh = 0;
+    static uintptr_t s_searchedForLeft[2] = { 0, 0 };
+    static uint32_t  s_searchedObjCount[2] = { 0, 0 };
+    uintptr_t& cached = autobot ? s_autRMesh : s_decRMesh;
+    if (cached && IsObj(cached)) return cached;
+    if (s_searchedForLeft[side] == leftDonorMesh && ObjCount() <= s_searchedObjCount[side] + 2000u)
+        return 0;
+
     char lPath[256] = "";
     if (!ObjPath(leftDonorMesh, lPath, sizeof lPath)) return 0;
     // Non-WeaponArm full-body meshes render both L & R hands from one SkeletalMesh
-    if (!SubCI(lPath, "WeaponArm")) return 0;
+    if (!SubCI(lPath, "WeaponArm")) {
+        s_searchedForLeft[side] = leftDonorMesh;
+        s_searchedObjCount[side] = ObjCount();
+        return 0;
+    }
 
-    static uintptr_t s_decRMesh = 0, s_autRMesh = 0;
-    static DWORD s_nextRetryR = 0;
-    uintptr_t& cached = autobot ? s_autRMesh : s_decRMesh;
-    if (cached && IsObj(cached)) return cached;
-    const DWORD now = GetTickCount();
-    if (s_nextRetryR && (int32_t)(now - s_nextRetryR) < 0) return 0;
-    s_nextRetryR = now + 5000u;
+    s_searchedForLeft[side] = leftDonorMesh;
+    s_searchedObjCount[side] = ObjCount();
 
     uintptr_t smCls = FindObject("Engine.SkeletalMesh");
     if (!smCls) return 0;
@@ -3090,6 +3443,56 @@ bool EngineFindBoneWorldPos(uintptr_t pawn, const char* boneSubstr, float outPos
     return false;
 }
 
+bool EngineFindBoneWorldMatrix(uintptr_t pawn, const char* boneSubstr, float outMat16[16])
+{
+    if (!pawn || !boneSubstr || !*boneSubstr || !outMat16 || !IsObj(pawn)) return false;
+    static int oMesh = -2;
+    if (oMesh == -2) oMesh = PropOffset("Engine.Pawn.Mesh");
+    uintptr_t mesh = (oMesh >= 0) ? U32(pawn + oMesh) : 0;
+    if (!mesh || !IsObj(mesh)) return false;
+    float l2w[16] = {};
+    if (!EngineCompLocalToWorld(mesh, l2w)) return false;
+    uintptr_t skel = U32(mesh + 0x1BC);
+    uintptr_t bases = U32(mesh + 0x1EC);
+    uint32_t nBases = U32(mesh + 0x1F0);
+    if (!skel || !bases || nBases == 0 || nBases > 400) return false;
+    uintptr_t refData = U32(skel + 0x68);
+    uint32_t nRef = U32(skel + 0x6C);
+    if (!refData || nRef == 0 || nRef > 400) return false;
+    uint32_t cnt = nBases < nRef ? nBases : nRef;
+    auto trySub = [&](const char* q) -> bool {
+        if (!q || !*q) return false;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            uint32_t fn = U32(refData + i * 0x40);
+            if (!fn) continue;
+            char bname[96] = "";
+            if (!FNameStr(fn, bname, sizeof bname) || !SubCI(bname, q)) continue;
+            float bm[16] = {};
+            if (!Rd(bases + i * 64, bm, 64)) continue;
+            for (int r = 0; r < 4; ++r) {
+                for (int c = 0; c < 4; ++c) {
+                    outMat16[r * 4 + c] = bm[r * 4 + 0] * l2w[0 * 4 + c] +
+                                          bm[r * 4 + 1] * l2w[1 * 4 + c] +
+                                          bm[r * 4 + 2] * l2w[2 * 4 + c] +
+                                          bm[r * 4 + 3] * l2w[3 * 4 + c];
+                }
+            }
+            return isfinite(outMat16[12]) && isfinite(outMat16[13]) && isfinite(outMat16[14]);
+        }
+        return false;
+    };
+    if (trySub(boneSubstr)) return true;
+    // Support user-friendly SDK / Blender bone aliases -> real WFC skeleton bone names
+    if (SubCI(boneSubstr, "Head")) return trySub("C_Spine04_Head_XB");
+    if (SubCI(boneSubstr, "Spine2") || SubCI(boneSubstr, "Spine")) return trySub("C_Spine02") || trySub("C_Spine03");
+    if (SubCI(boneSubstr, "RightForeArm") || SubCI(boneSubstr, "R_ForeArm")) return trySub("R_Arm03_Elbow_XB");
+    if (SubCI(boneSubstr, "LeftForeArm") || SubCI(boneSubstr, "L_ForeArm")) return trySub("L_Arm03_Elbow_XB");
+    if (SubCI(boneSubstr, "RightHand") || SubCI(boneSubstr, "R_Hand")) return trySub("R_Arm04_Hand_XB") || trySub("R_Weapon01_Wpn");
+    if (SubCI(boneSubstr, "LeftHand") || SubCI(boneSubstr, "L_Hand")) return trySub("L_Arm04_Hand_XB");
+    if (SubCI(boneSubstr, "Hips") || SubCI(boneSubstr, "Pelvis")) return trySub("C_Spine00_Hips");
+    return false;
+}
+
 bool EngineSuppressActorPawnCollision(uintptr_t actor, uintptr_t pawn, SavedActorCollision& outSaved)
 {
     outSaved = {};
@@ -3245,7 +3648,7 @@ void EngineRestoreActorPawnCollision(SavedActorCollision& saved)
 // Uses verified TWFC.exe UWorld::SingleLineCheck (0x1167C9B0) via WeaponsWorldLineCheck.
 // =================================================================================================
 
-static bool IsInvisibleWallHit(uintptr_t actor, uintptr_t comp)
+static bool IsInvisibleWallHit(uintptr_t actor, uintptr_t comp, bool skipDynamic = false)
 {
     static int oCompHid = -2, oActHid = -2;
     static uint32_t mCompHid = 0, mActHid = 0;
@@ -3260,7 +3663,7 @@ static bool IsInvisibleWallHit(uintptr_t actor, uintptr_t comp)
     uintptr_t c = ObjClass(actor);
     if (!c) return false;
     static std::unordered_map<uintptr_t, int> s_invisCls;
-    int kind = 0;   // 1=volume/trigger, 2=neverSkipWorld, 3=checkHidden
+    int kind = 0;   // 1=volume/trigger, 2=neverSkipWorld, 3=checkHidden, 4=dynamicActor
     auto it = s_invisCls.find(c);
     if (it != s_invisCls.end()) {
         kind = it->second;
@@ -3273,11 +3676,25 @@ static bool IsInvisibleWallHit(uintptr_t actor, uintptr_t comp)
             else if (strstr(cn, "WorldInfo") || strstr(cn, "Terrain") || strstr(cn, "Landscape") ||
                      strstr(cn, "Level") || strstr(cn, "Brush") || strstr(cn, "StaticMeshCollection") ||
                      strstr(cn, "CollectionActor") || strstr(cn, "StaticMeshActor") || strstr(cn, "InterpActor")) kind = 2;
+            else if (strstr(cn, "Pawn") || strstr(cn, "Weapon") || strstr(cn, "KActor") ||
+                     strstr(cn, "SkeletalMeshActor") || strstr(cn, "DynamicSMActor") ||
+                     strstr(cn, "Projectile") || strstr(cn, "Emitter")) kind = 4;
         }
         s_invisCls[c] = kind;
     }
     if (kind == 1) return true;
     if (kind == 2) return false;
+    if (kind == 4 && skipDynamic) {
+        static uintptr_t s_logSkipA = 0;
+        if (s_logSkipA != actor) {
+            s_logSkipA = actor;
+            char cn[64] = "", an[64] = "";
+            ObjName(c, cn, sizeof cn);
+            ObjName(actor, an, sizeof an);
+            Log("engine: floor sweep skipped dynamic actor %s (%s)", an, cn);
+        }
+        return true;
+    }
     if (oActHid >= 0 && mActHid && (ReadU32(actor + oActHid) & mActHid)) return true;
     return false;
 }
@@ -3300,7 +3717,8 @@ bool WorldWallHit(uintptr_t source, const float a[3], const float b[3], float* t
 }
 
 static bool WorldSweepEx(uintptr_t source, const float a[3], const float b[3], float halfExtent,
-                         float hitPos[3], float hitNormal[3], float* hitTime, uintptr_t* actor, bool skipVolumes)
+                         float hitPos[3], float hitNormal[3], float* hitTime, uintptr_t* actor,
+                         bool skipVolumes, bool skipDynamic = false)
 {
     if (!a || !b) return false;
     float d[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
@@ -3321,7 +3739,7 @@ static bool WorldSweepEx(uintptr_t source, const float a[3], const float b[3], f
         memcpy(&ra, res + 4, 4);
         memcpy(&rc, res + 0x30, 4);
         outA = ra; outC = rc;
-        if (skipVolumes && IsInvisibleWallHit(outA, outC)) {
+        if (skipVolumes && IsInvisibleWallHit(outA, outC, skipDynamic)) {
             memcpy(outH, h, 12);
             return -1;
         }
@@ -3444,7 +3862,13 @@ bool WorldWallSweep(uintptr_t source, const float a[3], const float b[3], float 
 bool WorldHandSweep(uintptr_t source, const float a[3], const float b[3], float halfExtent,
                     float hitPos[3], float hitNormal[3], float* hitTime, uintptr_t* actor)
 {
-    return WorldSweepEx(source, a, b, halfExtent, hitPos, hitNormal, hitTime, actor, true);
+    return WorldSweepEx(source, a, b, halfExtent, hitPos, hitNormal, hitTime, actor, true, false);
+}
+
+bool WorldFloorSweep(uintptr_t source, const float a[3], const float b[3], float halfExtent,
+                     float hitPos[3], float hitNormal[3], float* hitTime, uintptr_t* actor)
+{
+    return WorldSweepEx(source, a, b, halfExtent, hitPos, hitNormal, hitTime, actor, true, true);
 }
 
 // =================================================================================================
@@ -3633,4 +4057,371 @@ uintptr_t EngineSpawnArmorDebris(const float pos[3], const float vel[3], int pla
     Log("engine: spawned armor debris KActorSpawnable=%08X plate=%d mesh=%s rb=%08X velPath=%s flags1=0x%X oComps=0x%X pos=(%.0f,%.0f,%.0f) cur=(%.0f,%.0f,%.0f)",
         (unsigned)actor, plateIdx, pickName, (unsigned)rbComp, velPath, flags1, oComps, pos[0], pos[1], pos[2], curLoc[0], curLoc[1], curLoc[2]);
     return actor;
+}
+
+int EngineFindBoneIndexOnSkel(uintptr_t skelMesh, const char* boneNameOrSub)
+{
+    if (!skelMesh || !IsObj(skelMesh) || !boneNameOrSub || !*boneNameOrSub) return -1;
+    uintptr_t refData = U32(skelMesh + 0x68u);
+    uint32_t nRef = U32(skelMesh + 0x6Cu);
+    if (refData < 0x10000 || nRef == 0 || nRef > 400) return -1;
+    int subMatch = -1;
+    for (uint32_t i = 0; i < nRef; ++i) {
+        uint32_t fn = U32(refData + i * 0x40u);
+        char bn[96] = "";
+        if (!fn || !FNameStr(fn, bn, sizeof bn)) continue;
+        if (!_stricmp(bn, boneNameOrSub)) return (int)i;
+        if (subMatch < 0 && SubCI(bn, boneNameOrSub)) subMatch = (int)i;
+    }
+    return subMatch;
+}
+
+static uint32_t FindBoneFNameOnSkel(uintptr_t skelMesh, const char* boneNameOrSub)
+{
+    int idx = EngineFindBoneIndexOnSkel(skelMesh, boneNameOrSub);
+    if (idx < 0) return 0;
+    uintptr_t refData = U32(skelMesh + 0x68u);
+    return U32(refData + (uint32_t)idx * 0x40u);
+}
+
+bool EngineAttachCompToSkelBone(uintptr_t skelMeshComp, uintptr_t childComp, const char* boneNameOrSub,
+                                uint32_t exactBoneFN, const float loc[3], const int rot[3], const float scale[3])
+{
+    if (!EngineReady() || !skelMeshComp || !childComp || !IsObj(skelMeshComp) || !IsObj(childComp)) return false;
+    uint32_t boneFN = exactBoneFN;
+    if (!boneFN && boneNameOrSub && *boneNameOrSub) {
+        uintptr_t skel = U32(skelMeshComp + 0x1BCu);
+        boneFN = FindBoneFNameOnSkel(skel, boneNameOrSub);
+    }
+    if (!boneFN) return false;
+    uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+    if (!base) return false;
+    typedef void(__fastcall* AttachFn)(uintptr_t mesh, uintptr_t comp, uint32_t bone, const float* l, const int* r, const float* s);
+    AttachFn attachFn = (AttachFn)(base + 0x0D3EF00u);
+    float l3[3] = { loc ? loc[0] : 0.0f, loc ? loc[1] : 0.0f, loc ? loc[2] : 0.0f };
+    int r3[3]   = { rot ? rot[0] : 0,    rot ? rot[1] : 0,    rot ? rot[2] : 0 };
+    float s3[3] = { scale ? scale[0] : 1.0f, scale ? scale[1] : 1.0f, scale ? scale[2] : 1.0f };
+    __try {
+        attachFn(skelMeshComp, childComp, boneFN, l3, r3, s3);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void EngineDetachCompFromSkel(uintptr_t skelMeshComp, uintptr_t childComp)
+{
+    if (!EngineReady() || !skelMeshComp || !childComp || !IsObj(skelMeshComp) || !IsObj(childComp)) return;
+    uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+    if (!base) return;
+    uintptr_t fn = base + 0x0D3B730u;
+    __try {
+        __asm {
+            push edi
+            mov eax, skelMeshComp
+            mov edi, childComp
+            call fn
+            pop edi
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+int EngineQueryDestroyerArmorAssets(bool autobot, DestroyerArmorMeshInfo* out, int maxOut)
+{
+    if (!EngineReady() || !out || maxOut <= 0) return 0;
+
+    static int oTfSkel = -2, oTfVeh = -2, oVfSkel = -2, oSockets = -2;
+    static int oSockName = -2, oBoneName = -2, oRelLoc = -2, oRelRot = -2, oRelScale = -2;
+    static int oChest1 = -2, oChest2 = -2, oBack = -2, oAttSock = -2, oAttBp = -2;
+    static int oPieceBps = -2, oPieceName = -2, oPieceTrans = -2, oStateBps = -2, oInitState = -2;
+    static int oEffFacs = -2, oFacTrans = -2, oStMeshProp = -2, oCompTpls = -2, oAnimCompTpl = -2;
+    static int oSmcMesh = -2, oSkcMesh = -2, oMcMats = -2, oCompTrans = -2, oCompRot = -2, oCompScale = -2, oCompScale3D = -2;
+    if (oTfSkel == -2) {
+        oTfSkel     = PropOffset("TransGame.TnTransformer.SkelMesh");
+        oTfVeh      = PropOffset("TransGame.TnTransformer.TransformerVehicle");
+        oVfSkel     = PropOffset("TransGame.TnVehicleFormBlueprint.SkeletalMesh");
+        oSockets    = PropOffset("Engine.SkeletalMesh.Sockets");
+        oSockName   = PropOffset("Engine.SkeletalMeshSocket.SocketName");
+        oBoneName   = PropOffset("Engine.SkeletalMeshSocket.BoneName");
+        oRelLoc     = PropOffset("Engine.SkeletalMeshSocket.RelativeLocation");
+        oRelRot     = PropOffset("Engine.SkeletalMeshSocket.RelativeRotation");
+        oRelScale   = PropOffset("Engine.SkeletalMeshSocket.RelativeScale");
+        oChest1     = PropOffset("TransGame.TnTransformerExtensionTank.ChestArmor1");
+        oChest2     = PropOffset("TransGame.TnTransformerExtensionTank.ChestArmor2");
+        oBack       = PropOffset("TransGame.TnTransformerExtensionTank.BackArmor");
+        oAttSock    = PropOffset("TransGame.TnTransformerExtensionTank.TnAttachedDestructible.AttachSocketName");
+        oAttBp      = PropOffset("TransGame.TnTransformerExtensionTank.TnAttachedDestructible.DestructibleBlueprint");
+        if (oAttSock < 0) oAttSock = 0;
+        if (oAttBp < 0)   oAttBp   = 4;
+        oPieceBps   = PropOffset("HM_Engine.HmDestructibleBlueprint.PieceBlueprints");
+        oPieceName  = PropOffset("HM_Engine.HmDestructiblePieceBlueprint.PieceName");
+        oPieceTrans = PropOffset("HM_Engine.HmDestructiblePieceBlueprint.transform");
+        oStateBps   = PropOffset("HM_Engine.HmDestructiblePieceBlueprint.StateBlueprints");
+        oInitState  = PropOffset("HM_Engine.HmDestructiblePieceBlueprint.InitialStateHandle");
+        oEffFacs    = PropOffset("HM_Engine.HmDestructionStateBlueprint.EffectFactories");
+        oFacTrans   = PropOffset("HM_Engine.HmDestructionEffectFactory.transform");
+        oStMeshProp = PropOffset("HM_Engine.HmStaticMeshDestructionEffectFactory.Mesh");
+        oCompTpls   = PropOffset("HM_Engine.HmStaticMeshDestructionEffectFactory.ComponentTemplates");
+        oAnimCompTpl= PropOffset("HM_Engine.HmAnimatedMeshDestructionEffectFactory.ComponentTemplate");
+        oSmcMesh    = PropOffset("Engine.StaticMeshComponent.StaticMesh");
+        oSkcMesh    = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
+        oMcMats     = PropOffset("Engine.MeshComponent.Materials");
+        oCompTrans  = PropOffset("Engine.ActorComponent.Translation");
+        if (oCompTrans < 0) oCompTrans = PropOffset("Engine.PrimitiveComponent.Translation");
+        oCompRot    = PropOffset("Engine.ActorComponent.Rotation");
+        if (oCompRot < 0) oCompRot = PropOffset("Engine.PrimitiveComponent.Rotation");
+        oCompScale  = PropOffset("Engine.ActorComponent.Scale");
+        oCompScale3D= PropOffset("Engine.PrimitiveComponent.Scale3D");
+        if (oCompScale3D < 0) oCompScale3D = PropOffset("Engine.ActorComponent.Scale3D");
+    }
+
+    uintptr_t chassis = EngineDestroyerChassis(autobot);
+    uintptr_t roboSkel = (chassis && oTfSkel >= 0) ? U32(chassis + oTfSkel) : 0;
+    uintptr_t vehBp = (chassis && oTfVeh >= 0) ? U32(chassis + oTfVeh) : 0;
+    uintptr_t vehSkel = (vehBp && oVfSkel >= 0) ? U32(vehBp + oVfSkel) : 0;
+
+    static bool s_loggedSockets[2] = { false, false };
+    auto dumpSockets = [&](uintptr_t sk, const char* tag) {
+        if (!sk || !IsObj(sk) || oSockets < 0 || oSockName < 0 || oBoneName < 0) return;
+        TArr arr = {};
+        if (!ReadArr(sk + oSockets, arr) || arr.data < 0x10000 || arr.num > 128) return;
+        Log("engine: %s sockets (%u):", tag, arr.num);
+        for (uint32_t i = 0; i < arr.num; ++i) {
+            uintptr_t s = U32(arr.data + i * 4);
+            if (!s || !IsObj(s)) continue;
+            char sn[64] = "?", bn[64] = "?";
+            uint32_t sfn = U32(s + oSockName), bfn = U32(s + oBoneName);
+            if (sfn) FNameStr(sfn, sn, sizeof sn);
+            if (bfn) FNameStr(bfn, bn, sizeof bn);
+            float loc[3] = {}, sc[3] = { 1,1,1 }; int rot[3] = {};
+            if (oRelLoc >= 0) Rd(s + oRelLoc, loc, 12);
+            if (oRelRot >= 0) Rd(s + oRelRot, rot, 12);
+            if (oRelScale >= 0) Rd(s + oRelScale, sc, 12);
+            Log("engine:   sock[%u] '%s' bone='%s' loc=(%.1f,%.1f,%.1f) rot=(%d,%d,%d) sc=(%.2f,%.2f,%.2f)",
+                i, sn, bn, loc[0], loc[1], loc[2], rot[0], rot[1], rot[2], sc[0], sc[1], sc[2]);
+        }
+    };
+    const int sideI = autobot ? 1 : 0;
+    if (!s_loggedSockets[sideI] && roboSkel) {
+        s_loggedSockets[sideI] = true;
+        dumpSockets(roboSkel, autobot ? "RB_SoldierTankAut" : "RB_SoldierTankDec");
+        dumpSockets(vehSkel, autobot ? "VH_SoldierTankAut" : "VH_SoldierTankDec");
+    }
+
+    auto resolveSocket = [&](uintptr_t sk, uint32_t wantSockFN, const char* fallbackSub, DestroyerArmorMeshInfo& dst) {
+        if (!sk || !IsObj(sk) || oSockets < 0) return;
+        TArr arr = {};
+        if (!ReadArr(sk + oSockets, arr) || arr.data < 0x10000 || arr.num > 128) return;
+        uintptr_t picked = 0;
+        for (uint32_t i = 0; i < arr.num; ++i) {
+            uintptr_t s = U32(arr.data + i * 4);
+            if (!s || !IsObj(s)) continue;
+            uint32_t sfn = (oSockName >= 0) ? U32(s + oSockName) : 0;
+            if (wantSockFN && sfn == wantSockFN) { picked = s; break; }
+            if (!picked && fallbackSub && *fallbackSub && sfn) {
+                char sn[64] = "";
+                if (FNameStr(sfn, sn, sizeof sn) && SubCI(sn, fallbackSub)) picked = s;
+            }
+        }
+        if (!picked) return;
+        uint32_t sfn = (oSockName >= 0) ? U32(picked + oSockName) : 0;
+        uint32_t bfn = (oBoneName >= 0) ? U32(picked + oBoneName) : 0;
+        if (sfn) FNameStr(sfn, dst.socketName, sizeof dst.socketName);
+        if (bfn) { FNameStr(bfn, dst.boneName, sizeof dst.boneName); dst.boneFName = bfn; }
+        if (oRelLoc >= 0) Rd(picked + oRelLoc, dst.sockLoc, 12);
+        if (oRelRot >= 0) Rd(picked + oRelRot, dst.sockRot, 12);
+        if (oRelScale >= 0) Rd(picked + oRelScale, dst.sockScale, 12);
+    };
+
+    uintptr_t extCls = FindObject("TransGame.TnTransformerExtensionTank");
+    uintptr_t stFacCls = FindObject("HM_Engine.HmStaticMeshDestructionEffectFactory");
+    uintptr_t anFacCls = FindObject("HM_Engine.HmAnimatedMeshDestructionEffectFactory");
+    uintptr_t smCompCls = FindObject("Engine.StaticMeshComponent");
+    uintptr_t skCompCls = FindObject("Engine.SkeletalMeshComponent");
+
+    uintptr_t extObj = 0;
+    const uint32_t cnt = ObjCount();
+    if (extCls) {
+        const char* wantSub = autobot ? "SoldierTankAut" : "SoldierTankDec";
+        for (uint32_t i = 0; i < cnt; ++i) {
+            uintptr_t o = ObjAt(i);
+            if (!o || !IsObj(o) || ObjClass(o) != extCls) continue;
+            char p[200] = "";
+            if (!ObjPath(o, p, sizeof p) || SubCI(p, "Default__")) continue;
+            if (SubCI(p, wantSub)) { extObj = o; break; }
+        }
+    }
+
+    struct GroupSpec { int group; uint32_t sockFN; const char* fallbackSub; uintptr_t bp; };
+    GroupSpec groups[4] = {};
+    int nGroups = 0;
+    if (extObj) {
+        const int offs[3] = { oChest1, oChest2, oBack };
+        for (int g = 0; g < 3; ++g) {
+            if (offs[g] < 0) continue;
+            uint32_t sfn = U32(extObj + offs[g] + oAttSock);
+            uintptr_t bp = U32(extObj + offs[g] + oAttBp);
+            if (bp && IsObj(bp)) {
+                groups[nGroups++] = { g, sfn, (g < 2) ? "Chest" : "Back", bp };
+            }
+        }
+    }
+    if (nGroups == 0) {
+        const char* f1 = autobot ? "TR_SoldierTankAut_ROBO_p.RB_SoldierTankAut_Front_Stage01_DSYS" : "TR_SoldierTankDec_ROBO_p.RB_SoldierTankDec_Front_Stage01_DSYS";
+        const char* f2 = autobot ? "TR_SoldierTankAut_ROBO_p.RB_SoldierTankAut_Front_Stage02_DSYS" : "TR_SoldierTankDec_ROBO_p.RB_SoldierTankDec_Front_Stage02_DSYS";
+        const char* b1 = autobot ? "TR_SoldierTankAut_ROBO_p.RB_SoldierTankAut_Back_Stage01_DSYS"  : "TR_SoldierTankDec_ROBO_p.RB_SoldierTankDec_Back_Stage01_DSYS";
+        if (uintptr_t bp = FindObject(f1)) groups[nGroups++] = { 0, 0, "Chest", bp };
+        if (uintptr_t bp = FindObject(f2)) groups[nGroups++] = { 1, 0, "Chest", bp };
+        if (uintptr_t bp = FindObject(b1)) groups[nGroups++] = { 2, 0, "Back", bp };
+    }
+    {
+        const char* fcPath = autobot ? "TR_SoldierTankAut_VEH_p.DES_TankFuelCell" : "TR_SoldierTankDec_VEH_p.DES_TankFuelCell";
+        if (uintptr_t fcBp = FindObject(fcPath)) {
+            groups[nGroups++] = { 3, 0, "Fuel", fcBp };
+        }
+    }
+
+    int outCnt = 0;
+    for (int gi = 0; gi < nGroups && outCnt < maxOut; ++gi) {
+        const auto& gs = groups[gi];
+        uintptr_t skTarget = (gs.group == 3) ? vehSkel : roboSkel;
+        DestroyerArmorMeshInfo baseInfo;
+        baseInfo.group = gs.group;
+        if (gs.sockFN) FNameStr(gs.sockFN, baseInfo.socketName, sizeof baseInfo.socketName);
+        resolveSocket(skTarget, gs.sockFN, gs.fallbackSub, baseInfo);
+        if (!baseInfo.boneFName && skTarget) {
+            const char* fbBone = (gs.group == 3) ? "C_Body_XB" : "C_Spine02_Lumbar02_XB";
+            baseInfo.boneFName = FindBoneFNameOnSkel(skTarget, fbBone);
+            if (!baseInfo.boneFName && gs.group != 3) baseInfo.boneFName = FindBoneFNameOnSkel(skTarget, "Spine02");
+            if (baseInfo.boneFName) FNameStr(baseInfo.boneFName, baseInfo.boneName, sizeof baseInfo.boneName);
+        }
+
+        if (oPieceBps < 0) continue;
+        TArr pArr = {};
+        if (!ReadArr(gs.bp + oPieceBps, pArr) || pArr.data < 0x10000 || pArr.num == 0 || pArr.num > 32) continue;
+
+        for (uint32_t pi = 0; pi < pArr.num && outCnt < maxOut; ++pi) {
+            uintptr_t piece = U32(pArr.data + pi * 4);
+            if (!piece || !IsObj(piece)) continue;
+            DestroyerArmorMeshInfo info = baseInfo;
+            info.pieceIdx = (int)pi;
+            if (oPieceName >= 0) {
+                uint32_t pfn = U32(piece + oPieceName);
+                if (pfn) FNameStr(pfn, info.pieceName, sizeof info.pieceName);
+            }
+            if (oPieceTrans >= 0) {
+                Rd(piece + oPieceTrans, info.pieceLoc, 12);
+                Rd(piece + oPieceTrans + 12, info.pieceRot, 12);
+            }
+            int initH = (oInitState >= 0) ? (int)U32(piece + oInitState) : 0;
+            TArr stArr = {};
+            if (oStateBps < 0 || !ReadArr(piece + oStateBps, stArr) || stArr.data < 0x10000 || stArr.num == 0 || stArr.num > 32) continue;
+            if (initH < 0 || (uint32_t)initH >= stArr.num) initH = 0;
+            uintptr_t stObj = U32(stArr.data + (uint32_t)initH * 4);
+            if (!stObj || !IsObj(stObj) || oEffFacs < 0) continue;
+
+            TArr efArr = {};
+            if (!ReadArr(stObj + oEffFacs, efArr) || efArr.data < 0x10000 || efArr.num > 64) continue;
+            for (uint32_t ei = 0; ei < efArr.num && outCnt < maxOut; ++ei) {
+                uintptr_t fac = U32(efArr.data + ei * 4);
+                if (!fac || !IsObj(fac)) continue;
+                uintptr_t fCls = ObjClass(fac);
+                if (stFacCls && fCls == stFacCls) {
+                    uintptr_t directMesh = (oStMeshProp >= 0) ? U32(fac + oStMeshProp) : 0;
+                    bool emittedTpl = false;
+                    if (oCompTpls >= 0) {
+                        uintptr_t seenSm[3] = {};
+                        int seenCnt = 0;
+                        for (int tc = 0; tc < 3 && outCnt < maxOut; ++tc) {
+                            uintptr_t c = U32(fac + oCompTpls + tc * 4);
+                            if (!c || !IsObj(c) || (smCompCls && !IsA(c, smCompCls))) continue;
+                            uintptr_t sm = (oSmcMesh >= 0) ? U32(c + oSmcMesh) : 0;
+                            if (!sm || !IsObj(sm)) sm = directMesh;
+                            if (!sm || !IsObj(sm)) continue;
+                            bool dup = false;
+                            for (int si = 0; si < seenCnt; ++si) if (seenSm[si] == sm) { dup = true; break; }
+                            if (dup) continue;
+                            seenSm[seenCnt++] = sm;
+                            emittedTpl = true;
+                            DestroyerArmorMeshInfo item = info;
+                            item.staticMesh = sm;
+                            AddToRootSafe(sm);
+                            ObjName(sm, item.meshName, sizeof item.meshName);
+                            if (oFacTrans >= 0) {
+                                Rd(fac + oFacTrans, item.facLoc, 12);
+                                Rd(fac + oFacTrans + 12, item.facRot, 12);
+                            }
+                            if (oCompTrans >= 0) Rd(c + oCompTrans, item.compLoc, 12);
+                            if (oCompRot >= 0)   Rd(c + oCompRot,   item.compRot, 12);
+                            if (oCompScale >= 0) Rd(c + oCompScale, &item.compScale, 4);
+                            if (oCompScale3D >= 0) Rd(c + oCompScale3D, item.compScale3D, 12);
+                            if (oMcMats >= 0) {
+                                TArr mats = {};
+                                if (ReadArr(c + oMcMats, mats) && mats.data >= 0x10000 && mats.num >= 1 && mats.num <= 16) {
+                                    item.mat0 = U32(mats.data);
+                                    if (item.mat0 && IsObj(item.mat0)) AddToRootSafe(item.mat0);
+                                }
+                            }
+                            out[outCnt++] = item;
+                        }
+                    }
+                    if (!emittedTpl && directMesh && IsObj(directMesh) && outCnt < maxOut) {
+                        DestroyerArmorMeshInfo item = info;
+                        item.staticMesh = directMesh;
+                        AddToRootSafe(directMesh);
+                        ObjName(directMesh, item.meshName, sizeof item.meshName);
+                        if (oFacTrans >= 0) {
+                            Rd(fac + oFacTrans, item.facLoc, 12);
+                            Rd(fac + oFacTrans + 12, item.facRot, 12);
+                        }
+                        out[outCnt++] = item;
+                    }
+                } else if (anFacCls && fCls == anFacCls) {
+                    uintptr_t tplComp = (oAnimCompTpl >= 0) ? U32(fac + oAnimCompTpl) : 0;
+                    uintptr_t sk = (tplComp && IsObj(tplComp) && (!skCompCls || IsA(tplComp, skCompCls)) && oSkcMesh >= 0)
+                                   ? U32(tplComp + oSkcMesh) : 0;
+                    if (!sk || !IsObj(sk)) continue;
+                    DestroyerArmorMeshInfo item = info;
+                    item.skelMesh = sk;
+                    AddToRootSafe(sk);
+                    ObjName(sk, item.meshName, sizeof item.meshName);
+                    if (oFacTrans >= 0) {
+                        Rd(fac + oFacTrans, item.facLoc, 12);
+                        Rd(fac + oFacTrans + 12, item.facRot, 12);
+                    }
+                    if (tplComp) {
+                        if (oCompTrans >= 0) Rd(tplComp + oCompTrans, item.compLoc, 12);
+                        if (oCompRot >= 0)   Rd(tplComp + oCompRot,   item.compRot, 12);
+                        if (oCompScale >= 0) Rd(tplComp + oCompScale, &item.compScale, 4);
+                        if (oCompScale3D >= 0) Rd(tplComp + oCompScale3D, item.compScale3D, 12);
+                        if (oMcMats >= 0) {
+                            TArr mats = {};
+                            if (ReadArr(tplComp + oMcMats, mats) && mats.data >= 0x10000 && mats.num >= 1 && mats.num <= 16) {
+                                item.mat0 = U32(mats.data);
+                                if (item.mat0 && IsObj(item.mat0)) AddToRootSafe(item.mat0);
+                            }
+                        }
+                    }
+                    out[outCnt++] = item;
+                }
+            }
+        }
+    }
+
+    static bool s_loggedArmor[2] = { false, false };
+    if (!s_loggedArmor[sideI]) {
+        s_loggedArmor[sideI] = true;
+        Log("engine: Destroyer armor query aut=%d ext=%08X count=%d", autobot ? 1 : 0, (unsigned)extObj, outCnt);
+        for (int i = 0; i < outCnt; ++i) {
+            const auto& a = out[i];
+            Log("engine:   armor[%d] grp=%d pc=%d('%s') sock='%s' bone='%s'(0x%X) %s=%s mat=%08X sockLoc=(%.1f,%.1f,%.1f) sockRot=(%d,%d,%d) pcLoc=(%.1f,%.1f,%.1f) pcRot=(%d,%d,%d) facLoc=(%.1f,%.1f,%.1f) facRot=(%d,%d,%d) cLoc=(%.1f,%.1f,%.1f) cSc=%.2f",
+                i, a.group, a.pieceIdx, a.pieceName, a.socketName, a.boneName, a.boneFName,
+                a.staticMesh ? "SM" : "SK", a.meshName, (unsigned)a.mat0,
+                a.sockLoc[0], a.sockLoc[1], a.sockLoc[2], a.sockRot[0], a.sockRot[1], a.sockRot[2],
+                a.pieceLoc[0], a.pieceLoc[1], a.pieceLoc[2], a.pieceRot[0], a.pieceRot[1], a.pieceRot[2],
+                a.facLoc[0], a.facLoc[1], a.facLoc[2], a.facRot[0], a.facRot[1], a.facRot[2],
+                a.compLoc[0], a.compLoc[1], a.compLoc[2], a.compScale);
+        }
+    }
+    return outCnt;
 }

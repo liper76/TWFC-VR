@@ -61,6 +61,10 @@ static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
         t_inGameWndProc--;
         return (msg == WM_SETCURSOR) ? TRUE : 0;
     }
+    if (ServerBrowserConsumePostCloseKey(h, msg, w)) {
+        t_inGameWndProc--;
+        return 0;
+    }
     switch (msg) {
     case WM_ACTIVATEAPP:
         if (g_cfg.alwaysFocused && !w) { handled = true; res = 0; }

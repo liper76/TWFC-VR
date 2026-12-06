@@ -1325,7 +1325,9 @@ static bool RewritePrivateMatchStr(std::wstring& s)
                        (lo.find(L"\x043C\x0430\x0442\x0447") != std::wstring::npos ||
                         lo.find(L"\x0438\x0433\x0440") != std::wstring::npos));
     const bool isEn = (lo.find(L"private match") != std::wstring::npos ||
-                       lo.find(L"private game") != std::wstring::npos);
+                       lo.find(L"private game") != std::wstring::npos ||
+                       lo.find(L"hostprivategame") != std::wstring::npos ||
+                       lo.find(L"hostprivatematch") != std::wstring::npos);
     if (!isRu && !isEn) return false;
     // Preserve uppercase if the original was uppercase
     bool upper = true;
@@ -1336,28 +1338,90 @@ static bool RewritePrivateMatchStr(std::wstring& s)
     }
     if (letters == 0) upper = false;
     if (isRu) {
-        s = upper ? L"\x0421\x041E\x0417\x0414\x0410\x0422\x042C \x0418\x0413\x0420\x0423"
-                  : L"\x0421\x043E\x0437\x0434\x0430\x0442\x044C \x0438\x0433\x0440\x0443";
+        s = upper ? L"\x0421\x041E\x0417\x0414\x0410\x0422\x042C \x0421\x0415\x0420\x0412\x0415\x0420"
+                  : L"\x0421\x043E\x0437\x0434\x0430\x0442\x044C \x0441\x0435\x0440\x0432\x0435\x0440";
     } else {
-        s = upper ? L"CREATE GAME" : L"Create Game";
+        s = upper ? L"CREATE SERVER" : L"Create Server";
     }
     return true;
 }
 
+static bool RewriteLobbyBannerStr(std::wstring& s)
+{
+    if (s.empty()) return false;
+    std::wstring lo = s;
+    for (wchar_t& c : lo) {
+        if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
+        else if (c >= 0x0410 && c <= 0x042F) c = (wchar_t)(c - 0x0410 + 0x0430);
+        else if (c == 0x0401) c = 0x0451;
+    }
+    const bool isWarnRu = lo.find(L"\x0432\x043E\x0439\x0442\x0438 \x0432 \x0441\x0438\x0441\x0442\x0435\x043C") != std::wstring::npos;
+    const bool isWarnEn = lo.find(L"must be signed in") != std::wstring::npos;
+    if (isWarnRu) {
+        s = L"\x0421\x0415\x0422\x042C TWFC-VR \x0413\x041E\x0422\x041E\x0412\x0410 \x00B7 STEAM P2P / LAN / \x041F\x0420\x042F\x041C\x041E\x0419 IP";
+        return true;
+    }
+    if (isWarnEn) {
+        s = L"TWFC-VR MULTIPLAYER READY \x00B7 STEAM P2P / LAN / DIRECT IP";
+        return true;
+    }
+    const bool isXpRu = lo.find(L"\x0434\x0435\x0441\x044F\x0442\x0438\x043A\x0440\x0430\x0442") != std::wstring::npos;
+    const bool isXpEn = lo.find(L"tenfold") != std::wstring::npos || lo.find(L"double xp") != std::wstring::npos;
+    if (isXpRu) {
+        s = L"TWFC-VR";
+        return true;
+    }
+    if (isXpEn) {
+        s = L"TWFC-VR";
+        return true;
+    }
+    return false;
+}
+
+static void* CursorMovieView()
+{
+    for (const MovieRef& r : Movies())
+        if (r.view && ContainsCI(MovieSwfName(r.obj), "Cursor")) return r.view;
+    return nullptr;
+}
+
 static void PatchPrivateMatchMenuLabels(void* view)
 {
-    if (!view) return;
+    static void* s_lastPatchedView = nullptr;
     static DWORD s_nextPatch = 0;
+    if (!view) { s_lastPatchedView = nullptr; return; }
     const DWORD now = GetTickCount();
-    if ((int)(now - s_nextPatch) < 0) return;
-    s_nextPatch = now + 400;
+    const bool en = NetUiUseEnglish();
+    const char* targetUtf8 = en ? "Create Server" : "\xD0\xA1\xD0\xBE\xD0\xB7\xD0\xB4\xD0\xB0\xD1\x82\xD1\x8C \xD1\x81\xD0\xB5\xD1\x80\xD0\xB2\xD0\xB5\xD1\x80";
+    const std::string hostClip = std::string(kPartyMenu) + ".hostGame_mc";
+    bool hostNeedsPatch = (view != s_lastPatchedView);
+    auto checkHostProp = [&](const std::string& p) {
+        std::string cur = GxReadStr(view, p);
+        if (cur.empty()) return false;
+        int wn = MultiByteToWideChar(CP_UTF8, 0, cur.c_str(), -1, nullptr, 0);
+        if (wn <= 1) return false;
+        std::wstring ws(wn - 1, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, cur.c_str(), -1, &ws[0], wn);
+        return RewritePrivateMatchStr(ws);
+    };
+    if (checkHostProp(hostClip + ".label_txt.text") || checkHostProp(hostClip + ".text") || checkHostProp(hostClip + "._text")) {
+        // Writing to HmTextLabel._text + text and calling updateTextLabel() preserves Scaleform Font/TextFormat!
+        GxSetText(view, (hostClip + "._text").c_str(), targetUtf8);
+        GxSetText(view, (hostClip + ".text").c_str(), targetUtf8);
+        GxSetText(view, (hostClip + ".label_txt.text").c_str(), targetUtf8);
+        GxVal res;
+        GxInvoke(view, (hostClip + ".updateTextLabel").c_str(), &res, nullptr, 0);
+        s_lastPatchedView = view;
+    }
+    if (!hostNeedsPatch && (int)(now - s_nextPatch) < 0) return;
+    s_nextPatch = now + 200;
     static const char* const kBtns[] = {
         "privateGame_mc", "privateMatch_mc", "hostGame_mc", "createGame_mc",
         "listItem0_mc", "listItem1_mc", "listItem2_mc", "listItem3_mc",
         "listItem4_mc", "listItem5_mc", "listItem6_mc", "listItem7_mc"
     };
     static const char* const kFields[] = {
-        "label_txt.text", "textField.text", "button_mc.label_txt.text", "text_txt.text", "label.text", "text"
+        "text", "label_txt.text", "textField.text", "button_mc.label_txt.text", "text_txt.text", "label.text"
     };
     auto tryPatchClip = [&](const std::string& clipPath) {
         for (const char* fld : kFields) {
@@ -1368,18 +1432,29 @@ static void PatchPrivateMatchMenuLabels(void* view)
             if (wn <= 1) continue;
             std::wstring ws(wn - 1, L'\0');
             MultiByteToWideChar(CP_UTF8, 0, cur.c_str(), -1, &ws[0], wn);
-            if (RewritePrivateMatchStr(ws)) {
+            const bool isPrivate = RewritePrivateMatchStr(ws);
+            const bool isBanner = !isPrivate && RewriteLobbyBannerStr(ws);
+            if (isPrivate || isBanner) {
                 int un = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), -1, nullptr, 0, nullptr, nullptr);
                 if (un > 1) {
                     std::string utf8(un - 1, '\0');
                     WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), -1, &utf8[0], un, nullptr, nullptr);
                     GxSetText(view, path.c_str(), utf8.c_str());
+                    if (isPrivate && (!strcmp(fld, "label_txt.text") || !strcmp(fld, "text"))) {
+                        GxSetText(view, (clipPath + "._text").c_str(), utf8.c_str());
+                        GxSetText(view, (clipPath + ".text").c_str(), utf8.c_str());
+                        GxSetText(view, (clipPath + ".label_txt.text").c_str(), utf8.c_str());
+                        GxVal res;
+                        GxInvoke(view, (clipPath + ".updateTextLabel").c_str(), &res, nullptr, 0);
+                    }
                 }
             }
         }
     };
     for (const char* btn : kBtns)
         tryPatchClip(std::string(kPartyMenu) + "." + btn);
+    tryPatchClip("_root.lobby_mc.progressStatus_txt");
+    tryPatchClip("_root.lobby_mc");
     for (int d = 1; d <= 40; ++d) {
         std::string p = GxClipAtDepth(view, kPartyMenu, d - 16384);
         if (!p.empty()) tryPatchClip(p);
@@ -1388,29 +1463,71 @@ static void PatchPrivateMatchMenuLabels(void* view)
         std::string p = GxClipAtDepth(view, kPartyMenu, d);
         if (!p.empty()) tryPatchClip(p);
     }
+    for (int d = 0; d <= 20; ++d) {
+        std::string p = GxClipAtDepth(view, "_root.lobby_mc", d);
+        if (!p.empty()) tryPatchClip(p);
+    }
+    for (int d = 0; d <= 16; ++d) {
+        std::string p = GxClipAtDepth(view, "_root.lobby_mc.instance8", d);
+        if (!p.empty()) tryPatchClip(p);
+    }
 }
 
 void SyncServerBrowserNative()
 {
+    static bool s_cursorHiddenBySb = false;
+    static DWORD s_openClassicHostAt = 0;
     void* view = LobbyView();
     PatchPrivateMatchMenuLabels(view);
+    if (s_openClassicHostAt && (int)(GetTickCount() - s_openClassicHostAt) >= 0) {
+        s_openClassicHostAt = 0;
+        if (view) {
+            char click[160];
+            sprintf_s(click, "%s.hostGame_mc.onClick", kPartyMenu);
+            GxCall(view, click);
+        }
+    }
     const bool open = PlaylistsOpen(view);
-    if (open && ServerBrowserConsumeCloseRequest()) {
+    if (open && ServerBrowserConsumeHostMenuRequest()) {
         char path[160];
         sprintf_s(path, "%s._alpha", kPlaylistsMenu);
         GxVal a = {}; a.type = 3; a.n = 100.0;
         GxSet(view, path, &a);
+        GxSet(view, "_root.lobby_mc._alpha", &a);
         sprintf_s(path, "%s.closeMenu", kPlaylistsMenu);
         GxCall(view, path);
         ServerBrowserSetOpen(false);
-        return;
-    }
-    if (!ServerBrowserIsDemoMode()) ServerBrowserSetOpen(open);
-    if (open && view) {
+        s_openClassicHostAt = GetTickCount() + 90u;
+    } else if (open && ServerBrowserConsumeCloseRequest()) {
         char path[160];
         sprintf_s(path, "%s._alpha", kPlaylistsMenu);
-        GxVal a = {}; a.type = 3; a.n = 0.0;
+        GxVal a = {}; a.type = 3; a.n = 100.0;
         GxSet(view, path, &a);
+        GxSet(view, "_root.lobby_mc._alpha", &a);
+        sprintf_s(path, "%s.closeMenu", kPlaylistsMenu);
+        GxCall(view, path);
+        ServerBrowserSetOpen(false);
+    } else {
+        if (!ServerBrowserIsDemoMode()) ServerBrowserSetOpen(open);
+    }
+    const bool sbNow = ServerBrowserIsOpen();
+    if (view) {
+        char path[160];
+        sprintf_s(path, "%s._alpha", kPlaylistsMenu);
+        GxVal a = {}; a.type = 3; a.n = sbNow ? 0.0 : 100.0;
+        GxSet(view, path, &a);
+        GxSet(view, "_root.lobby_mc._alpha", &a);
+    }
+    if (void* curView = CursorMovieView()) {
+        if (sbNow && !VRIsRunningOrFake()) {
+            GxVal v = {}; v.type = 2; v.b = false;
+            GxSet(curView, "_root._visible", &v);
+            s_cursorHiddenBySb = true;
+        } else if (s_cursorHiddenBySb) {
+            GxVal v = {}; v.type = 2; v.b = true;
+            GxSet(curView, "_root._visible", &v);
+            s_cursorHiddenBySb = false;
+        }
     }
     ServerBrowserGameTick();
 }
@@ -1638,23 +1755,23 @@ struct CustomHostMode {
 };
 static const CustomHostMode kCustomHostModes[] = {
     { "DEST",
-      L"\x0414\x0415\x0421\x0422\x0420\x041E\x0419\x0415\x0420 (1v4)",
-      L"DESTROYER (1v4)",
+      L"\x0414\x0435\x0441\x0442\x0440\x043E\x0439\x0435\x0440 (1v4)",
+      L"Destroyer (1v4)",
       L"1 \x0431\x043E\x0441\x0441 \x043F\x0440\x043E\x0442\x0438\x0432 4 \x0438\x0433\x0440\x043E\x043A\x043E\x0432 (\x0410\x0432\x0442\x043E\x0431\x043E\x0442\x044B / \x0414\x0435\x0441\x0435\x043F\x0442\x0438\x043A\x043E\x043D\x044B)",
       L"1 Boss vs 4 Players (Autobots / Decepticons)" },
     { "SV",
-      L"\x042D\x0421\x041A\x0410\x041B\x0410\x0426\x0418\x042F",
-      L"ESCALATION",
+      L"\x042D\x0441\x043A\x0430\x043B\x0430\x0446\x0438\x044F",
+      L"Escalation",
       L"\x041A\x043E\x043E\x043F\x0435\x0440\x0430\x0442\x0438\x0432\x043D\x043E\x0435 \x0432\x044B\x0436\x0438\x0432\x0430\x043D\x0438\x0435 \x043F\x0440\x043E\x0442\x0438\x0432 \x0432\x043E\x043B\x043D \x0432\x0440\x0430\x0433\x043E\x0432",
       L"Co-op survival against waves of enemies" },
     { "CP",
-      L"\x041A\x0410\x041C\x041F\x0410\x041D\x0418\x042F (\x041A\x041E\x041E\x041F)",
-      L"CAMPAIGN (CO-OP)",
+      L"\x041A\x0430\x043C\x043F\x0430\x043D\x0438\x044F (\x043A\x043E\x043E\x043F)",
+      L"Campaign (Co-op)",
       L"\x0421\x043E\x0432\x043C\x0435\x0441\x0442\x043D\x043E\x0435 \x043F\x0440\x043E\x0445\x043E\x0436\x0434\x0435\x043D\x0438\x0435 \x0441\x044E\x0436\x0435\x0442\x043D\x043E\x0439 \x043A\x0430\x043C\x043F\x0430\x043D\x0438\x0438",
       L"Play story campaign chapters together" },
     { "CCP",
-      L"\x0421\x041E\x0420\x0415\x0412\x041D\x041E\x0412\x0410\x0422\x0415\x041B\x042C\x041D\x042B\x0419 \x041A\x041E\x041E\x041F",
-      L"COMPETITIVE CO-OP",
+      L"\x0421\x043E\x0440\x0435\x0432\x043D\x043E\x0432\x0430\x0442\x0435\x043B\x044C\x043D\x044B\x0439 \x043A\x043E\x043E\x043F",
+      L"Competitive Co-op",
       L"\x041A\x0430\x043C\x043F\x0430\x043D\x0438\x044F \x043D\x0430 \x043E\x0447\x043A\x0438 \x0441 \x0434\x0440\x0443\x0437\x044C\x044F\x043C\x0438",
       L"Score-attack campaign with friends" },
 };
@@ -1756,12 +1873,13 @@ bool OnReadValue(uintptr_t obj, uintptr_t func, void* parms)
             return true;
         }
     }
-    // Catch any native string lookup returning "Закрытый матч" / "Закрытая игра" / "Private Match" / "Private Game"
     if (ContainsCI(key, "<Strings:") || ContainsCI(key, "Private") || ContainsCI(key, "Match") ||
-        ContainsCI(key, "Lobby") || ContainsCI(key, "Party") || ContainsCI(key, "$UIText")) {
+        ContainsCI(key, "Lobby") || ContainsCI(key, "Party") || ContainsCI(key, "$UIText") ||
+        ContainsCI(key, "MessageOfTheDay") || ContainsCI(key, "ProgressStatus") ||
+        ContainsCI(key, "MOTD") || ContainsCI(key, "Ticker") || ContainsCI(key, "Notice") || ContainsCI(key, "SignIn")) {
         CallOrigPe(obj, func, parms);
         std::wstring cur = ArgStrW(parms, ret);
-        if (RewritePrivateMatchStr(cur)) SetRetStr(parms, ret, cur);
+        if (RewritePrivateMatchStr(cur) || RewriteLobbyBannerStr(cur)) SetRetStr(parms, ret, cur);
         return true;
     }
     return false;
@@ -3508,7 +3626,10 @@ bool __cdecl PePre(uintptr_t func, uintptr_t obj, void* parms)
         DrainQueue();
     if (gameThread) {
         if (!g_fnResolved) ResolveFns();
-        if (!g_rows.empty() && IsTickFn(func)) FindGameWatch();
+        if (IsTickFn(func)) {
+            SyncServerBrowserNative();
+            if (!g_rows.empty()) FindGameWatch();
+        }
         if (IsTickFn(func)) SrvTick(obj);
         if (g_glMode >= 0 && IsTickFn(func)) GlTick();
         if (g_joinWatchUntil) JoinWatch();
@@ -3642,6 +3763,9 @@ bool NativeUiCommand(const char* args)
         } else if (!_strnicmp(p, "sort ", 5)) {
             ServerBrowserSetSort(atoi(p + 5));
             Log("netui: sb sort -> %d", atoi(p + 5));
+        } else if (!_strnicmp(p, "page ", 5)) {
+            ServerBrowserSetPage(atoi(p + 5));
+            Log("netui: sb page -> %d", atoi(p + 5));
         } else if (!_strnicmp(p, "lang ", 5)) {
             g_cfg.english = !_stricmp(p + 5, "en") ? 1 : 0;
             Log("netui: sb lang -> %s", g_cfg.english ? "en" : "ru");

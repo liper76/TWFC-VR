@@ -312,7 +312,72 @@ void NetPublishBossPacket(const VrNetBossPkt& pkt);
 bool NetGetRemoteBossPacket(VrNetBossPkt& out, unsigned long* outTick = nullptr);
 void NetClearRemoteBossPacket();
 void NetMarkClientInMatch();
+bool NetClientJoinedBossMode();
 
-// Reserved Boss packet magics (legacy custom VFX/input streams removed; native UE3 replicates Boss actions)
+constexpr uint32_t kVrBossShotMagic = 0x53525654u; // 'TVRS'
+#pragma pack(push, 1)
+struct VrNetBossShotPkt {
+    uint32_t magic;       // 'TVRS'
+    uint8_t  version;     // 1
+    uint8_t  kind;        // 0=RobotHeavyCannon, 1=BarrageGatling, 2=TankCannon
+    uint16_t seq;
+    uint64_t senderId;    // offset 8 (consistent with all ch2 packets)
+    float    origin[3];   // world muzzle position (uu)
+    float    target[3];   // world hit/aim point (uu)
+    float    speed;       // projectile flight speed uu/s
+    float    reserved[5]; // pad to 64 bytes
+};
+#pragma pack(pop)
+static_assert(sizeof(VrNetBossShotPkt) == 64, "VrNetBossShotPkt must be 64 bytes");
+
+void NetPublishBossShot(const VrNetBossShotPkt& pkt);
+int  NetPopRemoteBossShots(VrNetBossShotPkt* out, int maxCount);
+
+// Reserved Boss packet magics
 constexpr uint32_t kVrBossFxMagic    = 0x46525654u; // 'TVRF'
 constexpr uint32_t kVrBossInputMagic = 0x49525654u; // 'TVRI'
+
+#pragma pack(push, 1)
+struct VrNetBossQtePkt {
+    uint32_t magic;      // 'TVRI'
+    uint8_t  version;    // 1
+    uint8_t  kind;       // 1 = grabbed Hunter completed escape QTE
+    uint16_t seq;
+    uint64_t senderId;   // offset 8
+    uint32_t victimHash;
+    uint32_t reserved;
+};
+#pragma pack(pop)
+static_assert(sizeof(VrNetBossQtePkt) == 24, "VrNetBossQtePkt must be 24 bytes");
+
+void NetSendBossQteEscape(uint32_t victimHash);
+bool NetConsumeBossQteEscape(uint32_t& outVictimHash);
+
+constexpr uint32_t kVrSdkSyncMagic = 0x53445754u; // 'TWDS'
+enum VrSdkSyncFlags : uint8_t {
+    kVrSdkFromHost = 1 << 0,
+};
+
+#pragma pack(push, 1)
+struct VrNetSdkSyncPkt {
+    uint32_t magic;       // 'TWDS'
+    uint8_t  version;     // 1
+    uint8_t  flags;       // VrSdkSyncFlags
+    uint16_t seq;
+    uint64_t senderId;    // offset 8 (consistent with all ch2 packets)
+    char     mapId[48];
+    char     modeId[48];
+    char     charId[48];
+    float    gravityScale;
+    float    speedScale;
+    float    damageScale;
+    float    healthScale;
+    uint32_t primaryRgb;
+    uint32_t secondaryRgb;
+    uint32_t energonRgb;
+    float    charScale;
+    float    pawnLoc[3];
+    uint32_t reserved;
+};
+#pragma pack(pop)
+static_assert(sizeof(VrNetSdkSyncPkt) == 208, "VrNetSdkSyncPkt must be 208 bytes");

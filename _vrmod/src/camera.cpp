@@ -7,6 +7,7 @@
 #include "common.h"
 #include "net.h"
 #include "bossmode.h"
+#include "sdk.h"
 #include "vrmath.h"
 #include <atomic>
 #include <mutex>
@@ -840,13 +841,14 @@ void ApplyPawnCylSizeAll(uintptr_t targetPawn, uintptr_t comp, float r, float h)
     g_cylO.Ensure();
     if (targetPawn && IsLiveObject(targetPawn)) {
         EngineSetPawnCollisionSize(targetPawn, r, h);
-        if (comp) EngineSetCylinderSize(comp, r, h);
+        uintptr_t c1 = comp ? comp : ((g_cylO.colComp > 0) ? ReadU32(targetPawn + g_cylO.colComp) : 0);
+        if (c1) EngineSetCylinderSize(c1, r, h);
         uintptr_t c2 = (g_cylO.cylComp > 0) ? ReadU32(targetPawn + g_cylO.cylComp) : 0;
-        if (c2 && c2 != comp) EngineSetCylinderSize(c2, r, h);
+        if (c2 && c2 != c1) EngineSetCylinderSize(c2, r, h);
         if (g_cylO.colCtrl > 0 && g_cylO.ctrlCyl > 0) {
             uintptr_t cc = ReadU32(targetPawn + g_cylO.colCtrl);
             uintptr_t c3 = (cc && IsLiveObject(cc)) ? ReadU32(cc + g_cylO.ctrlCyl) : 0;
-            if (c3 && c3 != comp && c3 != c2) EngineSetCylinderSize(c3, r, h);
+            if (c3 && c3 != c1 && c3 != c2) EngineSetCylinderSize(c3, r, h);
         }
         if (g_cylO.crouchRad > 0) CylWriteF(targetPawn + g_cylO.crouchRad, r);
         int pR = ProbePawnCylGetter(targetPawn, 0x1DC);
@@ -897,6 +899,11 @@ void RestoreRemotePawnSync(uintptr_t remotePawn, RemotePawnSync& st)
     st.savedPawnCylROff = st.savedPawnCylHOff = -1;
 }
 }   // namespace
+
+void CameraApplyPawnCylSizeAll(uintptr_t pawn, float r, float h)
+{
+    ApplyPawnCylSizeAll(pawn, 0, r, h);
+}
 
 void CameraSyncRemotePawnState(uintptr_t remotePawn, bool wantTightCol, bool climbing, bool inVehicle, const float remoteLoc[3])
 {
@@ -2513,11 +2520,13 @@ struct RenderedPovRec {
 };
 static std::mutex g_renderedPovMu;
 static RenderedPovRec g_renderedPov[3];
+static int g_lastRenderedSlot = 2;
 
 void CameraRecordRenderedPov(int slot, const float loc[3], const int rot[3], float fovDeg)
 {
     if (slot < 0 || slot > 2 || !loc || !rot) return;
     if (!isfinite(loc[0]) || !isfinite(loc[1]) || !isfinite(loc[2])) return;
+    g_lastRenderedSlot = slot;
     std::lock_guard<std::mutex> lk(g_renderedPovMu);
     RenderedPovRec& r = g_renderedPov[slot];
     r.valid = true;
@@ -2538,6 +2547,8 @@ bool CameraGetLastRenderedPov(int slot, float outLoc[3], int outRot[3], float& o
     outFovDeg = r.fovDeg;
     return true;
 }
+
+int CameraLastRenderedSlot() { return g_lastRenderedSlot; }
 
 bool CameraHeadGaze(float posOut[3], float fwdOut[3])
 {
@@ -2603,7 +2614,9 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
             s_netCdoTuned = true;
             NetTuneEngineRates(true);
         }
+        NetTuneEngineRates(false);
         BossModeTick(viewTarget, pc, dt);
+        SdkOnFrameTick();
     }
     if (!menu && EngineReady()) {
         static long s_lastPropFrame = -1;
@@ -2611,7 +2624,6 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
         if (!g_cfg.vrEnabled || gf != s_lastPropFrame) {
             s_lastPropFrame = gf;
             PullApplyRemoteProps();
-            NetTuneEngineRates(false);
         }
     }
     if (!menu && player && !g_cfg.vrEnabled && viewTarget && pov) {
@@ -2807,7 +2819,7 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
                 const float maxValid = destGiant ? 1050.0f : 360.0f;
                 float pA[3] = { pL.x, pL.y, pL.z }, pB[3] = { pL.x, pL.y, pL.z - maxProbe };
                 float hp[3] = {}, hn[3] = {}, ht = 1.0f;
-                if (WorldWallSweep(pU, pA, pB, 14.0f, hp, hn, &ht) && ht > 0.03f && ht < 0.98f) {
+                if (WorldFloorSweep(pU, pA, pB, 14.0f, hp, hn, &ht) && ht > 0.03f && ht < 0.98f) {
                     float d = pL.z - hp[2];
                     if (d >= minValid && d <= maxValid) {
                         if (snapFloorNow) s_floorDist = d;
@@ -2816,22 +2828,23 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
                 }
             }
         }
-        // True Destroyer head height above feet -> eyes sit right at Destroyer's visor (1.15x body scale, middle ground height)
+        // True Destroyer head height above feet -> eyes sit right at Destroyer's actual live visor
         if (destGiant) {
-            float headH = IKRobotHeadAboveFeet();
-            if (headH < 900.0f) headH = 1612.0f;
-            float standEyeH = headH * 1.15f - 25.0f;
-            effEyeUp = fminf(fmaxf(standEyeH - s_floorDist, 1180.0f), 1780.0f);
+            float liveH = IKRobotLiveStandingHeadAboveFeet();
+            float standEyeH = (liveH > 500.0f) ? (liveH + 25.0f) : 1480.0f;
+            effEyeUp = fminf(fmaxf(standEyeH - s_floorDist, 500.0f), 1780.0f);
             effEyeFwd = fmaxf(g_cfg.eyeForward * 2.5f, 145.0f);
+        } else if (!curVehicle && g_cfg.floorMatchScale) {
+            float skelH = IKRobotHeadAboveFeet();
+            if (skelH > 120.0f && skelH < 900.0f) {
+                float userTrim = g_cfg.eyeHeight - 190.0f;
+                float standEyeH = skelH + userTrim;
+                effEyeUp = fminf(fmaxf(standEyeH - s_floorDist, 60.0f), 450.0f);
+            }
         }
         float eyeToFloorUU = s_floorDist + effEyeUp;
         const float safeStandM = fmaxf(floorStandM, 1.42f);
-        float floorScale = fminf(fmaxf(eyeToFloorUU / safeStandM, 130.0f), destGiant ? 1680.0f : 215.0f);
-        const float rSpan = IKRobotArmSpan();
-        if (rSpan > 40.0f && !destGiant) {
-            float spanCap = (rSpan / fmaxf(g_cfg.userArmSpan, 1.45f)) * 1.05f;
-            if (spanCap >= 115.0f) floorScale = fminf(floorScale, spanCap);
-        }
+        float floorScale = fminf(fmaxf(eyeToFloorUU / safeStandM, 130.0f), destGiant ? 1680.0f : 290.0f);
         if (destGiant) s_lastDestRobotScale = floorScale;
         const float wantScale = (curVehicle && isDestroyer)
             ? fminf(fmaxf(s_lastDestRobotScale > 250.0f ? s_lastDestRobotScale * 0.65f : g_cfg.worldScale * 2.0f, 340.0f), 520.0f)
@@ -3331,6 +3344,31 @@ static void CameraOnUpdateImpl(TPOV* pov, void* viewTarget, void* pc, float dt)
             int fp = kFacePitch[cf] & 0xFFFF;
             pov->x = g_latchBase.x; pov->y = g_latchBase.y; pov->z = g_latchBase.z + 30.0f;
             pov->pitch = fp; pov->yaw = fy; pov->roll = 0; pov->fov = 90.0f;
+            rightPov = *pov;
+        }
+    }
+    // debug: studio 3P orbit camera ("boss cam3p <dist> <camZ> <yawDeg> <lookZ>" or "off")
+    {
+        float camDist = 0.0f, camZ = 0.0f, camYaw = 0.0f, lookZ = 0.0f;
+        Vec3f bpLoc = {};
+        if (BossModeDebugCam3P(camDist, camZ, camYaw, lookZ) && viewTarget && ReadActorLocation(viewTarget, bpLoc)) {
+            int pRotC[3] = {};
+            float baseYawR = ReadActorRotation(viewTarget, pRotC) ? (pRotC[1] * kUURotToRad) : (g_latchYaw * kUURotToRad);
+            float ang = baseYawR + camYaw * 0.01745329f;
+            float cx = bpLoc.x + cosf(ang) * camDist;
+            float cy = bpLoc.y + sinf(ang) * camDist;
+            float cz = bpLoc.z + camZ;
+            float tx = bpLoc.x, ty = bpLoc.y, tz = bpLoc.z + lookZ;
+            float dx = tx - cx, dy = ty - cy, dz = tz - cz;
+            float hd = fmaxf(sqrtf(dx * dx + dy * dy), 1e-3f);
+            float lookYaw = atan2f(dy, dx);
+            float lookPitch = atan2f(dz, hd);
+            const float radToUU = 65536.0f / 6.2831853f;
+            pov->x = cx; pov->y = cy; pov->z = cz;
+            pov->yaw = (int)(lookYaw * radToUU) & 0xFFFF;
+            pov->pitch = (int)(lookPitch * radToUU) & 0xFFFF;
+            pov->roll = 0;
+            pov->fov = 75.0f;
             rightPov = *pov;
         }
     }

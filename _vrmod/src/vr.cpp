@@ -2124,7 +2124,7 @@ bool VRFloorCalibration(float& standingEyeM, float& stageBiasM)
     const float localY = g_stageLocalY.load();
     const float autoStand = hasStage ? g_stageStandEyeY.load() : 1.65f;
     standingEyeM = (g_cfg.playerHeight >= 0.90f && g_cfg.playerHeight <= 2.30f) ? g_cfg.playerHeight : autoStand;
-    stageBiasM = hasStage ? (localY - standingEyeM) : 0.0f;
+    stageBiasM = hasStage ? (localY - autoStand) : 0.0f;
     if (stageBiasM < -1.0f) stageBiasM = -1.0f;
     if (stageBiasM > 1.0f) stageBiasM = 1.0f;
     return hasStage;
@@ -4760,14 +4760,18 @@ static void MeasureTPose(XrTime t, const XrPosef& head)
                 (sl.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT))
                 eye = sl.pose.position.y;
             Log("vr: T-pose: span %.2f m, STAGE eyes %.2f m", span, eye);
-            if (eye < 1.38f || eye > 2.20f) eye = estEye;
+            if (eye >= 0.90f && eye <= 2.30f) {
+                g_stageStandEyeY.store(eye);
+            } else {
+                eye = estEye;
+            }
             g_cfg.userEyeHeight = eye;
             g_cfg.playerHeight = eye;
             IniWriteFloats(L"VR", L"PlayerHeight", &g_cfg.playerHeight, 1);
             IniWriteFloats(L"VR", L"UserEyeHeight", &g_cfg.userEyeHeight, 1);
-            g_cfg.autoScale = 1;
+            g_cfg.autoScale = 0;
             IniWriteFloats(L"VR", L"UserArmSpan", &g_cfg.userArmSpan, 1);
-            WritePrivateProfileStringW(L"VR", L"AutoScale", L"1", IniPath().c_str());
+            WritePrivateProfileStringW(L"VR", L"AutoScale", L"0", IniPath().c_str());
             g_settingsLoaded = false;
             g_tposeResult = 1;
         }
@@ -7919,8 +7923,14 @@ static void RenderBossHudPixels(std::vector<uint32_t>& px, UINT W, UINT H, const
     sig ^= (uint32_t)(int)st.fuelCellHp * 3266489917u;
     sig ^= (uint32_t)(int)(st.tankLockRemSec * 10.0f) * 668265263u;
     sig ^= (uint32_t)(int)(st.cdLaser * 10.0f) * 374761393u;
+    float qteProg = 0.0f;
+    int qteWant = -1;
+    const bool showQte = !isBoss && BossModeGetGrabQteHud(qteProg, qteWant);
+    if (showQte) {
+        sig ^= ((uint32_t)(int)(qteProg * 100.0f) << 1) ^ ((uint32_t)(qteWant + 2) * 2654435761u);
+    }
     DWORD now = GetTickCount();
-    if (!px.empty() && sig == s_lastSig && (now - s_lastDrawTick) < 120) return;
+    if (!px.empty() && sig == s_lastSig && (now - s_lastDrawTick) < (showQte ? 30u : 120u)) return;
     s_lastSig = sig;
     s_lastDrawTick = now;
 
@@ -8098,14 +8108,23 @@ static void RenderBossHudPixels(std::vector<uint32_t>& px, UINT W, UINT H, const
             DrawTextW(dc, buf, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         };
         if (inTank) {
-            fillR(16, 112, 260, 144, RGB(22, 36, 48));
-            SelectObject(dc, smF); SetTextColor(dc, RGB(255, 198, 86));
-            RECT rTur = { 18, 112, 258, 144 };
-            DrawTextW(dc, Tr(L"\x041E\x0420\x0423\x0414\x0418\x0415 \x0422\x0410\x041D\x041A\x0410 + \x041F\x0423\x041B\x0415\x041C\x0401\x0422", L"TANK CANNON + MG"), -1, &rTur, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            fillR(266, 112, (int)W - 16, 144, RGB(20, 44, 52));
-            SetTextColor(dc, RGB(125, 245, 175));
-            RECT rXf = { 268, 112, (int)W - 18, 144 };
-            DrawTextW(dc, Tr(L"\x0422\x0420\x0410\x041D\x0421\x0424\x041E\x0420\x041C.: LS / F", L"TRANSFORM: LS / F"), -1, &rXf, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            float ab0Cd = 0, ab0Max = 12, ab1Cd = 0, ab1Max = 14, mgRem = 0, mgMax = 5.0f;
+            bool mgAct = false;
+            BossModeGetAbilityHud(ab0Cd, ab0Max, ab1Cd, ab1Max, mgAct, mgRem, mgMax);
+            if (mgAct) {
+                fillR(16, 112, 198, 144, RGB(96, 56, 12));
+                SelectObject(dc, smF); SetTextColor(dc, RGB(255, 224, 96));
+                swprintf_s(buf, Tr(L"[B] \x041F\x0423\x041B\x0415\x041C\x0401\x0422: %.1fs!", L"[B] COAX MG: %.1fs!"), mgRem);
+                RECT rM = { 18, 112, 196, 144 };
+                DrawTextW(dc, buf, -1, &rM, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            } else {
+                drawCd(16, 198, Tr(L"[B] \x041F\x0423\x041B\x0415\x041C\x0401\x0422", L"[B] COAX MG"), ab1Cd, RGB(96, 225, 255));
+            }
+            drawCd(204, 366, Tr(L"[R3] \x0423\x0414\x0410\x0420", L"[R3] SEISMIC"), ab0Cd, RGB(255, 198, 86));
+            fillR(372, 112, (int)W - 16, 144, RGB(20, 44, 52));
+            SelectObject(dc, smF); SetTextColor(dc, RGB(125, 245, 175));
+            RECT rXf = { 374, 112, (int)W - 18, 144 };
+            DrawTextW(dc, Tr(L"[LS] \x0420\x041E\x0411\x041E\x0422", L"[LS] ROBOT"), -1, &rXf, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         } else {
             float ab0Cd = 0, ab0Max = 12, ab1Cd = 0, ab1Max = 16, barRem = 0, barMax = 3.5f;
             bool barAct = false;
@@ -8130,6 +8149,25 @@ static void RenderBossHudPixels(std::vector<uint32_t>& px, UINT W, UINT H, const
                 drawCd(372, (int)W - 16, Tr(L"\x0425\x0412\x0410\x0422", L"GRAB"), st.cdGrab, RGB(255, 212, 110));
             }
         }
+    }
+
+    if (showQte) {
+        fillR(12, 74, (int)W - 12, 148, (now & 128) ? RGB(95, 18, 24) : RGB(65, 12, 18));
+        SelectObject(dc, midF);
+        SetTextColor(dc, RGB(255, 244, 175));
+        const wchar_t* qteTxt = VRIsRunningOrFake()
+            ? (qteWant < 0
+                ? Tr(L"\x0412\x042B\x0420\x0412\x0410\x0422\x042C\x0421\x042F: [\u25C4 \x0421\x0422\x0418\x041A]  \u25BA", L"BREAK FREE: [\u25C4 STICK]  \u25BA")
+                : Tr(L"\x0412\x042B\x0420\x0412\x0410\x0422\x042C\x0421\x042F: \u25C4  [\x0421\x0422\x0418\x041A \u25BA]", L"BREAK FREE: \u25C4  [STICK \u25BA]"))
+            : (qteWant < 0
+                ? Tr(L"\x0412\x042B\x0420\x0412\x0410\x0422\x042C\x0421\x042F: \x0416\x041C\x0418 [\u25C4 A]   D \u25BA", L"BREAK FREE: MASH [\u25C4 A]   D \u25BA")
+                : Tr(L"\x0412\x042B\x0420\x0412\x0410\x0422\x042C\x0421\x042F: \x0416\x041C\x0418 \u25C4 A   [D \u25BA]", L"BREAK FREE: MASH \u25C4 A   [D \u25BA]"));
+        RECT rQt = { 16, 78, (int)W - 16, 108 };
+        DrawTextW(dc, qteTxt, -1, &rQt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        const int bx0 = 28, bx1 = (int)W - 28, by0 = 114, by1 = 138;
+        fillR(bx0, by0, bx1, by1, RGB(20, 26, 36));
+        int fillW = (int)((float)(bx1 - bx0 - 4) * std::min(1.0f, std::max(0.0f, qteProg)));
+        if (fillW > 0) fillR(bx0 + 2, by0 + 2, bx0 + 2 + fillW, by1 - 2, RGB(64, 224, 255));
     }
 
     GdiFlush();
@@ -9145,6 +9183,8 @@ static void VRFrame(IDXGISwapChain* sc, ID3D11Resource* gameBB)
         if (!xr.failed) { xr.failed = true; Log("vr: flatscreen PC mode (VR disabled)"); }
         PresentFlatBossHud(sc, gameBB);
         if (ServerBrowserIsOpen()) {
+            DXGI_SWAP_CHAIN_DESC sd = {};
+            if (SUCCEEDED(sc->GetDesc(&sd)) && sd.OutputWindow) ServerBrowserFlatPoll(sd.OutputWindow);
             ID3D11Device* dev = nullptr;
             if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&dev)) && dev) {
                 ID3D11Texture2D* bb = nullptr;

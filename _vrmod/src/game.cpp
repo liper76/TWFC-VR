@@ -2,6 +2,7 @@
 #include "common.h"
 #include "net.h"
 #include "bossmode.h"
+#include "sdk.h"
 #include "MinHook.h"
 #include <stdio.h>
 #include <intrin.h>
@@ -46,6 +47,8 @@ static void UpdateNearClip()
     g_projM32 = -n * farZ / (farZ - n);
     g_wantNear = n;
 }
+
+float GameCurrentNearClip() { return g_wantNear; }
 
 // FPerspectiveMatrix(halfFov, width, height) with MinZ in xmm0 builds the scene views' projections; the views
 // pass the engine's near plane (100). Only that value is replaced, so other projections keep theirs.
@@ -640,12 +643,16 @@ static void __stdcall HookDrawViewport(void* viewport)
             IKOnDrawViewportPass(0);
             CameraRecordRenderedPov(0, &g_frameView->x, &g_frameView->pitch, g_frameView->fov);
             CameraRecordRenderedPov(1, &g_frameView->x, &g_frameView->pitch, g_frameView->fov);
+            SdkD3D9BeginViewportPass(0);
             g_origDrawViewport(viewport);
+            SdkD3D9EndViewportPass();
             if (cleared) __try { *(uint32_t*)(cam + 0x1D4) = savedFlags; } __except (EXCEPTION_EXECUTE_HANDLER) {}
             return;
         }
         IKOnDrawViewportPass(0);
+        SdkD3D9BeginViewportPass(CameraLastRenderedSlot());
         g_origDrawViewport(viewport);
+        SdkD3D9EndViewportPass();
         return;
     }
 
@@ -671,7 +678,9 @@ static void __stdcall HookDrawViewport(void* viewport)
     g_inStereoPair = true;
     IKOnDrawViewportPass(1);
     CameraRecordRenderedPov(0, &left.x, &left.pitch, left.fov);
+    SdkD3D9BeginViewportPass(0);
     { LARGE_INTEGER t0 = PerfNow(); g_origDrawViewport(viewport); PerfAddSince(kPerfEye0, t0); }
+    SdkD3D9EndViewportPass();
 
     // Pass 2: Right Eye (same world state, separate FSceneViewState for per-eye motion blur & occlusion queries)
     __try { SetCameraView(right); } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -705,7 +714,9 @@ static void __stdcall HookDrawViewport(void* viewport)
         ++*(volatile long*)0x12A363F0;   // GFrameNumberRenderThread
     }
     IKOnDrawViewportPass(2);
+    SdkD3D9BeginViewportPass(1);
     { LARGE_INTEGER t0 = PerfNow(); g_origDrawViewport(viewport); PerfAddSince(kPerfEye1, t0); }
+    SdkD3D9EndViewportPass();
     g_drawingRightEye = false;
     g_inStereoPair = false;
 

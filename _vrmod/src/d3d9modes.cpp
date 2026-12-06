@@ -2,6 +2,7 @@
 // resolution (e.g. 1800x1800) to the list D3D9 (dgVoodoo) reports, so the registry override is accepted.
 // Also keeps the game's D3D9 device: D3D9Flush() makes the draws issued so far reach D3D11 now (see gfx.cpp).
 #include "common.h"
+#include "sdk.h"
 #include <d3d9.h>
 #include <vector>
 #include "MinHook.h"
@@ -13,6 +14,10 @@ typedef UINT(STDMETHODCALLTYPE* PFN_ModeCount)(IDirect3D9*, UINT, D3DFORMAT);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_EnumModes)(IDirect3D9*, UINT, D3DFORMAT, UINT, D3DDISPLAYMODE*);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_CreateDevice)(IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*,
                                                      IDirect3DDevice9**);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_Reset)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_SetRT)(IDirect3DDevice9*, DWORD, IDirect3DSurface9*);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_SetDS)(IDirect3DDevice9*, IDirect3DSurface9*);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_EndScene)(IDirect3DDevice9*);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_DrawPrim)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_DrawIdxPrim)(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_DrawPrimUP)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, const void*, UINT);
@@ -22,6 +27,10 @@ static PFN_Create9 g_origCreate9;
 static PFN_ModeCount g_origModeCount;
 static PFN_EnumModes g_origEnumModes;
 static PFN_CreateDevice g_origCreateDevice;
+static PFN_Reset g_origReset;
+static PFN_SetRT g_origSetRT;
+static PFN_SetDS g_origSetDS;
+static PFN_EndScene g_origEndScene;
 static PFN_DrawPrim g_origDrawPrim;
 static PFN_DrawIdxPrim g_origDrawIdxPrim;
 static PFN_DrawPrimUP g_origDrawPrimUP;
@@ -55,9 +64,42 @@ static HRESULT STDMETHODCALLTYPE HookEnumModes(IDirect3D9* d, UINT adapter, D3DF
     return g_origEnumModes(d, adapter, fmt, mode, out);
 }
 
+static void NotifySdkDraw(IDirect3DDevice9* d)
+{
+    if (!SdkHasAnyRenderWork()) return;
+    DWORD cw = 0x0Fu;
+    d->GetRenderState(D3DRS_COLORWRITEENABLE, &cw);
+    SdkD3D9NotifyDraw(d, (cw & 7) != 0);
+}
+
+static HRESULT STDMETHODCALLTYPE HookReset(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp)
+{
+    SdkD3D9OnDeviceLost();
+    return g_origReset(d, pp);
+}
+
+static HRESULT STDMETHODCALLTYPE HookSetRT(IDirect3DDevice9* d, DWORD idx, IDirect3DSurface9* rt)
+{
+    if (idx == 0) SdkD3D9NotifyTargetChange(d, rt, true, nullptr, false);
+    return g_origSetRT(d, idx, rt);
+}
+
+static HRESULT STDMETHODCALLTYPE HookSetDS(IDirect3DDevice9* d, IDirect3DSurface9* ds)
+{
+    SdkD3D9NotifyTargetChange(d, nullptr, false, ds, true);
+    return g_origSetDS(d, ds);
+}
+
+static HRESULT STDMETHODCALLTYPE HookEndScene(IDirect3DDevice9* d)
+{
+    SdkD3D9NotifyEndScene(d);
+    return g_origEndScene(d);
+}
+
 static HRESULT STDMETHODCALLTYPE HookDrawPrim(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, UINT start, UINT n)
 {
     if (g_traceFrames > 0) Log("trace: d3d9 DrawPrimitive %u", n);
+    NotifySdkDraw(d);
     return g_origDrawPrim(d, t, start, n);
 }
 
@@ -65,12 +107,14 @@ static HRESULT STDMETHODCALLTYPE HookDrawIdxPrim(IDirect3DDevice9* d, D3DPRIMITI
                                                  UINT start, UINT n)
 {
     if (g_traceFrames > 0) Log("trace: d3d9 DrawIndexedPrimitive %u", n);
+    NotifySdkDraw(d);
     return g_origDrawIdxPrim(d, t, base, minIdx, verts, start, n);
 }
 
 static HRESULT STDMETHODCALLTYPE HookDrawPrimUP(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, UINT n, const void* v, UINT stride)
 {
     if (g_traceFrames > 0) Log("trace: d3d9 DrawPrimitiveUP %u", n);
+    NotifySdkDraw(d);
     return g_origDrawPrimUP(d, t, n, v, stride);
 }
 
@@ -78,6 +122,7 @@ static HRESULT STDMETHODCALLTYPE HookDrawIdxPrimUP(IDirect3DDevice9* d, D3DPRIMI
                                                    const void* idx, D3DFORMAT fmt, const void* v, UINT stride)
 {
     if (g_traceFrames > 0) Log("trace: d3d9 DrawIndexedPrimitiveUP %u", n);
+    NotifySdkDraw(d);
     return g_origDrawIdxPrimUP(d, t, minIdx, verts, n, idx, fmt, v, stride);
 }
 
@@ -92,10 +137,18 @@ static HRESULT STDMETHODCALLTYPE HookCreateDevice(IDirect3D9* d, UINT adapter, D
         g_dev->CreateQuery(D3DQUERYTYPE_EVENT, &g_flushQuery);
         if (!g_origDrawPrim) {
             void** vt = *(void***)g_dev;
+            MH_CreateHook(vt[16], (void*)HookReset, (void**)&g_origReset);
+            MH_CreateHook(vt[37], (void*)HookSetRT, (void**)&g_origSetRT);
+            MH_CreateHook(vt[39], (void*)HookSetDS, (void**)&g_origSetDS);
+            MH_CreateHook(vt[42], (void*)HookEndScene, (void**)&g_origEndScene);
             MH_CreateHook(vt[81], (void*)HookDrawPrim, (void**)&g_origDrawPrim);
             MH_CreateHook(vt[82], (void*)HookDrawIdxPrim, (void**)&g_origDrawIdxPrim);
             MH_CreateHook(vt[83], (void*)HookDrawPrimUP, (void**)&g_origDrawPrimUP);
             MH_CreateHook(vt[84], (void*)HookDrawIdxPrimUP, (void**)&g_origDrawIdxPrimUP);
+            MH_EnableHook(vt[16]);
+            MH_EnableHook(vt[37]);
+            MH_EnableHook(vt[39]);
+            MH_EnableHook(vt[42]);
             for (int i = 81; i <= 84; i++) MH_EnableHook(vt[i]);
         }
         Log("d3d9: device %p, flush query %p", g_dev, g_flushQuery);

@@ -2,6 +2,7 @@
 #include "common.h"
 #include "net.h"
 #include "bossmode.h"
+#include "sdk.h"
 #include "default_ini.h"
 #include <stdio.h>
 #include <stdarg.h>
@@ -375,6 +376,7 @@ static DWORD WINAPI InitThread(LPVOID)
         HintsInstall();
         GfxInstall();
         GameInstallMovieHook();
+        SdkInit();
         NetStart();
         BossModeInstall();
     }

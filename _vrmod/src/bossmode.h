@@ -30,6 +30,9 @@ bool BossModeGetHudState(VrNetBossPkt& out, bool& outIsBoss);
 bool BossModeGetAbilityHud(float& outAb0Cd, float& outAb0Max, float& outAb1Cd, float& outAb1Max,
                            bool& outBarrageActive, float& outBarrageRemSec, float& outBarrageMaxSec);
 bool BossModeShouldForceThirdPerson(uintptr_t pawn);
+bool BossModeDebugTPose();
+bool BossModeDebugCam3P(float& outDist, float& outCamZ, float& outYawDeg, float& outLookZ);
+bool BossModeDebugArmorMask(uint8_t& outMask);
 
 // VR Grab & Throw hooks for Destroyer Robot form (called by pull.cpp)
 bool BossModeCanGrabHunters();
@@ -37,6 +40,7 @@ bool BossModeTryGrabHunter(uintptr_t hunterPawn, const float grabPos[3]);
 void BossModeUpdateHeldHunter(const float holdPos[3], const float vel[3], bool stillHeld);
 bool BossModeLocalIsGrabbedHunter(float outPos[3]);
 bool BossModeIsGrabbingHunterNow();
+bool BossModeGetGrabQteHud(float& outProgress, int& outWantDir);
 
 // PC (-flat) melee boost helper
 bool BossModeWantMeleeBoost(float& outDamage, float& outKnockback);

@@ -7,6 +7,7 @@
 #include "common.h"
 #include "net.h"
 #include "netui.h"
+#include "sdk.h"
 #include "MinHook.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -28,6 +29,8 @@
 
 namespace {
 
+std::wstring Utf8ToW(const char* s);
+
 // Verified in TWFC.exe (PE TimeDateStamp 1274231782, preferred ImageBase 0x10900000):
 // - VA 0x12939698 (RVA 0x2039698): UTF-16LE L"engine-ini:Engine.Engine.NetworkDevice"
 // - Push operand at RVA 0xC920A3 (0x115920A3, UWorld::Listen, opcode 0x68 at -1)
@@ -41,6 +44,7 @@ namespace {
 // - Demonware bdNet port load at RVA 0xE36605 (0x11736605: mov ax,[esp+1Ch] reads URL.Port=7777 before TcpNetDriver listens)
 constexpr uint32_t kExpectedTimestamp      = 1274231782u;
 constexpr uint32_t kRvaGWorld              = 0x2210A9Cu;
+constexpr uint32_t kRvaGEngine             = 0x2210968u;
 constexpr uint32_t kRvaOrigNetDevStr       = 0x2039698u;
 constexpr uint32_t kRvaPushListen          = 0x0C920A3u;
 constexpr uint32_t kRvaPushPending         = 0x0D40E03u;
@@ -73,23 +77,83 @@ struct ModeDef {
     bool listen;
     const wchar_t* ru;
     const wchar_t* en;
+    bool isCustom;
+    const char* baseRuleTag;
 };
 
 // All original WFC multiplayer & co-op modes (verified against Coalesced.txt TnOnlineGameSettings*):
-static const ModeDef kModes[] = {
-    { "esc",   "SV",   "TransContent.TnSurvivalGame",    2, 4,  kMapEsc,  true,  L"\x042D\x0441\x043A\x0430\x043B\x0430\x0446\x0438\x044F (\x041A\x043E\x043E\x043F)", L"Escalation (Co-op)" },
-    { "solo",  "SV",   "TransContent.TnSurvivalGame",    2, 1,  kMapEsc,  false, L"\x042D\x0441\x043A\x0430\x043B\x0430\x0446\x0438\x044F (\x0421\x043E\x043B\x043E)", L"Escalation (Solo)" },
-    { "coop",  "CP",   "TransContent.TnCoopGame",        2, 3,  kMapCoop, true,  L"\x041A\x043E\x043E\x043F-\x043A\x0430\x043C\x043F\x0430\x043D\x0438\x044F (\x0434\x043E 3)", L"Campaign Co-op (3P)" },
-    { "ccoop", "CCP",  "TransContent.TnCoopGame",        2, 3,  kMapCoop, true,  L"\x0421\x043E\x0440\x0435\x0432\x043D\x043E\x0432\x0430\x0442. \x043A\x043E\x043E\x043F (CCP)", L"Competitive Co-op (CCP)" },
-    { "tdm",   "TDM",  "TransContent.TnVersusGame",      3, 10, kMapPvp,  true,  L"\x041A\x043E\x043C\x0430\x043D\x0434\x043D\x044B\x0439 \x0431\x043E\x0439 (TDM)", L"Team Deathmatch (TDM)" },
-    { "dm",    "DM",   "TransContent.TnFreeForAllGame",  3, 10, kMapPvp,  true,  L"\x0411\x043E\x0439 \x043D\x0430\x0441\x043C\x0435\x0440\x0442\x044C (DM)", L"Deathmatch (FFA)" },
-    { "dom",   "DOM",  "TransContent.TnVersusGame",      3, 10, kMapPvp,  true,  L"\x0417\x0430\x0445\x0432\x0430\x0442 (Conquest)", L"Conquest (DOM)" },
-    { "ctf",   "CTF",  "TransContent.TnVersusGame",      3, 10, kMapPvp,  true,  L"\x041A\x043E\x0434 \x0432\x043B\x0430\x0441\x0442\x0438 (CTF)", L"Code of Power (CTF)" },
-    { "ext",   "EXT",  "TransContent.TnVersusGame",      3, 10, kMapPvp,  true,  L"\x041E\x0431\x0440\x0430\x0442\x043D\x044B\x0439 \x043E\x0442\x0441\x0447\x0451\x0442 (EXT)", L"Countdown to Extinction" },
-    { "koth",  "KOTH", "TransContent.TnVersusGame",      3, 10, kMapPvp,  true,  L"\x0411\x043E\x0440\x044C\x0431\x0430 \x0437\x0430 \x0432\x043B\x0430\x0441\x0442\x044C (KOTH)", L"Power Struggle (KOTH)" },
-    { "dest",  "DEST", "TransContent.TnVersusGame",      3, 5,  kMapBoss, true,  L"\x0414\x0435\x0441\x0442\x0440\x043E\x0435\x0440 1v4 (\x0411\x043E\x0441\x0441)", L"Destroyer 1v4 (Boss)" },
+static const ModeDef kBaseModes[] = {
+    { "esc",   "SV",   "TransContent.TnSurvivalGame",    2, 4,  kMapEsc,  true,  L"\x042D\x0441\x043A\x0430\x043B\x0430\x0446\x0438\x044F (\x041A\x043E\x043E\x043F)", L"Escalation (Co-op)", false, "SV" },
+    { "solo",  "SV",   "TransContent.TnSurvivalGame",    2, 1,  kMapEsc,  false, L"\x042D\x0441\x043A\x0430\x043B\x0430\x0446\x0438\x044F (\x0421\x043E\x043B\x043E)", L"Escalation (Solo)", false, "SV" },
+    { "coop",  "CP",   "TransContent.TnCoopGame",        2, 3,  kMapCoop, true,  L"\x041A\x043E\x043E\x043F-\x043A\x0430\x043C\x043F\x0430\x043D\x0438\x044F (\x0434\x043E 3)", L"Campaign Co-op (3P)", false, "CP" },
+    { "ccoop", "CCP",  "TransContent.TnCoopGame",        2, 3,  kMapCoop, true,  L"\x0421\x043E\x0440\x0435\x0432\x043D\x043E\x0432\x0430\x0442. \x043A\x043E\x043E\x043F (CCP)", L"Competitive Co-op (CCP)", false, "CCP" },
+    { "tdm",   "TDM",  "TransContent.TnVersusGame",      3, 10, kMapPvp,  true,  L"\x041A\x043E\x043C\x0430\x043D\x0434\x043D\x044B\x0439 \x0431\x043E\x0439 (TDM)", L"Team Deathmatch (TDM)", false, "TDM" },
+    { "dm",    "DM",   "TransContent.TnFreeForAllGame",  3, 10, kMapPvp,  true,  L"\x0411\x043E\x0439 \x043D\x0430\x0441\x043C\x0435\x0440\x0442\x044C (DM)", L"Deathmatch (FFA)", false, "DM" },
+    { "dom",   "DOM",  "TransContent.TnVersusGame",      3, 10, kMapPvp,  true,  L"\x0417\x0430\x0445\x0432\x0430\x0442 (Conquest)", L"Conquest (DOM)", false, "DOM" },
+    { "ctf",   "CTF",  "TransContent.TnVersusGame",      3, 10, kMapPvp,  true,  L"\x041A\x043E\x0434 \x0432\x043B\x0430\x0441\x0442\x0438 (CTF)", L"Code of Power (CTF)", false, "CTF" },
+    { "ext",   "EXT",  "TransContent.TnVersusGame",      3, 10, kMapPvp,  true,  L"\x041E\x0431\x0440\x0430\x0442\x043D\x044B\x0439 \x043E\x0442\x0441\x0447\x0451\x0442 (EXT)", L"Countdown to Extinction", false, "EXT" },
+    { "koth",  "KOTH", "TransContent.TnVersusGame",      3, 10, kMapPvp,  true,  L"\x0411\x043E\x0440\x044C\x0431\x0430 \x0437\x0430 \x0432\x043B\x0430\x0441\x0442\x044C (KOTH)", L"Power Struggle (KOTH)", false, "KOTH" },
+    { "dest",  "DEST", "TransContent.TnVersusGame",      3, 5,  kMapBoss, true,  L"\x0414\x0435\x0441\x0442\x0440\x043E\x0435\x0440 1v4 (\x0411\x043E\x0441\x0441)", L"Destroyer 1v4 (Boss)", false, "TDM" },
 };
-static const int kModeCount = sizeof(kModes) / sizeof(kModes[0]);
+static const int kBaseModeCount = sizeof(kBaseModes) / sizeof(kBaseModes[0]);
+
+struct ModeOwned {
+    std::string shortKey, tag, baseRuleTag;
+    std::wstring ru, en;
+};
+static std::vector<std::unique_ptr<ModeOwned>> g_customModeStorage;
+static std::vector<ModeDef> g_modes;
+static bool g_modesInitialized = false;
+static std::mutex g_listMu;
+
+void EnsureModeList()
+{
+    SdkSnapshot sdk = SdkGetSnapshot();
+    std::lock_guard<std::mutex> lk(g_listMu);
+    if (g_modesInitialized) return;
+    g_modesInitialized = true;
+    g_modes.clear();
+    g_customModeStorage.clear();
+    for (int i = 0; i < kBaseModeCount; ++i) g_modes.push_back(kBaseModes[i]);
+
+    for (const SdkCustomMode& cm : sdk.modes) {
+        const ModeDef* tmpl = &kBaseModes[4]; // default TDM
+        for (int i = 0; i < kBaseModeCount; ++i) {
+            if (kBaseModes[i].listen && !_stricmp(kBaseModes[i].tag, cm.baseRule.c_str())) {
+                tmpl = &kBaseModes[i];
+                break;
+            }
+        }
+        auto own = std::make_unique<ModeOwned>();
+        own->shortKey = cm.id;
+        own->tag = cm.tag;
+        own->baseRuleTag = tmpl->tag;
+        own->en = Utf8ToW((std::string("[SDK] ") + cm.name).c_str());
+        own->ru = Utf8ToW((std::string("[SDK] ") + (cm.nameRu.empty() ? cm.name : cm.nameRu)).c_str());
+        ModeDef md = *tmpl;
+        md.shortKey = own->shortKey.c_str();
+        md.tag = own->tag.c_str();
+        md.maxPlayers = std::max(1, std::min(10, cm.maxPlayers));
+        md.ru = own->ru.c_str();
+        md.en = own->en.c_str();
+        md.isCustom = true;
+        md.baseRuleTag = own->baseRuleTag.c_str();
+        g_customModeStorage.push_back(std::move(own));
+        g_modes.push_back(md);
+    }
+}
+
+int ModeCount()
+{
+    EnsureModeList();
+    return (int)g_modes.size();
+}
+
+const ModeDef& ModeAt(int modeIdx)
+{
+    EnsureModeList();
+    return g_modes[std::max(0, std::min(modeIdx, (int)g_modes.size() - 1))];
+}
 
 struct MapDef {
     const char* shortKey;
@@ -149,22 +213,34 @@ static const MapDef kBossMapsAll[] = {
 std::vector<MapDef> g_escMaps, g_coopMaps, g_pvpMaps, g_bossMaps;
 bool g_mapsInitialized = false;
 
-bool MapPackageExists(const char* pkg)
+bool MapPackageExistsRaw(const char* pkg)
 {
     if (!pkg || !*pkg) return false;
     std::wstring wpkg(pkg, pkg + strlen(pkg));
-    std::wstring p = ModDir() + L"..\\TransGame\\CookedPC\\" + wpkg + L".xxx";
-    return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+    std::wstring p1 = ModDir() + L"..\\TransGame\\CookedPC\\" + wpkg + L".xxx";
+    if (GetFileAttributesW(p1.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+    std::wstring p2 = ModDir() + L"..\\TransGame\\CookedPC\\CustomMaps\\" + wpkg + L".xxx";
+    return GetFileAttributesW(p2.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+bool MapPackageExists(const char* pkg)
+{
+    if (MapPackageExistsRaw(pkg)) return true;
+    SdkCustomMap sm;
+    if (pkg && *pkg && SdkFindMap(pkg, sm)) return MapPackageExistsRaw(sm.donorPkg.c_str());
+    return false;
 }
 
 void EnsureMapLists()
 {
+    SdkSnapshot sdk = SdkGetSnapshot();
+    std::lock_guard<std::mutex> lk(g_listMu);
     if (g_mapsInitialized) return;
     g_mapsInitialized = true;
     auto fill = [](const MapDef* src, size_t n, std::vector<MapDef>& dst) -> unsigned {
         dst.clear();
         for (size_t i = 0; i < n; ++i)
-            if (MapPackageExists(src[i].pkg)) dst.push_back(src[i]);
+            if (MapPackageExistsRaw(src[i].pkg)) dst.push_back(src[i]);
         const unsigned realCount = (unsigned)dst.size();
         if (dst.empty() && n > 0) dst.push_back(src[0]);
         return realCount;
@@ -174,9 +250,10 @@ void EnsureMapLists()
     const unsigned foundPvp  = fill(kPvpMapsAll, sizeof(kPvpMapsAll) / sizeof(kPvpMapsAll[0]), g_pvpMaps);
     const unsigned foundBoss = fill(kBossMapsAll, sizeof(kBossMapsAll) / sizeof(kBossMapsAll[0]), g_bossMaps);
 
-    // Auto-discover custom multiplayer maps (*.xxx in TransGame\CookedPC) not already in built-in lists.
-    struct CustomMapOwned { std::string pkg; std::wstring label; };
+    // Auto-discover custom multiplayer maps (*.xxx in TransGame\CookedPC) & SDK .wfcmap definitions.
+    struct CustomMapOwned { std::string pkg; std::wstring label; std::wstring labelEn; };
     static std::vector<std::unique_ptr<CustomMapOwned>> s_customMaps;
+    s_customMaps.clear();
     auto hasPkg = [](const std::vector<MapDef>& v, const std::string& p) {
         for (const auto& m : v) if (m.pkg && !_stricmp(m.pkg, p.c_str())) return true;
         return false;
@@ -240,7 +317,22 @@ void EnsureMapLists()
     };
     scanDir(ModDir() + L"..\\TransGame\\CookedPC\\", false);
     scanDir(ModDir() + L"..\\TransGame\\CookedPC\\CustomMaps\\", true);
-    Log("net: maps discovered on disk: esc=%u coop=%u pvp=%u boss=%u custom=%u", foundEsc, foundCoop, foundPvp, foundBoss, foundCustom);
+
+    unsigned foundSdk = 0;
+    for (const SdkCustomMap& sm : sdk.maps) {
+        if (!sm.valid || !MapPackageExistsRaw(sm.donorPkg.c_str())) continue;
+        auto owned = std::make_unique<CustomMapOwned>();
+        owned->pkg = sm.id;
+        owned->label = Utf8ToW((std::string("[SDK] ") + (sm.nameRu.empty() ? sm.name : sm.nameRu)).c_str());
+        owned->labelEn = Utf8ToW((std::string("[SDK] ") + sm.name).c_str());
+        MapDef def = { owned->pkg.c_str(), owned->pkg.c_str(), owned->label.c_str(), owned->labelEn.c_str() };
+        s_customMaps.push_back(std::move(owned));
+        if ((sm.compatibleTdm || sm.compatibleDm) && !hasPkg(g_pvpMaps, def.pkg)) g_pvpMaps.push_back(def);
+        if (sm.compatibleBoss && !hasPkg(g_bossMaps, def.pkg)) g_bossMaps.push_back(def);
+        foundSdk++;
+    }
+    Log("net: maps discovered on disk: esc=%u coop=%u pvp=%u boss=%u custom=%u sdk=%u",
+        foundEsc, foundCoop, foundPvp, foundBoss, foundCustom, foundSdk);
     if (foundEsc == 0 || foundPvp == 0) {
         Log("net: WARNING - missing MP_*.xxx map files in TransGame\\CookedPC (esc=%u, pvp=%u); Versus/Escalation servers cannot be joined until MP maps are installed",
             foundEsc, foundPvp);
@@ -250,10 +342,10 @@ void EnsureMapLists()
 const MapDef* MapListForMode(int modeIdx, int& count)
 {
     EnsureMapLists();
-    int m = std::max(0, std::min(modeIdx, kModeCount - 1));
-    const auto& vec = (kModes[m].group == kMapEsc)  ? g_escMaps :
-                      (kModes[m].group == kMapCoop) ? g_coopMaps :
-                      (kModes[m].group == kMapBoss) ? g_bossMaps : g_pvpMaps;
+    const ModeDef& md = ModeAt(modeIdx);
+    const auto& vec = (md.group == kMapEsc)  ? g_escMaps :
+                      (md.group == kMapCoop) ? g_coopMaps :
+                      (md.group == kMapBoss) ? g_bossMaps : g_pvpMaps;
     count = (int)vec.size();
     return vec.data();
 }
@@ -296,7 +388,8 @@ std::string g_joinModeTag;   // the Steam lobby being joined: its mode (the brid
 
 bool IsTeamModeTag(const std::string& tag)
 {
-    for (const ModeDef& md : kModes)
+    EnsureModeList();
+    for (const ModeDef& md : g_modes)
         if (!_stricmp(md.tag, tag.c_str())) return md.group == kMapPvp && !strstr(md.gameClass, "FreeForAll");
     return false;
 }
@@ -309,7 +402,7 @@ std::string TeamUrlOption(const std::string& modeTag)
 
 int EffectiveMaxPlayers(int m, const NetHostOptions& o)
 {
-    const int cap = kModes[m].maxPlayers;
+    const int cap = ModeAt(m).maxPlayers;
     if (o.maxPlayers <= 0) return cap;
     return std::min(cap, std::max(2, o.maxPlayers));
 }
@@ -348,6 +441,14 @@ VrNetBossPkt g_remoteBossPkt = {};
 DWORD g_remoteBossTick = 0;
 bool g_remoteBossFresh = false;
 uint64_t g_bossTxCount = 0, g_bossRxCount = 0;
+std::vector<VrNetBossShotPkt> g_localBossShots;
+std::vector<VrNetBossShotPkt> g_remoteBossShots;
+uint64_t g_bossShotTxCount = 0, g_bossShotRxCount = 0;
+uint32_t g_localBossQteVictim = 0;
+int      g_localBossQteSendRem = 0;
+uint32_t g_remoteBossQteVictim = 0;
+bool     g_remoteBossQtePending = false;
+volatile LONG g_clientJoinedBoss = 0;
 volatile DWORD g_joiningUntil = 0;
 
 // Host migration (net.h): the host's plan to its clients each second (the successor it picked at random among the
@@ -1069,9 +1170,8 @@ bool EnsureBridgeStarted()
         static bool loggedNoSteamDll = false;
         if (!loggedNoSteamDll) {
             loggedNoSteamDll = true;
-            Log("net: Steam_api.dll not present in %ls (Steam P2P disabled; LAN & direct IP active)", dir.c_str());
+            Log("net: Steam_api.dll not present in %ls (bridge will try direct steamclient.dll)", dir.c_str());
         }
-        return false;
     }
     wchar_t cmd[512];
     swprintf_s(cmd, L"\"%ls\" --appid %d --ctrl-port %d --game-port %d --tunnel-port %d --pose-port %d --parent %lu --token %S",
@@ -1219,33 +1319,47 @@ static const char* GameRulesForModeTag(const char* tag)
 
 std::string BuildTravelUrl(int modeIdx, int mapIdx)
 {
-    int m = std::max(0, std::min(modeIdx, kModeCount - 1));
+    const ModeDef& md = ModeAt(modeIdx);
+    int m = std::max(0, std::min(modeIdx, ModeCount() - 1));
     int cnt = 0;
     const MapDef* maps = MapListForMode(m, cnt);
     int mi = std::max(0, std::min(mapIdx, cnt - 1));
     const NetHostOptions o = HostOptions();
+    const char* baseTag = (md.isCustom && md.baseRuleTag) ? md.baseRuleTag : md.tag;
     // Stock BuildURL passes GameRules + TimeLimit in seconds (GRI.RemainingTime ticks 1/s); InitGame parses ?TimeLimit / ?PointsToWin / ?GameRules.
     std::string rules;
-    const char* gameRules = GameRulesForModeTag(kModes[m].tag);
+    const char* gameRules = GameRulesForModeTag(baseTag);
     if (gameRules[0]) {
         rules += "?GameRules=";
         rules += gameRules;
     }
-    if (kModes[m].group == kMapPvp) {
-        if (o.timeLimit > 0) rules += "?TimeLimit=" + std::to_string(o.timeLimit * 60);
-        if (o.pointsToWin > 0) rules += "?PointsToWin=" + std::to_string(o.pointsToWin);
-    } else if (kModes[m].group == kMapBoss) {
+    SdkCustomMode sdkMode;
+    const bool hasCustomMode = md.isCustom && SdkFindMode(md.tag, sdkMode);
+    if (md.group == kMapPvp) {
+        int tl = (o.timeLimit > 0) ? o.timeLimit : (hasCustomMode ? sdkMode.defaultTimeLimit : 0);
+        int pt = (o.pointsToWin > 0) ? o.pointsToWin : (hasCustomMode ? sdkMode.defaultPointsToWin : 0);
+        if (tl > 0) rules += "?TimeLimit=" + std::to_string(tl * 60);
+        if (pt > 0) rules += "?PointsToWin=" + std::to_string(pt);
+    } else if (md.group == kMapBoss) {
         const int bossSec = (o.timeLimit > 0) ? (o.timeLimit * 60) : 360;
         rules += "?TimeLimit=" + std::to_string(bossSec) + "?BossMode=1";
         rules += "?BossFaction=" + std::to_string(o.bossFaction ? 1 : 0);
         rules += "?BossRot=" + std::to_string(o.bossSelection ? 1 : 0);
     }
-    const char* urlModeTag = (kModes[m].group == kMapBoss) ? "TDM" : kModes[m].tag;
+
+    SdkCustomMap sdkMap;
+    const std::string chosenPkg = (hasCustomMode && !sdkMode.forcedMapId.empty()) ? sdkMode.forcedMapId : maps[mi].pkg;
+    const bool hasSdkMap = SdkFindMap(chosenPkg, sdkMap);
+    const std::string ue3Pkg = hasSdkMap ? sdkMap.donorPkg : chosenPkg;
+    if (hasSdkMap) rules += "?SdkMap=" + sdkMap.id;
+    if (hasCustomMode) rules += "?SdkMode=" + sdkMode.tag;
+
+    const char* urlModeTag = (md.group == kMapBoss) ? "TDM" : baseTag;
     char buf[1024];
     _snprintf_s(buf, _TRUNCATE, "%s?Game=%s?GameModeTag=%s?GameTeamStatus=%d?MaxPlayers=%d%s%s%s",
-                maps[mi].pkg, kModes[m].gameClass, urlModeTag, kModes[m].teamStatus,
-                EffectiveMaxPlayers(m, o), rules.c_str(), TeamUrlOption(kModes[m].tag).c_str(),
-                kModes[m].listen ? "?listen" : "");
+                ue3Pkg.c_str(), md.gameClass, urlModeTag, md.teamStatus,
+                EffectiveMaxPlayers(m, o), rules.c_str(), TeamUrlOption(baseTag).c_str(),
+                md.listen ? "?listen" : "");
     return buf;
 }
 
@@ -1867,8 +1981,10 @@ DWORD WINAPI NetThread(LPVOID)
                     std::lock_guard<std::mutex> lk(g_mu);
                     joinMode = g_joinModeTag;
                 }
-                if (!_stricmp(joinMode.c_str(), "DEST")) GfxQueueDestroyerPreload();
-                GfxQueueClientTravel((addr + TeamUrlOption(joinMode)).c_str());
+                const bool isDest = !_stricmp(joinMode.c_str(), "DEST");
+                InterlockedExchange(&g_clientJoinedBoss, isDest ? 1 : 0);
+                if (isDest) GfxQueueDestroyerPreload();
+                GfxQueueClientTravel((addr + TeamUrlOption(joinMode) + (isDest ? "?BossMode=1" : "")).c_str());
                 Log("net: Steam tunnel ready, queued client travel to %s", addr.c_str());
                 std::lock_guard<std::mutex> lk(g_mu);
                 g_ui.busy = false;
@@ -2012,6 +2128,17 @@ bool ValidateAndSanitizeBossPkt(VrNetBossPkt& p)
     return true;
 }
 
+bool ValidateAndSanitizeBossShotPkt(VrNetBossShotPkt& p)
+{
+    if (p.magic != kVrBossShotMagic || p.version != 1 || p.kind > 2) return false;
+    auto okF = [](float v) { return isfinite(v) && fabsf(v) < 500000.0f; };
+    for (int i = 0; i < 3; ++i) {
+        if (!okF(p.origin[i]) || !okF(p.target[i])) return false;
+    }
+    if (!okF(p.speed) || p.speed < 0.0f) return false;
+    return true;
+}
+
 DWORD WINAPI NetPoseThread(LPVOID)
 {
     WSADATA wsa = {};
@@ -2020,14 +2147,14 @@ DWORD WINAPI NetPoseThread(LPVOID)
     bool sockIsHost = false;
     std::unordered_map<uint64_t, LanPosePeer> lanPeers;
     DWORD lastSendTick = 0, lastPruneTick = 0, lastBossSendTick = 0;
-    uint16_t txSeq = 0, propTxSeq = 0, bossTxSeq = 0;
+    uint16_t txSeq = 0, propTxSeq = 0, bossTxSeq = 0, bossShotTxSeq = 0;
     // host migration: the host's candidates (the players whose game sends the heartbeat), by sender id
     struct MigrPeer { sockaddr_in addr; DWORD lastTick; bool steam; };
     std::unordered_map<uint64_t, MigrPeer> migPeers;
     DWORD lastPlanTick = 0, lastBeatTick = 0;
     uint16_t migSeq = 0;
     bool loggedPoseTx = false, loggedPoseRx = false, loggedPropTx = false, loggedPropRx = false;
-    bool loggedBossTx = false, loggedBossRx = false, loggedBeatTx = false, loggedBeatRx = false;
+    bool loggedBossTx = false, loggedBossRx = false, loggedBossShotTx = false, loggedBossShotRx = false, loggedBeatTx = false, loggedBeatRx = false;
 
     auto reopenSocket = [&](bool asHost) {
         if (ps != INVALID_SOCKET) { closesocket(ps); ps = INVALID_SOCKET; }
@@ -2078,6 +2205,17 @@ DWORD WINAPI NetPoseThread(LPVOID)
         if (ps == INVALID_SOCKET || sockIsHost != hostActive) reopenSocket(hostActive);
 
         uint64_t myId = steamId;
+        {
+            static int s_multiClient = -1;
+            if (s_multiClient < 0) {
+                wchar_t mv[8] = {};
+                s_multiClient = (GetEnvironmentVariableW(L"TWFCVR_MULTI", mv, 8) > 0 && mv[0] && mv[0] != L'0') ? 1 : 0;
+            }
+            if (s_multiClient == 1 && !hostActive) {
+                myId ^= ((uint64_t)GetCurrentProcessId() * 0x9E3779B97F4A7C15ULL);
+                if (!myId) myId = (uint64_t)GetCurrentProcessId() | 1ULL;
+            }
+        }
         std::string curSrvIp;
         {
             std::lock_guard<std::mutex> lk(g_poseMu);
@@ -2202,6 +2340,10 @@ DWORD WINAPI NetPoseThread(LPVOID)
                                     (unsigned long long)mp.senderId, fromBridge ? 1 : 0, (unsigned)ntohs(from.sin_port));
                             }
                         }
+                        if (!fromBridge) {
+                            const uint64_t bKey = ((uint64_t)from.sin_addr.s_addr << 16) | (uint64_t)from.sin_port;
+                            registerLanPeer(bKey, from, mp.senderId, false);
+                        }
                     } else if (mp.kind == kMigrPlan && !hostActive) {
                         // the host's plan: only from our server (its pose port) or our Steam host via the bridge
                         bool okSrc = false;
@@ -2294,6 +2436,57 @@ DWORD WINAPI NetPoseThread(LPVOID)
                             Log("net: boss RX active (%s, phase=%u hp=%.0f/%.0f boss='%s')",
                                 fromBridge ? "Steam" : "LAN", bp.phase, bp.bossHp, bp.bossMaxHp, bp.bossName);
                         }
+                    }
+                    continue;
+                }
+
+                if (got == (int)sizeof(VrNetBossShotPkt) && *(const uint32_t*)rbuf == kVrBossShotMagic) {
+                    VrNetBossShotPkt sp = {};
+                    memcpy(&sp, rbuf, sizeof(sp));
+                    if (!ValidateAndSanitizeBossShotPkt(sp)) continue;
+                    if (!hostActive && acceptClientSrc(from, fromBridge)) {
+                        {
+                            std::lock_guard<std::mutex> lk(g_bossMu);
+                            if (g_remoteBossShots.size() >= 32) g_remoteBossShots.erase(g_remoteBossShots.begin());
+                            g_remoteBossShots.push_back(sp);
+                            ++g_bossShotRxCount;
+                        }
+                        if (!loggedBossShotRx) {
+                            loggedBossShotRx = true;
+                            Log("net: boss shot RX active (%s, kind=%u spd=%.0f)",
+                                fromBridge ? "Steam" : "LAN", (unsigned)sp.kind, sp.speed);
+                        }
+                    }
+                    continue;
+                }
+
+                if (got == (int)sizeof(VrNetBossQtePkt) && *(const uint32_t*)rbuf == kVrBossInputMagic) {
+                    VrNetBossQtePkt qp = {};
+                    memcpy(&qp, rbuf, sizeof(qp));
+                    if (qp.version == 1 && qp.kind == 1 && hostActive) {
+                        {
+                            std::lock_guard<std::mutex> lk(g_bossMu);
+                            g_remoteBossQteVictim = qp.victimHash;
+                            g_remoteBossQtePending = true;
+                        }
+                        Log("net: boss QTE escape RX (%s, victim=%08X)", fromBridge ? "Steam" : "LAN", qp.victimHash);
+                    }
+                    continue;
+                }
+
+                if (got == (int)sizeof(VrNetSdkSyncPkt) && *(const uint32_t*)rbuf == kVrSdkSyncMagic) {
+                    VrNetSdkSyncPkt sp = {};
+                    memcpy(&sp, rbuf, sizeof(sp));
+                    if (sp.version == 1 && sp.senderId != myId) {
+                        if (hostActive && !fromBridge && sp.senderId != 0) {
+                            const uint64_t pKey = ((uint64_t)from.sin_addr.s_addr << 16) | (uint64_t)from.sin_port;
+                            registerLanPeer(pKey, from, sp.senderId, false);
+                        }
+                        const bool fromSrv = !hostActive && acceptClientSrc(from, fromBridge) && ((sp.flags & kVrSdkFromHost) != 0);
+                        sp.mapId[47] = 0; sp.modeId[47] = 0; sp.charId[47] = 0;
+                        SdkOnRemoteNetSync(sp.senderId, fromSrv, sp.mapId, sp.modeId, sp.charId,
+                                           sp.gravityScale, sp.speedScale, sp.damageScale, sp.healthScale,
+                                           sp.primaryRgb, sp.secondaryRgb, sp.energonRgb, sp.charScale, sp.pawnLoc);
                     }
                     continue;
                 }
@@ -2452,6 +2645,68 @@ DWORD WINAPI NetPoseThread(LPVOID)
                         }
                     }
                 }
+                std::vector<VrNetBossShotPkt> shotsOut;
+                {
+                    std::lock_guard<std::mutex> lk(g_bossMu);
+                    if (!g_localBossShots.empty()) shotsOut.swap(g_localBossShots);
+                }
+                for (VrNetBossShotPkt& sp : shotsOut) {
+                    sp.magic = kVrBossShotMagic;
+                    sp.version = 1;
+                    sp.seq = ++bossShotTxSeq;
+                    sp.senderId = myId;
+                    if (dispatchLocalCh2(&sp, sizeof(sp))) {
+                        {
+                            std::lock_guard<std::mutex> lk(g_bossMu);
+                            ++g_bossShotTxCount;
+                        }
+                        if (!loggedBossShotTx) {
+                            loggedBossShotTx = true;
+                            Log("net: boss shot TX active (kind=%u spd=%.0f)", (unsigned)sp.kind, sp.speed);
+                        }
+                    }
+                }
+            } else {
+                uint32_t qteVictim = 0;
+                bool sendQte = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_bossMu);
+                    if (g_localBossQteSendRem > 0) {
+                        --g_localBossQteSendRem;
+                        qteVictim = g_localBossQteVictim;
+                        sendQte = true;
+                    }
+                }
+                if (sendQte) {
+                    VrNetBossQtePkt qp = {};
+                    qp.magic = kVrBossInputMagic;
+                    qp.version = 1;
+                    qp.kind = 1;
+                    qp.seq = ++bossShotTxSeq;
+                    qp.senderId = myId;
+                    qp.victimHash = qteVictim;
+                    dispatchLocalCh2(&qp, sizeof(qp));
+                }
+            }
+        }
+
+        // Periodic SDK match & custom character state broadcast (every 350ms while active in match)
+        {
+            static DWORD lastSdkTxTick = 0;
+            static uint16_t sdkTxSeq = 0;
+            if (ps != INVALID_SOCKET && (hostActive || !curSrvIp.empty() || (!role.empty() && role != "IDLE")) &&
+                now - lastSdkTxTick >= 350u) {
+                lastSdkTxTick = now;
+                VrNetSdkSyncPkt sp = {};
+                sp.magic = kVrSdkSyncMagic;
+                sp.version = 1;
+                sp.flags = hostActive ? kVrSdkFromHost : 0;
+                sp.seq = ++sdkTxSeq;
+                sp.senderId = myId;
+                SdkFillLocalNetSync(sp.mapId, sp.modeId, sp.charId,
+                                    sp.gravityScale, sp.speedScale, sp.damageScale, sp.healthScale,
+                                    sp.primaryRgb, sp.secondaryRgb, sp.energonRgb, sp.charScale, sp.pawnLoc);
+                dispatchLocalCh2(&sp, sizeof(sp));
             }
         }
 
@@ -2769,8 +3024,9 @@ uint32_t NetUiVersion()
 
 void NetUiStepMode(int dir)
 {
+    const int n = std::max(1, ModeCount());
     std::lock_guard<std::mutex> lk(g_mu);
-    g_ui.selMode = (g_ui.selMode + kModeCount + (dir >= 0 ? 1 : -1)) % kModeCount;
+    g_ui.selMode = (g_ui.selMode + n + (dir >= 0 ? 1 : -1)) % n;
     g_ui.selMap = 0;
     g_ui.version++;
 }
@@ -2788,8 +3044,9 @@ void NetUiStepMap(int dir)
 int NetUiModeByTag(const char* tag)
 {
     if (!tag || !*tag) return -1;
-    for (int i = 0; i < kModeCount; ++i)
-        if (kModes[i].listen && !_stricmp(kModes[i].tag, tag)) return i;
+    const int n = ModeCount();
+    for (int i = 0; i < n; ++i)
+        if (ModeAt(i).listen && !_stricmp(ModeAt(i).tag, tag)) return i;
     return -1;
 }
 
@@ -2804,7 +3061,7 @@ int NetUiMapCount(int modeIdx)
 void NetUiSelect(int modeIdx, int mapIdx)
 {
     std::lock_guard<std::mutex> lk(g_mu);
-    if (modeIdx < 0 || modeIdx >= kModeCount) return;
+    if (modeIdx < 0 || modeIdx >= ModeCount()) return;
     if (g_ui.selMode != modeIdx) { g_ui.selMode = modeIdx; g_ui.selMap = 0; }
     if (mapIdx >= 0) {
         int cnt = 0;
@@ -2830,9 +3087,9 @@ void NetUiHost()
         int sm = 0;
         {
             std::lock_guard<std::mutex> lk(g_mu);
-            sm = std::max(0, std::min(g_ui.selMode, kModeCount - 1));
+            sm = std::max(0, std::min(g_ui.selMode, ModeCount() - 1));
         }
-        if (kModes[sm].listen && InListenMpMap()) {
+        if (ModeAt(sm).listen && InListenMpMap()) {
             Log("net: Host while already hosting a listen match - applying new mode/map in place");
             NetUiUpdateServer();
             return;
@@ -2843,7 +3100,7 @@ void NetUiHost()
     std::string url;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        mode = std::max(0, std::min(g_ui.selMode, kModeCount - 1));
+        mode = std::max(0, std::min(g_ui.selMode, ModeCount() - 1));
         map = g_ui.selMap;
         url = BuildTravelUrl(mode, map);
         g_ui.busy = true;
@@ -2851,10 +3108,14 @@ void NetUiHost()
         g_ui.noteEn = L"Launching map...";
         g_ui.version++;
     }
-    const ModeDef& md = kModes[mode];
+    const ModeDef& md = ModeAt(mode);
     int cnt = 0;
     const MapDef* maps = MapListForMode(mode, cnt);
     int mi = std::max(0, std::min(map, cnt - 1));
+    SdkCustomMode smd;
+    const bool hasCustomMode = md.isCustom && SdkFindMode(md.tag, smd);
+    const std::string chosenMapId = (hasCustomMode && !smd.forcedMapId.empty()) ? smd.forcedMapId : maps[mi].pkg;
+    SdkSetActiveMapAndMode(SdkHasMap(chosenMapId) ? chosenMapId : "", md.isCustom ? md.tag : "");
     if (md.listen) {
         NetSetTcpDriver(true);
         g_voluntaryLeaveUntil = 0;
@@ -2931,18 +3192,22 @@ void NetUiUpdateServer()
     bool hasLobby = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        mode = std::max(0, std::min(g_ui.selMode, kModeCount - 1));
+        mode = std::max(0, std::min(g_ui.selMode, ModeCount() - 1));
         map = g_ui.selMap;
         hasLobby = (g_ui.role == "HOST" && g_ui.lobbyId != 0);
     }
-    if (!kModes[mode].listen) {
+    if (!ModeAt(mode).listen) {
         NetUiHost();
         return;
     }
-    const ModeDef& md = kModes[mode];
+    const ModeDef& md = ModeAt(mode);
     int cnt = 0;
     const MapDef* maps = MapListForMode(mode, cnt);
     int mi = std::max(0, std::min(map, cnt - 1));
+    SdkCustomMode smd;
+    const bool hasCustomMode = md.isCustom && SdkFindMode(md.tag, smd);
+    const std::string chosenMapId = (hasCustomMode && !smd.forcedMapId.empty()) ? smd.forcedMapId : maps[mi].pkg;
+    SdkSetActiveMapAndMode(SdkHasMap(chosenMapId) ? chosenMapId : "", md.isCustom ? md.tag : "");
     std::string url = BuildTravelUrl(mode, map);
     NetSetTcpDriver(true);
     SetConnectedServerAddr("");
@@ -3023,6 +3288,12 @@ static bool ConnectServerEntry(const NetServerEntry& srv)
         return false;
     }
     NetClearRemoteProps();
+    {
+        SdkCustomMode smd;
+        const std::string mapId = SdkHasMap(srv.map) ? srv.map : "";
+        const std::string modeId = SdkFindMode(srv.mode, smd) ? smd.tag : "";
+        SdkSetActiveMapAndMode(mapId, modeId);
+    }
     if (srv.source == kSrvSteam) {
         const uint64_t lid = srv.lobbyId;
         {
@@ -3069,8 +3340,10 @@ static bool ConnectServerEntry(const NetServerEntry& srv)
     NetProtectLobbyEntry(25000);
     SetConnectedServerAddr(addr.c_str());
     NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
-    if (!_stricmp(srv.mode.c_str(), "DEST")) GfxQueueDestroyerPreload();
-    GfxQueueClientTravel((addr + TeamUrlOption(srv.mode)).c_str());
+    const bool isDest = !_stricmp(srv.mode.c_str(), "DEST");
+    InterlockedExchange(&g_clientJoinedBoss, isDest ? 1 : 0);
+    if (isDest) GfxQueueDestroyerPreload();
+    GfxQueueClientTravel((addr + TeamUrlOption(srv.mode) + (isDest ? "?BossMode=1" : "")).c_str());
     Log("net: connecting server id=%s addr=%s name=\"%s\"", srv.id.c_str(), addr.c_str(), srv.name.c_str());
     return true;
 }
@@ -3225,6 +3498,7 @@ void NetJoinFailed()
 
 void NetUiLeave()
 {
+    InterlockedExchange(&g_clientJoinedBoss, 0);
     NetClearRemoteProps();
     MigrHostLeaving(kMigrNow);   // the host leaves: a random player takes the server over (NetUiStopServer: no)
     MigrForget();
@@ -3245,8 +3519,8 @@ void NetUiLeave()
 
 std::wstring NetModeLabel(int modeIdx, bool en)
 {
-    int m = std::max(0, std::min(modeIdx, kModeCount - 1));
-    return en ? kModes[m].en : kModes[m].ru;
+    const ModeDef& md = ModeAt(modeIdx);
+    return en ? md.en : md.ru;
 }
 
 std::wstring NetMapLabel(int modeIdx, int mapIdx, bool en)
@@ -3269,11 +3543,24 @@ bool NetHasMapPackage(const char* pkg)
     return MapPackageExists(pkg);
 }
 
-static const ModeDef& ModeAt(int modeIdx) { return kModes[std::max(0, std::min(modeIdx, kModeCount - 1))]; }
-std::string NetModeTag(int modeIdx) { return ModeAt(modeIdx).tag; }
+static const ModeDef& ModeRefAt(int modeIdx) { return ModeAt(modeIdx); }
+std::string NetModeTag(int modeIdx) { return ModeRefAt(modeIdx).tag; }
 bool NetModeHasTeams(const std::string& modeTag) { return IsTeamModeTag(modeTag); }
 void NetSetTeamPref(int team) { g_teamPref = team == 0 || team == 1 ? team : -1; }
 int NetTeamPref() { return g_teamPref; }
+
+void NetInvalidateMapLists()
+{
+    {
+        std::lock_guard<std::mutex> lk(g_listMu);
+        g_mapsInitialized = false;
+        g_modesInitialized = false;
+    }
+    EnsureModeList();
+    EnsureMapLists();
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_ui.version++;
+}
 
 void NetSetHostOptions(const NetHostOptions& o)
 {
@@ -3312,7 +3599,7 @@ NetHostInfo NetGetHostInfo()
 }
 
 void NetSetHostPlayerCount(int n) { g_hostPlayers = std::max(0, n); }
-int NetModeCount() { return kModeCount; }
+int NetModeCount() { return ModeCount(); }
 
 std::string NetConnectedServerIp()
 {
@@ -3333,8 +3620,9 @@ void NetApplyLiveHostOptions()
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g_hostBeaconActive) return;
         int mode = -1;
-        for (int i = 0; i < kModeCount && mode < 0; i++)
-            if (kModes[i].listen && !_stricmp(kModes[i].tag, g_hostModeTag.c_str())) mode = i;
+        const int n = ModeCount();
+        for (int i = 0; i < n && mode < 0; i++)
+            if (ModeAt(i).listen && !_stricmp(ModeAt(i).tag, g_hostModeTag.c_str())) mode = i;
         if (mode < 0) return;
         maxP = EffectiveMaxPlayers(mode, o);
         g_hostMaxPlayers = maxP;
@@ -3419,7 +3707,7 @@ void MigrBecomeHost(const VrNetMigrPkt& plan)
 {
     const int m = NetUiModeByTag(plan.mode);
     int mapIdx = -1;
-    if (m >= 0 && kModes[m].listen) {
+    if (m >= 0 && ModeAt(m).listen) {
         int cnt = 0;
         const MapDef* maps = MapListForMode(m, cnt);
         for (int i = 0; i < cnt; ++i)
@@ -3643,22 +3931,26 @@ std::wstring NetFormatServerModeMap(const std::string& modeTag, const std::strin
 {
     std::wstring mLabel;
     if (!modeTag.empty()) {
-        for (int i = 0; i < kModeCount; ++i) {
-            if (!_stricmp(modeTag.c_str(), kModes[i].tag)) {
-                mLabel = en ? kModes[i].en : kModes[i].ru;
+        EnsureModeList();
+        for (const ModeDef& md : g_modes) {
+            if (!_stricmp(modeTag.c_str(), md.tag)) {
+                mLabel = en ? md.en : md.ru;
                 break;
             }
         }
+        if (mLabel.empty()) mLabel = SdkModeDisplayName(modeTag, en);
         if (mLabel.empty()) mLabel = Utf8ToW(modeTag.c_str());
     }
     std::wstring mapLabel;
     if (!mapPkg.empty()) {
+        mapLabel = SdkMapDisplayName(mapPkg, en);
         auto findIn = [&](const MapDef* arr, size_t n) {
             for (size_t i = 0; i < n; ++i)
                 if (!_stricmp(mapPkg.c_str(), arr[i].pkg)) { mapLabel = en ? arr[i].en : arr[i].ru; return true; }
             return false;
         };
-        if (!findIn(kEscMapsAll, sizeof(kEscMapsAll) / sizeof(kEscMapsAll[0])) &&
+        if (mapLabel.empty() &&
+            !findIn(kEscMapsAll, sizeof(kEscMapsAll) / sizeof(kEscMapsAll[0])) &&
             !findIn(kCoopMapsAll, sizeof(kCoopMapsAll) / sizeof(kCoopMapsAll[0])) &&
             !findIn(kPvpMapsAll, sizeof(kPvpMapsAll) / sizeof(kPvpMapsAll[0])) &&
             !findIn(kBossMapsAll, sizeof(kBossMapsAll) / sizeof(kBossMapsAll[0])))
@@ -3780,6 +4072,48 @@ void NetClearRemoteBossPacket()
     g_remoteBossPkt = {};
     g_remoteBossTick = 0;
     g_remoteBossFresh = false;
+    g_localBossShots.clear();
+    g_remoteBossShots.clear();
+    g_localBossQteSendRem = 0;
+    g_remoteBossQtePending = false;
+}
+
+void NetSendBossQteEscape(uint32_t victimHash)
+{
+    std::lock_guard<std::mutex> lk(g_bossMu);
+    g_localBossQteVictim = victimHash;
+    g_localBossQteSendRem = 3;
+}
+
+bool NetConsumeBossQteEscape(uint32_t& outVictimHash)
+{
+    std::lock_guard<std::mutex> lk(g_bossMu);
+    if (!g_remoteBossQtePending) return false;
+    g_remoteBossQtePending = false;
+    outVictimHash = g_remoteBossQteVictim;
+    return true;
+}
+
+void NetPublishBossShot(const VrNetBossShotPkt& pkt)
+{
+    std::lock_guard<std::mutex> lk(g_bossMu);
+    if (g_localBossShots.size() >= 24) g_localBossShots.erase(g_localBossShots.begin());
+    g_localBossShots.push_back(pkt);
+}
+
+int NetPopRemoteBossShots(VrNetBossShotPkt* out, int maxCount)
+{
+    if (!out || maxCount <= 0) return 0;
+    std::lock_guard<std::mutex> lk(g_bossMu);
+    int n = (int)std::min<size_t>((size_t)maxCount, g_remoteBossShots.size());
+    for (int i = 0; i < n; ++i) out[i] = g_remoteBossShots[i];
+    if (n > 0) g_remoteBossShots.erase(g_remoteBossShots.begin(), g_remoteBossShots.begin() + n);
+    return n;
+}
+
+bool NetClientJoinedBossMode()
+{
+    return InterlockedCompareExchange(&g_clientJoinedBoss, 0, 0) != 0;
 }
 
 void NetMarkClientInMatch()
@@ -3855,8 +4189,10 @@ void NetHandleCommand(const char* args)
         sscanf_s(pArgs, "%31s %63s %31s %31s", mTok, (unsigned)sizeof(mTok), mapTok, (unsigned)sizeof(mapTok),
                  opt3, (unsigned)sizeof(opt3), opt4, (unsigned)sizeof(opt4));
         int modeIdx = -1;
-        for (int i = 0; i < kModeCount; i++) {
-            if (!_stricmp(mTok, kModes[i].shortKey) || !_stricmp(mTok, kModes[i].tag)) { modeIdx = i; break; }
+        const int nModes = ModeCount();
+        for (int i = 0; i < nModes; i++) {
+            const ModeDef& md = ModeAt(i);
+            if (!_stricmp(mTok, md.shortKey) || !_stricmp(mTok, md.tag)) { modeIdx = i; break; }
         }
         if (modeIdx < 0) { Log("net: unknown mode '%s'", mTok); return; }
         NetHostOptions ho = HostOptions();
@@ -4016,9 +4352,10 @@ void NetHandleCommand(const char* args)
             const uint64_t myId = MigrMyIds(steamId);
             const NetHostOptions o = HostOptions();
             int m = 0, mi = 0;
+            const int nModes = std::max(1, ModeCount());
             {
                 std::lock_guard<std::mutex> lk(g_mu);
-                m = std::max(0, std::min(g_ui.selMode, kModeCount - 1));
+                m = std::max(0, std::min(g_ui.selMode, nModes - 1));
                 mi = g_ui.selMap;
             }
             VrNetMigrPkt mp = {};
@@ -4149,9 +4486,10 @@ bool TuneWriteF32(uintptr_t addr, float val)
 bool ReadGWorldTuneState(uintptr_t& outNetDrv, uintptr_t& outSrvConn,
                          uintptr_t& outCliData, int& outCliNum,
                          uintptr_t& outActorsData, int& outActorsNum,
-                         uintptr_t& outWorldInfo, int& outNetMode)
+                         uintptr_t& outWorldInfo, int& outNetMode,
+                         uintptr_t& outGEngine)
 {
-    outNetDrv = outSrvConn = outCliData = outActorsData = outWorldInfo = 0;
+    outNetDrv = outSrvConn = outCliData = outActorsData = outWorldInfo = outGEngine = 0;
     outCliNum = outActorsNum = 0;
     outNetMode = -1;
     __try {
@@ -4159,6 +4497,8 @@ bool ReadGWorldTuneState(uintptr_t& outNetDrv, uintptr_t& outSrvConn,
         if (!base) return false;
         auto nt = (const IMAGE_NT_HEADERS*)(base + ((const IMAGE_DOS_HEADER*)base)->e_lfanew);
         if (nt->FileHeader.TimeDateStamp != kExpectedTimestamp) return false;
+        const uintptr_t ge = *(const uintptr_t*)(base + kRvaGEngine);
+        if (ge >= 0x10000u) outGEngine = ge;
         const uintptr_t gw = *(const uintptr_t*)(base + kRvaGWorld);
         if (gw < 0x10000u) return false;
         const uintptr_t netDrv = *(const uintptr_t*)(gw + 0xBCu);
@@ -4194,22 +4534,25 @@ void NetTuneEngineRates(bool includeCdos)
     if (!EngineReady()) return;
 
     static uintptr_t s_lastNetDrv = 0;
+    static int s_lastCliNum = -1;
     static DWORD s_lastCheck = 0;
     static bool s_cdoDone = false;
 
-    uintptr_t netDrv = 0, srvConn = 0, cliData = 0, actorsData = 0, worldInfo = 0;
+    uintptr_t netDrv = 0, srvConn = 0, cliData = 0, actorsData = 0, worldInfo = 0, gEngine = 0;
     int cliNum = 0, actorsNum = 0, nm = -1;
-    ReadGWorldTuneState(netDrv, srvConn, cliData, cliNum, actorsData, actorsNum, worldInfo, nm);
+    ReadGWorldTuneState(netDrv, srvConn, cliData, cliNum, actorsData, actorsNum, worldInfo, nm, gEngine);
 
     const DWORD now = GetTickCount();
     const bool wantCdo = includeCdos || !s_cdoDone;
-    if (!wantCdo && netDrv == s_lastNetDrv && now - s_lastCheck < 1000u) return;
+    if (!wantCdo && netDrv == s_lastNetDrv && cliNum == s_lastCliNum && now - s_lastCheck < 1000u) return;
     s_lastCheck = now;
     const bool newDrv = (netDrv && netDrv != s_lastNetDrv);
     s_lastNetDrv = netDrv;
+    s_lastCliNum = cliNum;
 
     constexpr int   kWantNetSpeed         = 100000;
     constexpr int   kWantServerTick       = 120;
+    constexpr float kWantNetClientTicks   = 1000.0f;
     constexpr int   kWantTotalBw          = 500000;
     constexpr int   kWantMinDynBw         = 50000;
     constexpr float kWantPlayerNetFreq    = 100.0f;
@@ -4223,9 +4566,10 @@ void NetTuneEngineRates(bool includeCdos)
     static int oTotalBw = -1, oMaxDynBw = -1, oMinDynBw = -1;
     static int oNetFreq = -1, oMinNetFreq = -1, oPawnPri = -1;
     static int oLanTick = -1;
+    static int oNetClientTicks = 0x42C;
     static int oNetMaxClient = 0x68, oNetMaxInet = 0x6C, oNetSrvTick = 0x70, oClampTick = 0x74;
     static uint32_t mClampTick = 1u;
-    static uintptr_t clsNetDrv = 0, clsPlayer = 0, clsPawn = 0;
+    static uintptr_t clsNetDrv = 0, clsPlayer = 0, clsPawn = 0, clsEngine = 0, clsGameInfo = 0;
     if (!s_offInit) {
         s_offInit = true;
         int o = -1;
@@ -4241,6 +4585,8 @@ void NetTuneEngineRates(bool includeCdos)
         oMinNetFreq = PropOffset("Engine.Actor.MinNetUpdateFrequency");
         oPawnPri = PropOffset("Engine.Pawn.PlayerReplicationInfo");
         oLanTick = PropOffset("IpDrv.TcpNetDriver.LanServerMaxTickRate");
+        if (oLanTick < 0) oLanTick = PropOffset("Engine.NetDriver.LanServerMaxTickRate");
+        if ((o = PropOffset("Engine.Engine.NetClientTicksPerSecond")) >= 0) oNetClientTicks = o;
         if ((o = PropOffset("Engine.NetDriver.MaxClientRate")) >= 0) oNetMaxClient = o;
         if ((o = PropOffset("Engine.NetDriver.MaxInternetClientRate")) >= 0) oNetMaxInet = o;
         if ((o = PropOffset("Engine.NetDriver.NetServerMaxTickRate")) >= 0) oNetSrvTick = o;
@@ -4250,17 +4596,51 @@ void NetTuneEngineRates(bool includeCdos)
             mClampTick = m;
         }
         uintptr_t cc = FindObject("Class");
-        clsNetDrv = cc ? FindObject("Engine.NetDriver", cc) : FindObject("Engine.NetDriver");
-        clsPlayer = cc ? FindObject("Engine.Player", cc) : FindObject("Engine.Player");
-        clsPawn   = cc ? FindObject("Engine.Pawn", cc) : FindObject("Engine.Pawn");
+        clsNetDrv   = cc ? FindObject("Engine.NetDriver", cc) : FindObject("Engine.NetDriver");
+        clsPlayer   = cc ? FindObject("Engine.Player", cc)    : FindObject("Engine.Player");
+        clsPawn     = cc ? FindObject("Engine.Pawn", cc)      : FindObject("Engine.Pawn");
+        clsEngine   = cc ? FindObject("Engine.Engine", cc)    : FindObject("Engine.Engine");
+        clsGameInfo = cc ? FindObject("Engine.GameInfo", cc)  : FindObject("Engine.GameInfo");
     }
 
     int oldDrvTick = 0, newDrvTick = 0;
     int oldMaxRate = 0, newMaxRate = 0;
     int oldInetRate = 0, newInetRate = 0;
+    float oldCliTicks = 0.0f, newCliTicks = 0.0f;
     int clampVal = -1, dynBwVal = 0;
     int connsTuned = 0, pawnsTuned = 0;
     bool anyChanged = false;
+
+    auto tuneEngineObj = [&](uintptr_t eng) {
+        if (!eng || !IsLiveObject(eng) || oNetClientTicks < 0) return;
+        float cur = 0.0f;
+        if (TuneReadF32(eng + oNetClientTicks, cur) && isfinite(cur) && cur > 0.0f) {
+            if (oldCliTicks <= 0.0f) oldCliTicks = cur;
+            if (cur < kWantNetClientTicks && TuneWriteF32(eng + oNetClientTicks, kWantNetClientTicks)) {
+                cur = kWantNetClientTicks;
+                anyChanged = true;
+            }
+            newCliTicks = cur;
+        }
+    };
+
+    auto tuneGameInfoObj = [&](uintptr_t game) {
+        if (!game || !IsLiveObject(game)) return;
+        int bw = 0;
+        if (oTotalBw >= 0 && TuneReadI32(game + oTotalBw, bw) && bw < kWantTotalBw) {
+            if (TuneWriteI32(game + oTotalBw, kWantTotalBw)) anyChanged = true;
+        }
+        if (oMaxDynBw >= 0 && TuneReadI32(game + oMaxDynBw, bw)) {
+            if (bw < kWantNetSpeed && TuneWriteI32(game + oMaxDynBw, kWantNetSpeed)) {
+                bw = kWantNetSpeed;
+                anyChanged = true;
+            }
+            dynBwVal = bw;
+        }
+        if (oMinDynBw >= 0 && TuneReadI32(game + oMinDynBw, bw) && bw < kWantMinDynBw) {
+            if (TuneWriteI32(game + oMinDynBw, kWantMinDynBw)) anyChanged = true;
+        }
+    };
 
     auto tuneNetDriver = [&](uintptr_t drv) {
         if (!drv || !IsLiveObject(drv)) return;
@@ -4323,7 +4703,7 @@ void NetTuneEngineRates(bool includeCdos)
 
     if (wantCdo) {
         s_cdoDone = true;
-        int cdoDrv = 0, cdoPl = 0;
+        int cdoDrv = 0, cdoPl = 0, cdoEng = 0, cdoGame = 0;
         const uint32_t cnt = ObjCount();
         std::vector<int8_t> cidKind(0x1000, -1);
         for (uint32_t base = 0; base < cnt; base += 256) {
@@ -4339,21 +4719,29 @@ void NetTuneEngineRates(bool includeCdos)
                     if (cidKind[cid] < 0) {
                         if (clsNetDrv && IsA(o, clsNetDrv)) cidKind[cid] = 1;
                         else if (clsPlayer && IsA(o, clsPlayer)) cidKind[cid] = 2;
+                        else if (clsEngine && IsA(o, clsEngine)) cidKind[cid] = 3;
+                        else if (clsGameInfo && IsA(o, clsGameInfo)) cidKind[cid] = 4;
                         else cidKind[cid] = 0;
                     }
                     kind = cidKind[cid];
                 } else {
                     if (clsNetDrv && IsA(o, clsNetDrv)) kind = 1;
                     else if (clsPlayer && IsA(o, clsPlayer)) kind = 2;
+                    else if (clsEngine && IsA(o, clsEngine)) kind = 3;
+                    else if (clsGameInfo && IsA(o, clsGameInfo)) kind = 4;
                 }
                 if (kind == 1) { tuneNetDriver(o); ++cdoDrv; }
                 else if (kind == 2) { tunePlayerObj(o); ++cdoPl; }
+                else if (kind == 3) { tuneEngineObj(o); ++cdoEng; }
+                else if (kind == 4) { tuneGameInfoObj(o); ++cdoGame; }
             }
         }
-        Log("net: CDO high-rate init (drivers=%d players=%d tick=%d rate=%d)",
-            cdoDrv, cdoPl, kWantServerTick, kWantNetSpeed);
+        if (gEngine) tuneEngineObj(gEngine);
+        Log("net: CDO high-rate init (drivers=%d players=%d engines=%d games=%d tick=%d rate=%d cliTicks=%.0f->%.0f)",
+            cdoDrv, cdoPl, cdoEng, cdoGame, kWantServerTick, kWantNetSpeed, oldCliTicks, newCliTicks);
     }
 
+    if (gEngine) tuneEngineObj(gEngine);
     if (nm < 2 && !netDrv) return;
 
     if (netDrv && IsLiveObject(netDrv)) {
@@ -4375,22 +4763,7 @@ void NetTuneEngineRates(bool includeCdos)
 
     if (nm == 2 && worldInfo && IsLiveObject(worldInfo)) {
         const uintptr_t game = (oWiGame >= 0) ? ReadU32(worldInfo + oWiGame) : 0;
-        if (game && IsLiveObject(game)) {
-            int bw = 0;
-            if (oTotalBw >= 0 && TuneReadI32(game + oTotalBw, bw) && bw < kWantTotalBw) {
-                if (TuneWriteI32(game + oTotalBw, kWantTotalBw)) anyChanged = true;
-            }
-            if (oMaxDynBw >= 0 && TuneReadI32(game + oMaxDynBw, bw)) {
-                if (bw < kWantNetSpeed && TuneWriteI32(game + oMaxDynBw, kWantNetSpeed)) {
-                    bw = kWantNetSpeed;
-                    anyChanged = true;
-                }
-                dynBwVal = bw;
-            }
-            if (oMinDynBw >= 0 && TuneReadI32(game + oMinDynBw, bw) && bw < kWantMinDynBw) {
-                if (TuneWriteI32(game + oMinDynBw, kWantMinDynBw)) anyChanged = true;
-            }
-        }
+        if (game && IsLiveObject(game)) tuneGameInfoObj(game);
         if (clsPawn && oNetFreq >= 0 && actorsData >= 0x10000u && actorsNum > 0) {
             const int lim = std::min(actorsNum, 16384);
             for (int i = 0; i < lim; ++i) {
@@ -4422,8 +4795,8 @@ void NetTuneEngineRates(bool includeCdos)
     }
 
     if (anyChanged || newDrv) {
-        Log("net: high-rate tuning (drvTick %d->%d maxRate %d->%d inet %d->%d clamp=%d dynBW=%d conns=%d pawns=%d)",
+        Log("net: high-rate tuning (drvTick %d->%d maxRate %d->%d inet %d->%d clamp=%d dynBW=%d cliTicks=%.0f->%.0f cli=%d conns=%d pawns=%d)",
             oldDrvTick, newDrvTick, oldMaxRate, newMaxRate, oldInetRate, newInetRate,
-            clampVal, dynBwVal, connsTuned, pawnsTuned);
+            clampVal, dynBwVal, oldCliTicks, newCliTicks, cliNum, connsTuned, pawnsTuned);
     }
 }

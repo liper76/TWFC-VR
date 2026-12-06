@@ -10,8 +10,8 @@ namespace {
 
 typedef HRESULT(STDMETHODCALLTYPE* GetDeviceStateFn)(void* dev, DWORD size, void* data);
 typedef HRESULT(STDMETHODCALLTYPE* GetDeviceDataFn)(void* dev, DWORD size, DIDEVICEOBJECTDATA* data, DWORD* count, DWORD flags);
-GetDeviceStateFn g_origState[2];
-GetDeviceDataFn g_origData[2];
+GetDeviceStateFn g_origState[4];
+GetDeviceDataFn g_origData[4];
 
 bool Blocking() { return (g_cfg.blockMouseKeyboard && VRIsRunning()) || VRFlatOverlayOpen() || ServerBrowserIsOpen(); }
 
@@ -52,15 +52,16 @@ void InputBlockInstall()
     if (SUCCEEDED(create(GetModuleHandleW(nullptr), DIRECTINPUT_VERSION, IID_IDirectInput8W, (void**)&w, nullptr)) && w) {
         IDirectInputDevice8W* dev = nullptr;
         if (SUCCEEDED(w->CreateDevice(GUID_SysKeyboard, &dev, nullptr)) && dev) { HookDeviceVtable<0>(*(void***)dev); dev->Release(); }
+        dev = nullptr;
+        if (SUCCEEDED(w->CreateDevice(GUID_SysMouse, &dev, nullptr)) && dev) { HookDeviceVtable<2>(*(void***)dev); dev->Release(); }
         w->Release();
     }
     IDirectInput8A* a = nullptr;
     if (SUCCEEDED(create(GetModuleHandleW(nullptr), DIRECTINPUT_VERSION, IID_IDirectInput8A, (void**)&a, nullptr)) && a) {
         IDirectInputDevice8A* dev = nullptr;
-        if (SUCCEEDED(a->CreateDevice(GUID_SysKeyboard, &dev, nullptr)) && dev) {
-            HookDeviceVtable<1>(*(void***)dev);   // (fails harmlessly when it is the same code as the wide one)
-            dev->Release();
-        }
+        if (SUCCEEDED(a->CreateDevice(GUID_SysKeyboard, &dev, nullptr)) && dev) { HookDeviceVtable<1>(*(void***)dev); dev->Release(); }
+        dev = nullptr;
+        if (SUCCEEDED(a->CreateDevice(GUID_SysMouse, &dev, nullptr)) && dev) { HookDeviceVtable<3>(*(void***)dev); dev->Release(); }
         a->Release();
     }
     Log("input: DirectInput mouse/keyboard %s while the headset is on", g_origState[0] || g_origState[1] ? "blocked" : "hooks FAILED");

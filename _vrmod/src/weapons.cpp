@@ -10,6 +10,7 @@
 // them itself. Each swing is a normal melee attack of the game.
 #include "common.h"
 #include "bossmode.h"
+#include "sdk.h"
 #include "MinHook.h"
 
 namespace {
@@ -360,11 +361,18 @@ static bool OffWheelClass(const wchar_t* cls)
 }
 
 static void* g_bossBarrageWep = nullptr;
+static void* g_bossTankMGWep = nullptr;
 
 static bool IsDestroyerBarrageWeaponClass(const wchar_t* cls)
 {
     if (!cls) return false;
     return wcsstr(cls, L"TankRobotGatling") != nullptr || wcsstr(cls, L"TankRobotMachineGun") != nullptr;
+}
+
+static bool IsDestroyerTankMGClass(const wchar_t* cls)
+{
+    if (!cls || wcsstr(cls, L"TankRobot")) return false;
+    return wcsstr(cls, L"TankMachineGun") != nullptr || wcsstr(cls, L"TankMG") != nullptr;
 }
 
 static bool IsVehicleWeaponClass(const wchar_t* cls)
@@ -439,6 +447,9 @@ void UpdateList(uint8_t* pawn, bool vehicle, DWORD now)
         if (IsDestroyerBarrageWeaponClass(cls)) {
             g_bossBarrageWep = w;
             continue;
+        }
+        if (IsDestroyerTankMGClass(cls)) {
+            g_bossTankMGWep = w;
         }
         // grenades are thrown with their own button, the "next weapon" button never reaches them
         bool grenade = GrenadeWeaponClass(cls);
@@ -701,7 +712,12 @@ void UpdateFireHaptics(uint8_t* pawn, bool vehicle, DWORD now)
     bool byClip = !skip && clip >= 0 && g_prevClip > 0 && clip < g_prevClip && (g_prevClip - clip) <= 10;
     float dfx = fl[0] - g_prevFlashLoc[0], dfy = fl[1] - g_prevFlashLoc[1], dfz = fl[2] - g_prevFlashLoc[2];
     bool flNonZero = (fl[0] * fl[0] + fl[1] * fl[1] + fl[2] * fl[2]) > 1.0f;
-    bool byLoc = !skip && flNonZero && (dfx * dfx + dfy * dfy + dfz * dfz) > 1.0f;
+    VRPadState vrp = {}; VRGetPad(vrp);
+    XINPUT_GAMEPAD dbgP = {};
+    const bool rtHeld = (vrp.active && vrp.pad.bRightTrigger > 40) || (DebugGetPad(dbgP) && dbgP.bRightTrigger > 40);
+    const bool isRapidCont = !skip && cls && flNonZero && rtHeld &&
+                             (wcsstr(cls, L"MachineGun") != nullptr || wcsstr(cls, L"Gatling") != nullptr);
+    bool byLoc = !skip && flNonZero && ((dfx * dfx + dfy * dfy + dfz * dfz) > 1.0f || (isRapidCont && (now - g_lastFirePulse) >= 90));
     g_prevFlash = flash;
     g_prevClip = clip;
     memcpy(g_prevFlashLoc, fl, sizeof(g_prevFlashLoc));
@@ -1148,14 +1164,16 @@ static int __fastcall HookWorldLineCheck(void* world, void* edx, uint8_t* hit, u
                                          const float* end, const float* start, unsigned flags, const float* extent,
                                          void* a, void* b)
 {
-    if (!g_pawn || source != (uint8_t*)g_pawn || GetCurrentThreadId() != GameThreadId())
+    const bool sdkWorld = SdkHasActiveMap() && GetCurrentThreadId() == GameThreadId();
+    const bool isPlayerSrc = g_pawn && source == (uint8_t*)g_pawn && GetCurrentThreadId() == GameThreadId();
+    if (!sdkWorld && !isPlayerSrc)
         return g_origWorldLineCheck(world, edx, hit, source, unused, end, start, flags, extent, a, b);
-    const bool vehShot = IKPawnIsVehicle() && g_vehShotValid && (GetTickCount() - g_vehShotTick) < 250;
-    if (!g_onTurret && !vehShot)
+    const bool vehShot = isPlayerSrc && IKPawnIsVehicle() && g_vehShotValid && (GetTickCount() - g_vehShotTick) < 250;
+    if (!sdkWorld && !g_onTurret && !vehShot)
         return g_origWorldLineCheck(world, edx, hit, source, unused, end, start, flags, extent, a, b);
     float s2[3], e2[3];
     bool moved = false;
-    __try {
+    if (isPlayerSrc && (g_onTurret || vehShot)) __try {
         const float* p = (const float*)((uint8_t*)g_pawn + kActorLocation);
         float d[3] = { start[0] - p[0], start[1] - p[1], start[2] - p[2] };
         float l[3] = { end[0] - start[0], end[1] - start[1], end[2] - start[2] };
@@ -1180,6 +1198,66 @@ static int __fastcall HookWorldLineCheck(void* world, void* edx, uint8_t* hit, u
     } __except (EXCEPTION_EXECUTE_HANDLER) { moved = false; }
     if (moved) { start = s2; end = e2; }
     int r = g_origWorldLineCheck(world, edx, hit, source, unused, end, start, flags, extent, a, b);
+    if (sdkWorld && hit) {
+        const bool ignoreDonor = SdkShouldIgnoreDonorWorld(start);
+        int origR = r;
+        if (r == 0 && ignoreDonor) {
+            uintptr_t hitAct = 0;
+            __try { hitAct = *(uintptr_t*)(hit + 4); } __except (EXCEPTION_EXECUTE_HANDLER) { hitAct = 0; }
+            bool keepDynamic = false;
+            if (hitAct && IsLiveObject(hitAct)) {
+                char cn[96] = "";
+                uintptr_t cls = ObjClass(hitAct);
+                if (cls) ObjName(cls, cn, sizeof(cn));
+                if (strstr(cn, "Pawn") || strstr(cn, "Vehicle") || strstr(cn, "Turret") || strstr(cn, "Projectile"))
+                    keepDynamic = true;
+            }
+            if (!keepDynamic) {
+                r = 1;
+                __try {
+                    *(uintptr_t*)(hit + 0) = 0;
+                    *(uintptr_t*)(hit + 4) = 0;
+                    *(float*)(hit + 32) = 1.0f;
+                } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            }
+        }
+        float custLoc[3] = {}, custNorm[3] = {}, custFrac = 1.0f;
+        bool custHit = SdkRaycastCustomWorld(start, end, extent, custLoc, custNorm, custFrac);
+        if (ignoreDonor && extent && (extent[0] > 1.0f || extent[2] > 1.0f)) {
+            static int s_camLog = 0;
+            if (s_camLog < 5 && (origR == 0 || custHit)) {
+                s_camLog++;
+                Log("sdk: camTrace src=%08X ext=(%.1f %.1f) s=(%.0f %.0f %.0f) e=(%.0f %.0f %.0f) origR=%d cust=%d(t=%.2f)",
+                    (unsigned)(uintptr_t)source, extent[0], extent[2],
+                    start[0], start[1], start[2], end[0], end[1], end[2],
+                    origR, custHit ? 1 : 0, custFrac);
+            }
+        }
+        if (custHit) {
+            float nativeFrac = 1.0f;
+            __try {
+                if (r == 0) {
+                    float tf = *(float*)(hit + 32);
+                    if (isfinite(tf) && tf >= 0.0f && tf <= 1.0f) nativeFrac = tf;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) { nativeFrac = 1.0f; }
+            if (custFrac < nativeFrac) {
+                static int oWi = -2;
+                if (oWi == -2) oWi = PropOffset("Engine.Actor.WorldInfo");
+                uintptr_t wiActor = 0;
+                if (source && oWi >= 0) __try { wiActor = *(uintptr_t*)(source + oWi); } __except (EXCEPTION_EXECUTE_HANDLER) { wiActor = 0; }
+                if (!wiActor) wiActor = (uintptr_t)source;
+                __try {
+                    *(uintptr_t*)(hit + 0) = 0;
+                    *(uintptr_t*)(hit + 4) = wiActor;
+                    memcpy(hit + 8, custLoc, 12);
+                    memcpy(hit + 20, custNorm, 12);
+                    *(float*)(hit + 32) = custFrac;
+                } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                r = 0;
+            }
+        }
+    }
     // debug "turretdbg 2": the player's long traces (where its shots go and what they hit; FCheckResult: actor +4,
     // location +8)
     extern int g_debugTurret;
@@ -1250,6 +1328,18 @@ void WeaponsSelectBossBarrage(bool enable)
         g_tries = 5;
         g_pressAt = 0;
         g_want = g_bossBarrageWep;
+    } else {
+        WeaponsSelect(0);
+    }
+}
+
+void WeaponsSelectBossTankMG(bool enable)
+{
+    if (enable) {
+        if (!g_bossTankMGWep) return;
+        g_tries = 5;
+        g_pressAt = 0;
+        g_want = g_bossTankMGWep;
     } else {
         WeaponsSelect(0);
     }

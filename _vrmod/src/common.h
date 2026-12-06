@@ -284,6 +284,7 @@ float CameraBaseVerticalShiftUU();
 bool  CameraHeadGaze(float posOut[3], float fwdOut[3]);
 void  CameraRecordRenderedPov(int slot, const float loc[3], const int rot[3], float fovDeg);
 bool  CameraGetLastRenderedPov(int slot, float outLoc[3], int outRot[3], float& outFovDeg);
+int   CameraLastRenderedSlot();
 bool  CameraGetDestroyerTankTurret(float& yawRad, float& pitchRad);
 bool  CameraGetDestroyerSlewAim(float& yawRad, float& pitchRad);
 
@@ -302,6 +303,7 @@ bool IKVehicleIsJet();                     // true when current vehicle skeleton
 bool IKVehicleIsTank();                    // true when current vehicle skeleton is a tank (right-hand turret steer)
 bool IKIsDestroyer();                      // true when player skeleton / pawn is Destroyer (SoldierTank)
 float IKRobotHeadAboveFeet();               // skeleton head bone Z minus lowest foot sole Z (uu)
+float IKRobotLiveStandingHeadAboveFeet();   // live world post-IK standing head Z above floor (uu, 0 until measured)
 void IKDebugBones();                       // debug "bones": dump resolved WFC bone map & leg frames
 void IKDebugLegs(int frames = 12);         // debug "legdbg [frames]": log leg bone transforms & L2W yaw per pass
 void IKOnDrawViewportPass(int pass);       // game.cpp: inspect rendered Mesh LocalToWorld before DrawViewport pass
@@ -311,6 +313,7 @@ bool IKWeaponHasScope();                    // first person, holding a weapon fr
 float CameraVehicleSteer();                 // vehicle form: right stick (-1..1) that turns it towards the aim
 float CameraMoveYawDelta();                // radians to rotate the left stick so movement follows the head
 void CameraBaseOffset(float& forward, float& up);   // eye base relative to the pawn (Unreal units)
+void CameraApplyPawnCylSizeAll(uintptr_t pawn, float r, float h);
 float CameraBaseVerticalShiftUU();                 // combined capsule shrink + stick crouch + landing dip vertical shift (uu)
 Vec3f CameraEyeBase(const Vec3f& pawn, float bodyYaw);   // the eye base in the world (body yaw in radians; seated on a turret)
 bool CameraVehicleAim();                    // vehicle form: the weapon aims where the head looks
@@ -334,6 +337,7 @@ void WeaponsUpdate(void* pawn);             // game thread, once per frame (null
 void WeaponsGetList(WeaponList& out);       // any thread
 void WeaponsSelect(int index);              // switch to that weapon of the list (presses "next weapon" until it is in hand)
 void WeaponsSelectBossBarrage(bool enable);
+void WeaponsSelectBossTankMG(bool enable);
 void WeaponsSetMeleeHand(int hand);         // -1 = put away, 0 = left, 1 = right hand holds the melee weapon
 int WeaponsMeleeHand();                     // the hand asked for (-1 = none)
 int WeaponsMeleeHeld();                     // the hand the melee weapon is in right now (-1 = none)
@@ -550,6 +554,8 @@ bool EngineServerTravel(uintptr_t pc, const char* url, bool bAbsolute = false, b
 bool EngineConsoleCommand(uintptr_t pc, const char* cmd);
 bool EngineCauseEvent(uintptr_t pc, const char* evName);
 bool EngineSetCurrentWeapon(uintptr_t invManager, uintptr_t desiredWeapon);
+void* EngineRealloc(void* ptr, uint32_t newBytes);
+uintptr_t EngineCreateInventory(uintptr_t invManager, uintptr_t itemClass);
 bool EngineSetCylinderSize(uintptr_t cylComp, float newRadius, float newHeight);
 bool EngineSetPawnCollisionSize(uintptr_t pawn, float newRadius, float newHeight);
 bool EngineActorMoveTo(uintptr_t actor, const float pos[3], bool noCheck = false);
@@ -615,13 +621,47 @@ uintptr_t EngineSpawnArmorDebris(const float pos[3], const float vel[3], int pla
 bool      EngineRBLevelOrientation(uintptr_t primComp, float yawRad, float maxTiltRad);
 uintptr_t EngineFindShockwaveParticleSystem();
 uintptr_t EngineFindExplosionParticleSystem();
-bool      EngineSpawnEmitterAtLocation(uintptr_t worldInfo, uintptr_t particleSys, const float loc[3], const int rot[3], float scale = 1.0f);
+uintptr_t EngineFindProjectileTrailParticleSystem();
+uintptr_t EngineFindMuzzleFlashParticleSystem();
+bool      EngineSpawnEmitterAtLocation(uintptr_t worldInfo, uintptr_t particleSys, const float loc[3], const int rot[3], float scale = 1.0f, uintptr_t* outActor = nullptr, float lifeSpan = 4.0f);
+bool      EngineApplySkeletalMeshKit(uintptr_t skelComp, uintptr_t skelMesh, uintptr_t physAsset, uintptr_t animTree, uintptr_t animSet0);
+
+struct DestroyerArmorMeshInfo {
+    uintptr_t staticMesh = 0;
+    uintptr_t skelMesh = 0;
+    uintptr_t mat0 = 0;
+    char socketName[64] = "";
+    char boneName[64] = "";
+    uint32_t boneFName = 0;
+    float sockLoc[3] = {};
+    int   sockRot[3] = {};
+    float sockScale[3] = { 1.0f, 1.0f, 1.0f };
+    float pieceLoc[3] = {};
+    int   pieceRot[3] = {};
+    float facLoc[3] = {};
+    int   facRot[3] = {};
+    float compLoc[3] = {};
+    int   compRot[3] = {};
+    float compScale = 1.0f;
+    float compScale3D[3] = { 1.0f, 1.0f, 1.0f };
+    int group = 0;      // 0=ChestArmor1, 1=ChestArmor2, 2=BackArmor, 3=TankFuelCell
+    int pieceIdx = 0;
+    char pieceName[64] = "";
+    char meshName[96] = "";
+};
+int  EngineQueryDestroyerArmorAssets(bool autobot, DestroyerArmorMeshInfo* out, int maxOut);
+int  EngineFindBoneIndexOnSkel(uintptr_t skelMesh, const char* boneNameOrSub);
+bool EngineAttachCompToSkelBone(uintptr_t skelMeshComp, uintptr_t childComp, const char* boneNameOrSub,
+                                uint32_t exactBoneFN, const float loc[3], const int rot[3], const float scale[3]);
+void EngineDetachCompFromSkel(uintptr_t skelMeshComp, uintptr_t childComp);
 
 bool WorldWallHit(uintptr_t source, const float a[3], const float b[3], float* t, uintptr_t* actor = nullptr);
 bool WorldWallSweep(uintptr_t source, const float a[3], const float b[3], float halfExtent,
                     float hitPos[3], float hitNormal[3], float* hitTime, uintptr_t* actor = nullptr);
 bool WorldHandSweep(uintptr_t source, const float a[3], const float b[3], float halfExtent,
                     float hitPos[3], float hitNormal[3], float* hitTime, uintptr_t* actor = nullptr);
+bool WorldFloorSweep(uintptr_t source, const float a[3], const float b[3], float halfExtent,
+                     float hitPos[3], float hitNormal[3], float* hitTime = nullptr, uintptr_t* actor = nullptr);
 
 // ---- vr.cpp Stage 3 locomotion & crouch inputs ----
 float VRCrouchStickAxis();

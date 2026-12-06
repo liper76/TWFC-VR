@@ -23,6 +23,7 @@
 // the game's animation and back. Bones are found by name, so other playable robots work too.
 #include "common.h"
 #include "net.h"
+#include "sdk.h"
 #include "bossmode.h"
 #include "vrmath.h"
 #include "MinHook.h"
@@ -292,6 +293,8 @@ static volatile bool g_vehicleIsJet = false;
 static volatile bool g_vehicleIsTank = false;
 static volatile bool g_isDestroyer = false;
 static float g_robotHeadAboveFeet = 0.0f;
+static float g_destLiveHeadH = 0.0f;
+extern volatile long g_legDbgFrames;
 static std::mutex g_characterMx;
 
 inline float EffectiveWeaponScale() { return g_isDestroyer ? 1.0f : g_cfg.weaponScale; }
@@ -1327,14 +1330,14 @@ void SolveArm(int side, Pose* pose, Vec3 wrist, const Vec3 ctrl[3], const Vec3 h
     g_padValid[side] = true;
     g_foreExtra[side] = holdAx ? 0.0f : Len(foreDir) - (L2_bind * armLenScale);
 
-    const float kDestEmptyArmCross = 0.72f;
-    const float shCross = (IKIsDestroyer() && !holdAx) ? (kDestEmptyArmCross * fminf(fmaxf(sqrtf(stretch1), 0.92f), 1.08f))
-                                                       : (g_cfg.limbThickness * thick);
-    const float elCross = (IKIsDestroyer() && !holdAx) ? (kDestEmptyArmCross * fminf(fmaxf(sqrtf(stretch2), 0.92f), 1.08f))
-                                                       : thick;
+    const float kDestEmptyArmCross = 0.85f;
+    const float shCross = IKIsDestroyer() ? (kDestEmptyArmCross * fminf(fmaxf(sqrtf(stretch1), 0.92f), 1.08f))
+                                          : (g_cfg.limbThickness * thick);
+    const float elCross = IKIsDestroyer() ? (kDestEmptyArmCross * fminf(fmaxf(sqrtf(stretch2), 0.92f), 1.08f))
+                                          : thick;
     StretchThin(sh, Sub(E, S), stretch1, shCross);
     StretchThin(el, foreDir, stretch2, elCross);
-    if (holdAx) {
+    if (holdAx && !IKIsDestroyer()) {
         // During weapon <-> hand morph, smoothly blend forearm/hand scale between concealed (0.01) and full handSize
         const float kGone = 0.01f;
         const float armK = kGone + (1.0f - kGone) * g_morphArmPhase;
@@ -1499,7 +1502,18 @@ void ApplyBoneworksVRIK(Pose* pose, int n, const Pose& compToWorld, const Pose& 
     const bool inAir = (phys == 2);
     const bool climbing = CameraIsClimbing();
     const float hSpd = sqrtf(velF[0] * velF[0] + velF[1] * velF[1]);
-    const bool stickMoving = (hSpd > 75.0f) && !inAir && !climbing;
+    static bool s_destMoving = false;
+    static void* s_destMovingPawn = nullptr;
+    if (s_destMovingPawn != g_pawn) { s_destMovingPawn = g_pawn; s_destMoving = false; }
+    bool stickMoving = false;
+    if (IKIsDestroyer()) {
+        if (inAir || climbing) s_destMoving = false;
+        else if (!s_destMoving && hSpd > 95.0f) s_destMoving = true;
+        else if (s_destMoving && hSpd < 45.0f) s_destMoving = false;
+        stickMoving = s_destMoving;
+    } else {
+        stickMoving = (hSpd > 75.0f) && !inAir && !climbing;
+    }
 
     const float cylDelta = CameraCylCenterDeltaUU();
     const float landDip = CameraLandDipUU();
@@ -1524,6 +1538,44 @@ void ApplyBoneworksVRIK(Pose* pose, int n, const Pose& compToWorld, const Pose& 
     const float crouchC = (legTuck > 0.05f || climbing) ? 0.0f : fminf(drop / scale, leg * 0.64f);
     const float squatBackC = crouchC * 0.22f;
 
+    const float soleH0 = g_sk.legBind[0].ok ? g_sk.legBind[0].soleH : 14.0f;
+    float baseFloorZ = compToWorld.pos.z;
+    bool haveFloorZ = false;
+    if (!inAir) {
+        static float s_floorRel = 140.0f;
+        static void* s_floorPawn = nullptr;
+        static bool s_floorInit = false;
+        const bool isDest = IKIsDestroyer();
+        const float defRel = isDest ? 500.0f : 140.0f;
+        if (s_floorPawn != g_pawn) {
+            s_floorPawn = g_pawn;
+            s_floorRel = defRel;
+            s_floorInit = false;
+        }
+        Vec3f plLoc = {};
+        if (ReadActorLocation(g_pawn, plLoc)) {
+            const float maxProbe = isDest ? 800.0f : 320.0f;
+            const float minRel = isDest ? 40.0f : 30.0f;
+            const float maxRel = isDest ? 560.0f : 260.0f;
+            float fpA[3] = { plLoc.x, plLoc.y, plLoc.z }, fpB[3] = { plLoc.x, plLoc.y, plLoc.z - maxProbe };
+            float fhp[3] = {}, fhn[3] = {}, fht = 1.0f;
+            float rawRel = defRel;
+            if (WorldFloorSweep(pawnU, fpA, fpB, 14.0f, fhp, fhn, &fht) && fht > 0.03f && fhn[2] >= 0.70f) {
+                rawRel = fminf(fmaxf(plLoc.z - fhp[2], minRel), maxRel);
+                haveFloorZ = true;
+            }
+            if (haveFloorZ) {
+                if (!s_floorInit || dt <= 0.0f) {
+                    s_floorRel = rawRel;
+                    s_floorInit = true;
+                } else if (fabsf(rawRel - s_floorRel) > 2.0f) {
+                    s_floorRel += (rawRel - s_floorRel) * fminf(dt / 0.08f, 1.0f);
+                }
+                baseFloorZ = plLoc.z - s_floorRel;
+            }
+        }
+    }
+
     // Raise torso when animated idle/crouch posture sits below VR eye height, bounded so feet stay planted
     static float s_torsoLiftC = 0.0f;
     static void* s_torsoLiftPawn = nullptr;
@@ -1534,17 +1586,29 @@ void ApplyBoneworksVRIK(Pose* pose, int n, const Pose& compToWorld, const Pose& 
         const float boneEyeOffW = (g_sk.head >= 0) ? (0.04f * ws) : (0.28f * ws);
         Vec3 refW = PointTo(compToWorld, Add(pose[refBone].pos, Scale(upC, compShift)));
         float gapW = (g_viewPos.z - boneEyeOffW) - (refW.z - crouchC * scale);
-        float thighAboveAnkle = Dot(Sub(pose[g_sk.thigh[0]].pos, pose[g_sk.ankle[0]].pos), upC);
-        float maxStraightLiftC = fmaxf(leg * 0.99f - thighAboveAnkle, 0.0f);
+        float animThighW = PointTo(compToWorld, Add(pose[g_sk.thigh[0]].pos, Scale(upC, compShift))).z;
+        float animAnkleW0 = PointTo(compToWorld, Add(pose[g_sk.ankle[0]].pos, Scale(upC, compShift))).z;
+        float groundAnkleW0 = haveFloorZ ? (baseFloorZ + soleH0 * scale) : animAnkleW0;
+        float thighAboveAnkle = (animThighW - fmaxf(animAnkleW0, groundAnkleW0)) / scale;
+        const float targetFrac = IKIsDestroyer()
+            ? (stickMoving ? 0.915f : 0.940f)
+            : (stickMoving ? 0.945f : 0.975f);
+        float maxStraightLiftC = fmaxf(leg * targetFrac - thighAboveAnkle, 0.0f);
         float wantRawC = fminf(fmaxf(gapW / scale, 0.0f), (0.45f * ws) / scale);
-        // When standing at full height (crouchC < 1), straighten legs cleanly so knees are not stuck bent
-        if (crouchC < 1.0f && !inAir && !climbing && (!stickMoving || IKIsDestroyer()) && maxStraightLiftC > wantRawC) {
-            wantRawC = IKIsDestroyer() ? maxStraightLiftC : fmaxf(wantRawC, maxStraightLiftC * 0.85f);
+        // Smoothly straighten vanilla bent-knee combat stance whenever standing upright (crouchC near 0),
+        // both while idle and walking, fading out smoothly as the player physically crouches
+        if (!inAir && !climbing && maxStraightLiftC > 0.0f) {
+            const float standW = 1.0f - fminf(fmaxf(crouchC / fmaxf(leg * 0.14f, 12.0f), 0.0f), 1.0f);
+            wantRawC = fmaxf(wantRawC, maxStraightLiftC * standW);
         }
         wantLiftC = fminf(wantRawC, maxStraightLiftC);
         spineLiftC = IKIsDestroyer()
-            ? fminf(fmaxf(wantRawC - wantLiftC, 0.0f), (0.04f * ws) / scale)
+            ? 0.0f
             : fminf(fmaxf(wantRawC - wantLiftC, 0.0f), (0.14f * ws) / scale);
+        if (g_legDbgFrames > 0 && IKIsDestroyer()) {
+            Log("legdbg vrik animThighZ=%.1f animAnkZ=%.1f gndAnkZ=%.1f thAbv=%.1f want=%.1f lift=%.1f crouch=%.1f",
+                animThighW, animAnkleW0, groundAnkleW0, thighAboveAnkle, wantRawC, s_torsoLiftC, crouchC);
+        }
     }
     if (dt > 0.0f) {
         float kLift = fminf(dt / 0.10f, 1.0f);
@@ -1582,10 +1646,7 @@ void ApplyBoneworksVRIK(Pose* pose, int n, const Pose& compToWorld, const Pose& 
     const bool bonelabIK = g_cfg.physLocomotion != 0;
     const float wantAir = (inAir || climbing || legTuck > 0.04f) ? 1.0f : 0.0f;
     const float wantStand = (!stickMoving && wantAir < 0.5f) ? 1.0f : 0.0f;
-    if (IKIsDestroyer() && wantStand > 0.5f) {
-        g_vrikAirW = 0.0f;
-        g_vrikStandW = 1.0f;
-    } else if (dt > 0.0f) {
+    if (dt > 0.0f) {
         g_vrikAirW += (wantAir - g_vrikAirW) * fminf(dt / (climbing ? 0.045f : 0.09f), 1.0f);
         g_vrikStandW += (wantStand - g_vrikStandW) * fminf(dt / 0.13f, 1.0f);
         if (g_vrikAirW < 0.004f && wantAir == 0.0f) g_vrikAirW = 0.0f;
@@ -1597,18 +1658,8 @@ void ApplyBoneworksVRIK(Pose* pose, int n, const Pose& compToWorld, const Pose& 
     Vec3 hipMidW = Scale(Add(T0W, T1W), 0.5f);
     float hipSpanW = Len(Sub(T1W, T0W));
     const float stanceHalfW = fmaxf(hipSpanW * (IKIsDestroyer() ? 0.48f : 0.58f), leg * scale * (IKIsDestroyer() ? 0.11f : 0.145f));
-    const float soleH0 = g_sk.legBind[0].ok ? g_sk.legBind[0].soleH : 14.0f;
-    float baseFloorZ = fminf(animAnkleW[0].z, animAnkleW[1].z) - soleH0 * scale;
-    if (IKIsDestroyer() && !inAir) {
-        Vec3f plLoc = {};
-        if (ReadActorLocation(g_pawn, plLoc)) {
-            float fpA[3] = { plLoc.x, plLoc.y, plLoc.z }, fpB[3] = { plLoc.x, plLoc.y, plLoc.z - 800.0f };
-            float fhp[3] = {}, fhn[3] = {}, fht = 1.0f;
-            if (WorldWallSweep(pawnU, fpA, fpB, 14.0f, fhp, fhn, &fht) && fht > 0.03f && fhn[2] >= 0.70f)
-                baseFloorZ = fminf(fmaxf(fhp[2], plLoc.z - 560.0f), plLoc.z - 40.0f);
-            else
-                baseFloorZ = plLoc.z - 500.0f;
-        }
+    if (!haveFloorZ) {
+        baseFloorZ = fminf(animAnkleW[0].z, animAnkleW[1].z) - soleH0 * scale;
     }
 
     // Terrain raycast cache (35 ms / 6 uu XY)
@@ -1629,7 +1680,7 @@ void ApplyBoneworksVRIK(Pose* pose, int n, const Pose& compToWorld, const Pose& 
         float pb[3] = { refXY.x, refXY.y, baseFloorZ - 55.0f };
         float hp[3] = {}, hn[3] = {}, ht = 1.0f;
         uintptr_t ha = 0;
-        if (WorldWallSweep(pawnU, pa, pb, 6.0f, hp, hn, &ht, &ha) && ht > 0.05f && hn[2] >= 0.72f) {
+        if (WorldFloorSweep(pawnU, pa, pb, 6.0f, hp, hn, &ht, &ha) && ht > 0.05f && hn[2] >= 0.72f) {
             Vec3 nrm = Norm({ hn[0], hn[1], hn[2] });
             if (nrm.z < 0.90f) {
                 float hL = sqrtf(nrm.x * nrm.x + nrm.y * nrm.y);
@@ -1647,6 +1698,7 @@ void ApplyBoneworksVRIK(Pose* pose, int n, const Pose& compToWorld, const Pose& 
     if (g_vrikFootPawn != g_pawn) {
         g_vrikFootPawn = g_pawn;
         g_vrikFoot[0].valid = g_vrikFoot[1].valid = false;
+        g_destLiveHeadH = 0.0f;
     }
 
     Vec3 footTargetW[2];
@@ -1726,18 +1778,41 @@ void ApplyBoneworksVRIK(Pose* pose, int n, const Pose& compToWorld, const Pose& 
             }
         }
 
-        for (int s = 0; s < 2; ++s) {
-            Vec3 groundedAnim = animAnkleW[s];
-            if (!inAir && !climbing) {
-                float soleW = (g_sk.legBind[s].ok ? g_sk.legBind[s].soleH : 14.0f) * scale;
-                Vec3 nrm;
-                float floorZ = sampleFloor(animAnkleW[s], soleW, nrm);
-                float animLift = fmaxf(animAnkleW[s].z - (baseFloorZ + soleW), 0.0f);
-                groundedAnim.z = fmaxf(floorZ + animLift, floorZ);
-                if (g_vrikStandW < 0.5f) footNormalW[s] = nrm;
+        {
+            static float s_destFiltFootZ[2] = {};
+            static bool s_destFiltFootValid[2] = { false, false };
+            static void* s_destFiltFootPawn = nullptr;
+            if (s_destFiltFootPawn != g_pawn) {
+                s_destFiltFootPawn = g_pawn;
+                s_destFiltFootValid[0] = s_destFiltFootValid[1] = false;
             }
-            footTargetW[s] = Add(Scale(groundedAnim, 1.0f - g_vrikStandW), Scale(g_vrikFoot[s].posW, g_vrikStandW));
-            footYawW[s] = bodyYawRad + remainderf(g_vrikFoot[s].yawRad - bodyYawRad, 6.2831853f) * g_vrikStandW;
+            for (int s = 0; s < 2; ++s) {
+                Vec3 groundedAnim = animAnkleW[s];
+                if (!inAir && !climbing) {
+                    float soleW = (g_sk.legBind[s].ok ? g_sk.legBind[s].soleH : 14.0f) * scale;
+                    Vec3 nrm;
+                    float floorZ = sampleFloor(animAnkleW[s], soleW, nrm);
+                    float animLift = fmaxf(animAnkleW[s].z - (baseFloorZ + soleW), 0.0f);
+                    groundedAnim.z = fmaxf(floorZ + animLift, floorZ);
+                    if (g_vrikStandW < 0.5f) footNormalW[s] = nrm;
+                }
+                footTargetW[s] = Add(Scale(groundedAnim, 1.0f - g_vrikStandW), Scale(g_vrikFoot[s].posW, g_vrikStandW));
+                footYawW[s] = bodyYawRad + remainderf(g_vrikFoot[s].yawRad - bodyYawRad, 6.2831853f) * g_vrikStandW;
+                if (IKIsDestroyer() && !inAir && !climbing && !g_vrikFoot[s].stepping) {
+                    if (!s_destFiltFootValid[s] || dt <= 0.0f) {
+                        s_destFiltFootZ[s] = footTargetW[s].z;
+                        s_destFiltFootValid[s] = true;
+                    } else {
+                        float dead = stickMoving ? 1.5f : 3.0f;
+                        if (fabsf(footTargetW[s].z - s_destFiltFootZ[s]) > dead) {
+                            s_destFiltFootZ[s] += (footTargetW[s].z - s_destFiltFootZ[s]) * fminf(dt / 0.06f, 1.0f);
+                        }
+                        footTargetW[s].z = s_destFiltFootZ[s];
+                    }
+                } else {
+                    s_destFiltFootValid[s] = false;
+                }
+            }
         }
         // Keep left & right feet evenly balanced when standing on uneven seams/steps (prevents crooked Destroyer stance)
         if (!inAir && !climbing && g_vrikStandW > 0.5f) {
@@ -1821,33 +1896,7 @@ void ApplyBoneworksVRIK(Pose* pose, int n, const Pose& compToWorld, const Pose& 
             footPitchDeg[1] += pitchAmt;
         }
 
-        // Keep standing/walking Destroyer pelvis raised enough for straight upright legs (zero fake crouch-knees!)
-        static float s_destLegStraightW = 0.0f;
-        static float s_destLegLogCur = -1.0f, s_destLegLogSw = -1.0f;
-        static void* s_destLegPawn = nullptr;
-        if (s_destLegPawn != g_pawn) { s_destLegPawn = g_pawn; s_destLegStraightW = 0.0f; s_destLegLogCur = -1.0f; s_destLegLogSw = -1.0f; }
-        float wantStraightExtraW = 0.0f;
-        if (IKIsDestroyer() && crouchC < 1.0f && !inAir && !climbing && !stomping) {
-            Vec3 t0Now = PointTo(compToWorld, pose[g_sk.thigh[0]].pos);
-            Vec3 t1Now = PointTo(compToWorld, pose[g_sk.thigh[1]].pos);
-            float curMaxD = fminf(Len(Sub(t0Now, footTargetW[0])), Len(Sub(t1Now, footTargetW[1])));
-            float wantD = leg * scale * (stickMoving ? 0.965f : 0.992f);
-            if (curMaxD < wantD) wantStraightExtraW = fminf(wantD - curMaxD, leg * scale * 0.42f);
-            if (fabsf(curMaxD - s_destLegLogCur) > 10.0f || fabsf(wantStraightExtraW - s_destLegLogSw) > 10.0f) {
-                s_destLegLogCur = curMaxD;
-                s_destLegLogSw = wantStraightExtraW;
-                Vec3 a0W = PointTo(compToWorld, pose[g_sk.ankle[0]].pos);
-                Vec3 hNow = (g_sk.head >= 0 && g_sk.head < n) ? PointTo(compToWorld, pose[g_sk.head].pos) : Vec3{};
-                Log("ik: destLeg leg=%.0f curMaxD=%.0f wantD=%.0f straightW=+%.1f crouchC=%.1f (T0z=%.0f A0z=%.0f F0z=%.0f Hz=%.0f eyeZ=%.0f)",
-                    leg * scale, curMaxD, wantD, wantStraightExtraW, crouchC, t0Now.z, a0W.z, footTargetW[0].z, hNow.z, g_viewPos.z);
-            }
-        }
-        if (dt > 0.0f) s_destLegStraightW += (wantStraightExtraW - s_destLegStraightW) * fminf(dt / 0.07f, 1.0f);
-        else s_destLegStraightW = wantStraightExtraW;
-        if (s_destLegStraightW > 0.5f) {
-            Vec3 liftV = Scale(upC, s_destLegStraightW / scale);
-            for (int i = 0; i < n; ++i) pose[i].pos = Add(pose[i].pos, liftV);
-        }
+        // (Closed-loop s_destLegStraightW feedback lift removed — upright leg height is driven open-loop via wantLiftC)
 
         // Solve BOTH legs via sagittal SolveVRLeg (always active on Destroyer so boots never sink underground while walking!)
         if (g_vrikStandW > 0.02f || g_vrikAirW > 0.02f || crouchC > 0.5f || landDip > 0.5f || IKIsDestroyer() || stomping) {
@@ -1917,6 +1966,21 @@ void ApplyBoneworksVRIK(Pose* pose, int n, const Pose& compToWorld, const Pose& 
                 int p = g_sk.parent[i];
                 upTree[i] = (i == g_sk.chest) || (p >= 0 && upTree[p] && i != g_sk.thigh[0] && i != g_sk.thigh[1]);
                 if (upTree[i]) pose[i].pos = Add(pose[i].pos, upShift);
+            }
+        }
+        if (IKIsDestroyer() && !inAir && !climbing && g_sk.head >= 0 && g_sk.head < n) {
+            Vec3 liveHeadW = PointTo(compToWorld, pose[g_sk.head].pos);
+            float groundZ = 0.5f * (footTargetW[0].z + footTargetW[1].z) - soleH0 * scale;
+            float liveH = (liveHeadW.z - groundZ) + crouchC * scale + landDip;
+            if (liveH > 400.0f && liveH < 2600.0f) {
+                if (g_destLiveHeadH <= 10.0f || dt <= 0.0f) g_destLiveHeadH = liveH;
+                else g_destLiveHeadH += (liveH - g_destLiveHeadH) * fminf(dt / 0.12f, 1.0f);
+            }
+            if (g_legDbgFrames > 0) {
+                Vec3 liveShW = (g_sk.arm[0].shoulder >= 0) ? PointTo(compToWorld, pose[g_sk.arm[0].shoulder].pos) : Vec3{};
+                Vec3 liveThW = PointTo(compToWorld, pose[g_sk.thigh[0]].pos);
+                Log("legdbg liveZ head=%.1f sh=%.1f th=%.1f ankTgt=%.1f gnd=%.1f liveH=%.1f smoothH=%.1f",
+                    liveHeadW.z, liveShW.z, liveThW.z, footTargetW[0].z, groundZ, liveH, g_destLiveHeadH);
             }
         }
     } else if (crouchC > 0.01f) {
@@ -2241,8 +2305,25 @@ void OnSkelPose(uint8_t* comp)
             ? atan2f(anim[g_sk.hips].ax[0].y, anim[g_sk.hips].ax[0].x) : 0.0f;
         float hipsFix = 0.0f;   // the yaw the game's aim offset gave the hips, turned back (step 2)
 
+        float _cd = 0, _cz = 0, _cy = 0, _cl = 0;
+        const bool cam3p = BossModeDebugCam3P(_cd, _cz, _cy, _cl);
         const bool xformOut = CameraTransformOutside();
-        const bool showFullBody = CameraCutsceneGlideOutside() || xformOut;
+        const bool showFullBody = CameraCutsceneGlideOutside() || xformOut || cam3p;
+        if (BossModeDebugTPose() && g_isDestroyer) {
+            for (int i = 0; i < n; ++i) pose[i] = RefCompPose(g_sk, i);
+            for (int i = 0; i < n; ++i) Store(pose[i], bases + i * 16);
+            g_destHandsValid = false;
+            g_destHandShow[0] = g_destHandShow[1] = false;
+            g_destRArmValid = false;
+            if (eye == 0) {
+                memcpy(g_frozen, pose, n * sizeof(Pose));
+                g_frozenCount = n;
+                g_frozenL2W = compToWorld;
+                g_frozenPawn = pawnNow;
+            }
+            posed++;
+            return;
+        }
         if (xformOut) {
             if (g_gun.entry) if (Att* r = FindAtt(g_gun.comp)) RestoreEntry(r, g_gun.entry);
             if (Att* ar = g_armComp ? FindAtt(g_armComp) : nullptr) {
@@ -2475,7 +2556,7 @@ void OnSkelPose(uint8_t* comp)
             if (g_cfg.autoScale && g_robotEye > 10.0f) {
                 float wsEye = g_robotEye / userEye;
                 float wsSpan = (g_robotSpan > 40.0f && g_cfg.userArmSpan > 0.9f) ? (g_robotSpan / g_cfg.userArmSpan) : wsEye;
-                float ws = fminf(fmaxf(fminf(wsEye, wsSpan * 0.95f), 110.0f), IKIsDestroyer() ? 1400.0f : 210.0f);
+                float ws = fminf(fmaxf(fminf(wsEye, wsSpan * 0.95f), 110.0f), IKIsDestroyer() ? 1400.0f : 290.0f);
                 static float logged;
                 if (fabsf(ws - logged) > logged * 0.03f) {
                     Log("ik: robot eye height %.0f units, player %.2f m (span %.2f m) -> world scale %.0f (arm span %.0f)",
@@ -2604,8 +2685,8 @@ void OnSkelPose(uint8_t* comp)
             }
             // the gun into its attachment, relative to the hand as posed (a blend below carries it along)
             if (g_gun.entry && gunArm && g_gun.posed) gunPlaced = PlaceGunEntry(pose);
-            // the arm model on the empty (or morphing!) right forearm (not while the right hand holds the melee weapon)
-            const bool showArmMorph = !(g_gunSide == 1 && gunArm) || (g_gunSide == 1 && g_morphArmPhase > 0.01f);
+            // the arm model on the empty (or morphing!) right forearm (disabled on Destroyer — mirrored native arm is used)
+            const bool showArmMorph = !g_isDestroyer && (!(g_gunSide == 1 && gunArm) || (g_gunSide == 1 && g_morphArmPhase > 0.01f));
             if (g_armEntry && solved[1] && showArmMorph && melee != 1 && g_padValid[1] && !WeaponsIsMeleeComp(g_armComp) && !WeaponsIsFlipped(g_armComp))
                 armPlaced = PlaceArmModel(pose);
             if (ikWeight < 1.0f)
@@ -2663,42 +2744,63 @@ void OnSkelPose(uint8_t* comp)
                 for (int s = 0; s < 2; s++) if (p == g_sk.arm[s].shoulder || p == g_sk.arm[s].elbow) inArm[i] = (int8_t)(s + 1);
                 if (!inArm[i]) inArm[i] = inArm[p];
             }
-            if (g_armDump && eye == 0 && (inArm[i] == 2 || inHand[i] == 2 || inHand[i] == -1 || i == g_sk.arm[1].elbow) && p >= 0) {
+            if (g_armDump && eye == 0 && (inArm[i] == 1 || inArm[i] == 2 || inHand[i] >= 1 || inHand[i] == -1 ||
+                i == g_sk.clav[0] || i == g_sk.clav[1] || i == g_sk.arm[0].shoulder || i == g_sk.arm[0].elbow ||
+                i == g_sk.arm[1].shoulder || i == g_sk.arm[1].elbow) && p >= 0) {
                 Pose l = Compose(anim[i], Inverse(anim[p]));
+                Vec3 wp = PointTo(compToWorld, pose[i].pos);
                 const wchar_t* nm = NameOf(BoneName(i));
-                Log("armdump %d %ls p%d arm%d hand%d armour%d: anim scale %.2f pos %.1f %.1f %.1f | ref pos %.1f %.1f %.1f",
-                    i, nm ? nm : L"?", p, inArm[i], inHand[i], g_sk.armour[i] ? 1 : 0, Len(l.ax[0]), l.pos.x, l.pos.y, l.pos.z,
-                    g_sk.ref[i].pos.x, g_sk.ref[i].pos.y, g_sk.ref[i].pos.z);
+                Log("armdump %d %ls p%d arm%d hand%d armour%d: anim %.1f %.1f %.1f | world %.0f %.0f %.0f | ref %.1f %.1f %.1f",
+                    i, nm ? nm : L"?", p, inArm[i], inHand[i], g_sk.armour[i] ? 1 : 0, l.pos.x, l.pos.y, l.pos.z,
+                    wp.x, wp.y, wp.z, g_sk.ref[i].pos.x, g_sk.ref[i].pos.y, g_sk.ref[i].pos.z);
             }
             // the clavicles keep their bind pose even though the torso they hang on is hidden (collapsed with it,
             // the shoulders and the top of the upper arms were gone)
             changed[i] = driven[i] || (g_sk.bindPose[i] && g_sk.group[i] == 0);
-            if (changed[i]) continue;
-            if (g_sk.armour[i] && p >= 0) {
-                const Pose* frame = &pose[p];
-                for (int s = 0; s < 2; s++)
-                    if (padsOn && g_padValid[s]) {
-                        if (p == g_sk.arm[s].shoulder) frame = &g_padFrame[s][0];
-                        if (p == g_sk.arm[s].elbow) frame = &g_padFrame[s][1];
-                    }
-                pose[i] = Compose(g_sk.ref[i], *frame);
-                changed[i] = true;
-                continue;
+            if (!changed[i]) {
+                if (g_sk.armour[i] && p >= 0) {
+                    const Pose* frame = &pose[p];
+                    for (int s = 0; s < 2; s++)
+                        if (padsOn && g_padValid[s]) {
+                            if (p == g_sk.arm[s].shoulder) frame = &g_padFrame[s][0];
+                            if (p == g_sk.arm[s].elbow) frame = &g_padFrame[s][1];
+                        }
+                    pose[i] = Compose(g_sk.ref[i], *frame);
+                    changed[i] = true;
+                } else if (inHand[i] > 0 && freeHand[inHand[i] - 1]) {
+                    pose[i] = Compose(g_sk.ref[i], pose[p]); changed[i] = true;
+                } else if (inHand[i] == 0 && inArm[i] > 0 && freeHand[inArm[i] - 1]) {
+                    // the parts on a free arm too: the gun animation folds the forearm into the gun
+                    pose[i] = Compose(g_sk.ref[i], pose[p]); changed[i] = true;
+                } else if (p >= 0 && changed[p]) {
+                    pose[i] = Compose(Compose(anim[i], Inverse(anim[p])), pose[p]); changed[i] = true;
+                }
             }
-            if (inHand[i] > 0 && freeHand[inHand[i] - 1]) { pose[i] = Compose(g_sk.ref[i], pose[p]); changed[i] = true; continue; }
-            // the parts on a free arm too: the gun animation folds the forearm into the gun (the empty right arm
-            // was thin and pointed; normal only for the moment a grenade's animation played)
-            if (inHand[i] == 0 && inArm[i] > 0 && freeHand[inArm[i] - 1]) { pose[i] = Compose(g_sk.ref[i], pose[p]); changed[i] = true; continue; }
-            if (p >= 0 && changed[p]) { pose[i] = Compose(Compose(anim[i], Inverse(anim[p])), pose[p]); changed[i] = true; }
             int cubeFace = -1;
             bool cubeHide = CameraCubemapOverride(cubeFace);
             // Destroyer uses a single welded 26-bone mesh: collapsing torso spine bones (group == 1)
-            // while Clavicle stays at 1.0 tears triangles across the shoulders. Hide only the head
-            // and raise/advance the camera above the collar.
-            const bool destHide = g_isDestroyer && (i == g_sk.head);
+            // while Clavicle stays at 1.0 tears triangles across the shoulders. Hide Head (and Neck if
+            // neither clavicle hangs directly off it) even when head-look drove pose[head], and log once.
+            const bool destNeck = g_isDestroyer && (i == g_sk.spine[2]) &&
+                (g_sk.clav[0] < 0 || g_sk.parent[g_sk.clav[0]] != i) &&
+                (g_sk.clav[1] < 0 || g_sk.parent[g_sk.clav[1]] != i);
+            const bool destHide = g_isDestroyer && (i == g_sk.head || destNeck);
             bool hide = cubeHide || (!showFullBody && (destHide || i == g_sk.head ||
                 (!g_isDestroyer && ((g_sk.group[i] == 1 && g_cfg.showBody < 2) || (g_sk.group[i] == 2 && g_cfg.showBody == 0)))));
-            if (hide) { for (auto& a : pose[i].ax) a = Scale(a, 1e-4f); changed[i] = true; }
+            if (hide) {
+                if (g_isDestroyer && eye == 0 && i == g_sk.head) {
+                    static void* s_hidLoggedPawn = nullptr;
+                    if (s_hidLoggedPawn != g_pawn) {
+                        s_hidLoggedPawn = g_pawn;
+                        Log("ik: dest 1P hide head=%d neck=%d(destNeck=%d) clavP=(%d,%d)",
+                            g_sk.head, g_sk.spine[2], destNeck ? 1 : 0,
+                            g_sk.clav[0] >= 0 ? g_sk.parent[g_sk.clav[0]] : -1,
+                            g_sk.clav[1] >= 0 ? g_sk.parent[g_sk.clav[1]] : -1);
+                    }
+                }
+                for (auto& a : pose[i].ax) a = Scale(a, 1e-4f);
+                changed[i] = true;
+            }
         }
         {
             int cubeFace = -1;
@@ -2883,10 +2985,10 @@ void OnSkelPose(uint8_t* comp)
             const Arm& a = g_sk.arm[s];
             Vec3 rawHandW  = PointTo(compToWorld, pose[a.hand].pos);
             Vec3 rawElbowW = (a.elbow >= 0) ? PointTo(compToWorld, pose[a.elbow].pos) : rawHandW;
-            // Seat Megatron's articulated wrist cuff 30 uu back over Destroyer's forearm cuff at 1.05x so the seam overlaps cleanly
+            // Seat articulated wrist cuff 10 uu back over Destroyer's forearm cuff so bent wrists stay cleanly visible
             Vec3 toElbW = Sub(rawElbowW, rawHandW);
             float toElbL = Len(toElbW);
-            g_destHandPosW[s] = (toElbL > 5.0f) ? Add(rawHandW, Scale(toElbW, 30.0f / toElbL)) : rawHandW;
+            g_destHandPosW[s] = (toElbL > 5.0f) ? Add(rawHandW, Scale(toElbW, 10.0f / toElbL)) : rawHandW;
             g_destElbowPosW[s] = rawElbowW;
             for (int k = 0; k < 3; ++k) g_destHandCtrlW[s][k] = Norm(g_hand[s].ax[k]);
             float destForeW = (a.elbow >= 0)
@@ -2897,8 +2999,8 @@ void OnSkelPose(uint8_t* comp)
                 : g_destLActor.ds.foreLen[s];
             if (donorFore < 20.0f && g_destLActor.ds.foreLen[0] >= 20.0f) donorFore = g_destLActor.ds.foreLen[0];
             donorFore = fmaxf(donorFore, 20.0f);
-            float baseRatio = fminf(fmaxf(destForeW / donorFore, 1.0f), 11.0f);
-            g_destHandScaleW[s] = baseRatio * 1.05f;
+            float baseRatio = fminf(fmaxf(destForeW / donorFore, 0.8f), 8.0f);
+            g_destHandScaleW[s] = baseRatio * 0.92f;
 
             float curl[4] = {};
             if (g_cfg.fingerPoses) {
@@ -2966,11 +3068,16 @@ void OnSkelPose(uint8_t* comp)
         }
         if (eye == 0) g_armDump = 0;
         for (int i = 0; i < n; i++) Store(pose[i], bases + i * 16);
-        // Synchronously re-pose mirrored right arm & articulated hands on the EXACT same frame (eliminates 1-frame jitter!)
+        if (g_legDbgFrames > 0 && g_isDestroyer && n >= 6) {
+            auto bscS = [&](int b) { return Len(Load(bases + b * 16).ax[0]); };
+            Log("legdbg poststore f=%ld eye=%d bases=%p sp3=%.4f nk4=%.4f hd5=%.4f full=%d",
+                gfNow, eye, bases, bscS(3), bscS(4), bscS(5), showFullBody ? 1 : 0);
+        }
+        // Synchronously re-pose mirrored right arm & articulated hands on the EXACT same frame (eliminates 1-frame jitter & ensures instant collapse when hidden!)
         if (g_isDestroyer && !IKPawnIsVehicle()) {
-            if (g_destRArmMirror.comp && g_destRArmValid) PoseDestroyerRightArmMirror(g_destRArmMirror);
-            if (g_destLActor.comp && g_destHandsValid) PoseDestroyerHandsComp(g_destLActor, g_destRActor.comp ? 1 : 3);
-            if (g_destRActor.comp && g_destHandsValid) PoseDestroyerHandsComp(g_destRActor, 2);
+            if (g_destRArmMirror.comp) PoseDestroyerRightArmMirror(g_destRArmMirror);
+            if (g_destLActor.comp) PoseDestroyerHandsComp(g_destLActor, g_destRActor.comp ? 1 : 3);
+            if (g_destRActor.comp) PoseDestroyerHandsComp(g_destRActor, 2);
         }
         if (g_legDbgFrames > 0) {
             int pYawU = *(int*)((uint8_t*)g_pawn + kActorRotation + 4);
@@ -4058,7 +4165,7 @@ static void OnRemotePawnSmooth(uint8_t* comp)
     const float yawFromLast = fabsf(WrapPi(actualYaw - st.lastYaw));
     if (moveFromLast > 0.15f || yawFromLast > 0.002f) {
         const float rawSpan = (float)(nowSec - st.lastChangeSec);
-        if (rawSpan >= 0.006f && rawSpan <= 0.14f) {
+        if (rawSpan >= 0.006f && rawSpan <= 0.22f) {
             st.emaSpan = st.emaSpan * 0.80f + rawSpan * 0.20f;
         } else if (st.count > 0) {
             const SmoothSample& newest = st.At(st.count - 1);
@@ -4073,7 +4180,7 @@ static void OnRemotePawnSmooth(uint8_t* comp)
         st.lastChangeSec = nowSec;
     }
 
-    const float wantDelay = (st.emaSpan < 0.020f) ? 0.0f : std::min(std::max(st.emaSpan * 1.05f, 0.016f), 0.045f);
+    const float wantDelay = (st.emaSpan < 0.018f) ? 0.0f : std::min(std::max(st.emaSpan * 1.15f, 0.016f), 0.085f);
     st.smoothDelay += (wantDelay - st.smoothDelay) * std::min(std::max(dt * 3.5f, 0.0f), 0.25f);
 
     const double targetRT = nowSec - (double)st.smoothDelay;
@@ -4109,7 +4216,7 @@ static void OnRemotePawnSmooth(uint8_t* comp)
 
     Vec3 worldDelta = Sub(visPos, actualPos);
     const float wLen = Len(worldDelta);
-    if (wLen > 65.0f) worldDelta = Scale(worldDelta, 65.0f / wLen);
+    if (wLen > 220.0f) worldDelta = Scale(worldDelta, 220.0f / wLen);
     float deltaYaw = WrapPi(visYaw - actualYaw);
     deltaYaw = std::min(std::max(deltaYaw, -0.8f), 0.8f);
 
@@ -4319,9 +4426,17 @@ static void ApplyDestroyerSkeletonOverrides(uint8_t* comp)
                 static uint8_t* s_logTurComp = nullptr;
                 if (s_logTurComp != comp) {
                     s_logTurComp = comp;
-                    Log("ik: dest tank turret basis cUp=(%.2f %.2f %.2f) cRight=(%.2f %.2f %.2f) pawnYaw=%.1f compAx0=(%.2f %.2f %.2f)",
+                    uint32_t fl = *(const uint32_t*)(comp + 0x2B8);
+                    uint32_t paInst = *(const uint32_t*)(comp + 0x1DC);
+                    float paW = *(const float*)(comp + 0x1E0);
+                    float z1 = (n > 1) ? bases[1 * 16 + 14] : 0.0f;
+                    float z2 = (n > 2) ? bases[2 * 16 + 14] : 0.0f;
+                    float z3 = (n > 3) ? bases[3 * 16 + 14] : 0.0f;
+                    float z16 = (n > 16) ? bases[16 * 16 + 14] : 0.0f;
+                    Log("ik: dest tank turret basis cUp=(%.2f %.2f %.2f) cRight=(%.2f %.2f %.2f) pawnYaw=%.1f compAx0=(%.2f %.2f %.2f) flags=%08X fullW=%d paInst=%08X paW=%.2f bz=(%.1f,%.1f,%.1f,%.1f)",
                         cUp.x, cUp.y, cUp.z, cRight.x, cRight.y, cRight.z,
-                        pawnYawW * 57.29578f, l2wN[0].x, l2wN[0].y, l2wN[0].z);
+                        pawnYawW * 57.29578f, l2wN[0].x, l2wN[0].y, l2wN[0].z,
+                        fl, (fl & 0x8000u) ? 1 : 0, paInst, paW, z1, z2, z3, z16);
                 }
 
                 float dYaw = WrapPi(turYawW - pawnYawW);
@@ -4403,7 +4518,9 @@ static void SetDonorActorHidden(uintptr_t actor, bool hidden)
 {
     if (!actor || !IsLiveObject(actor)) return;
     static uintptr_t s_fnSetHidden = 0;
-    if (!s_fnSetHidden || !IsLiveObject(s_fnSetHidden)) {
+    static bool s_searched = false;
+    if (!s_searched || (s_fnSetHidden && !IsLiveObject(s_fnSetHidden))) {
+        s_searched = true;
         uintptr_t fnCls = FindObject("Function", FindObject("Class"));
         s_fnSetHidden = fnCls ? FindObject("Engine.Actor.SetHidden", fnCls) : 0;
     }
@@ -4574,17 +4691,23 @@ static void EnsureOneDonorActor(DonorHandActor& ha, uint8_t* pawn, uint8_t* main
     static int oCompTrans = -2, oCompRot = -2, oCompScale = -2, oCompScale3D = -2;
     static int oCompHid = -2, oOwnerNoSee = -2, oOnlyOwner = -2, oBoundsScale = -2;
     static int oAllowCullVol = -2, oCachedMaxDraw = -2, oLdMaxDraw = -2, oUseAsOcc = -2, oIgnOwnerHid = -2;
+    static int oAllowApproxOcc = -2, oIgnNearPlane = -2, oPrecompShad = -2, oIgnCtrlNotRend = -2, oForcedLod = -2, oMinDistKin = -2;
     static int oUpdNotRend = -2, oNoSkelUpd = -2, oForceRef = -2, oFixedBnd = -2, oNeedsReatt = -2;
+    static int oPrimCol = -2, oPrimBlk = -2, oPrimZ = -2, oPrimNZ = -2, oPrimRB = -2, oActWorldCol = -2, oActProj = -2;
     static uint32_t mCollide = 0, mBlock = 0, mHidden = 0, mStatic = 0;
     static uint32_t mCompHid = 0, mOwnerNoSee = 0, mOnlyOwner = 0;
     static uint32_t mAllowCullVol = 0, mUseAsOcc = 0, mIgnOwnerHid = 0;
+    static uint32_t mAllowApproxOcc = 0, mIgnNearPlane = 0, mPrecompShad = 0, mIgnCtrlNotRend = 0;
     static uint32_t mUpdNotRend = 0, mNoSkelUpd = 0, mForceRef = 0, mFixedBnd = 0, mNeedsReatt = 0;
+    static uint32_t mPrimCol = 0, mPrimBlk = 0, mPrimZ = 0, mPrimNZ = 0, mPrimRB = 0, mActWorldCol = 0, mActProj = 0;
     if (oSmc == -2) {
         oSmc         = PropOffset("Engine.SkeletalMeshActor.SkeletalMeshComponent");
         oDrawScale   = PropOffset("Engine.Actor.DrawScale");
         oDrawScale3D = PropOffset("Engine.Actor.DrawScale3D");
         oCollide     = PropOffset("Engine.Actor.bCollideActors", &mCollide);
         oBlock       = PropOffset("Engine.Actor.bBlockActors", &mBlock);
+        oActWorldCol = PropOffset("Engine.Actor.bCollideWorld", &mActWorldCol);
+        oActProj     = PropOffset("Engine.Actor.bProjTarget", &mActProj);
         oHidden      = PropOffset("Engine.Actor.bHidden", &mHidden);
         oStatic      = PropOffset("Engine.Actor.bStatic", &mStatic);
         oLife        = PropOffset("Engine.Actor.LifeSpan");
@@ -4599,16 +4722,27 @@ static void EnsureOneDonorActor(DonorHandActor& ha, uint8_t* pawn, uint8_t* main
         oOwnerNoSee  = PropOffset("Engine.PrimitiveComponent.bOwnerNoSee", &mOwnerNoSee);
         oOnlyOwner   = PropOffset("Engine.PrimitiveComponent.bOnlyOwnerSee", &mOnlyOwner);
         oBoundsScale = PropOffset("Engine.PrimitiveComponent.BoundsScale");
-        oAllowCullVol  = PropOffset("Engine.PrimitiveComponent.bAllowCullDistanceVolume", &mAllowCullVol);
-        oCachedMaxDraw = PropOffset("Engine.PrimitiveComponent.CachedMaxDrawDistance");
-        oLdMaxDraw     = PropOffset("Engine.PrimitiveComponent.LDMaxDrawDistance");
-        oUseAsOcc      = PropOffset("Engine.PrimitiveComponent.bUseAsOccluder", &mUseAsOcc);
-        oIgnOwnerHid   = PropOffset("Engine.PrimitiveComponent.bIgnoreOwnerHidden", &mIgnOwnerHid);
-        oUpdNotRend  = PropOffset("Engine.SkeletalMeshComponent.bUpdateSkelWhenNotRendered", &mUpdNotRend);
-        oNoSkelUpd   = PropOffset("Engine.SkeletalMeshComponent.bNoSkeletonUpdate", &mNoSkelUpd);
-        oForceRef    = PropOffset("Engine.SkeletalMeshComponent.bForceRefpose", &mForceRef);
-        oFixedBnd    = PropOffset("Engine.SkeletalMeshComponent.bComponentUseFixedSkelBounds", &mFixedBnd);
-        oNeedsReatt  = PropOffset("Engine.ActorComponent.bNeedsReattach", &mNeedsReatt);
+        oAllowCullVol   = PropOffset("Engine.PrimitiveComponent.bAllowCullDistanceVolume", &mAllowCullVol);
+        oAllowApproxOcc = PropOffset("Engine.PrimitiveComponent.bAllowApproximateOcclusion", &mAllowApproxOcc);
+        oIgnNearPlane   = PropOffset("Engine.PrimitiveComponent.bIgnoreNearPlaneIntersection", &mIgnNearPlane);
+        oPrecompShad    = PropOffset("Engine.PrimitiveComponent.bUsePrecomputedShadows", &mPrecompShad);
+        oCachedMaxDraw  = PropOffset("Engine.PrimitiveComponent.CachedMaxDrawDistance");
+        oLdMaxDraw      = PropOffset("Engine.PrimitiveComponent.LDMaxDrawDistance");
+        oUseAsOcc       = PropOffset("Engine.PrimitiveComponent.bUseAsOccluder", &mUseAsOcc);
+        oIgnOwnerHid    = PropOffset("Engine.PrimitiveComponent.bIgnoreOwnerHidden", &mIgnOwnerHid);
+        oPrimCol        = PropOffset("Engine.PrimitiveComponent.CollideActors", &mPrimCol);
+        oPrimBlk        = PropOffset("Engine.PrimitiveComponent.BlockActors", &mPrimBlk);
+        oPrimZ          = PropOffset("Engine.PrimitiveComponent.BlockZeroExtent", &mPrimZ);
+        oPrimNZ         = PropOffset("Engine.PrimitiveComponent.BlockNonZeroExtent", &mPrimNZ);
+        oPrimRB         = PropOffset("Engine.PrimitiveComponent.BlockRigidBody", &mPrimRB);
+        oUpdNotRend     = PropOffset("Engine.SkeletalMeshComponent.bUpdateSkelWhenNotRendered", &mUpdNotRend);
+        oIgnCtrlNotRend = PropOffset("Engine.SkeletalMeshComponent.bIgnoreControllersWhenNotRendered", &mIgnCtrlNotRend);
+        oForcedLod      = PropOffset("Engine.SkeletalMeshComponent.ForcedLodModel");
+        oMinDistKin     = PropOffset("Engine.SkeletalMeshComponent.MinDistFactorForKinematicUpdate");
+        oNoSkelUpd      = PropOffset("Engine.SkeletalMeshComponent.bNoSkeletonUpdate", &mNoSkelUpd);
+        oForceRef       = PropOffset("Engine.SkeletalMeshComponent.bForceRefpose", &mForceRef);
+        oFixedBnd       = PropOffset("Engine.SkeletalMeshComponent.bComponentUseFixedSkelBounds", &mFixedBnd);
+        oNeedsReatt     = PropOffset("Engine.ActorComponent.bNeedsReattach", &mNeedsReatt);
     }
 
     if (ha.actor && (!IsLiveObject(ha.actor) || ha.pawn != pawn || ha.skel != donorSkel || ha.mirrorLtoR != mirrorY))
@@ -4617,6 +4751,15 @@ static void EnsureOneDonorActor(DonorHandActor& ha, uint8_t* pawn, uint8_t* main
     const bool isMirrorOwnArm = (tag && !strcmp(tag, "R_arm_mirror"));
     Vec3f targetLoc = {};
     ReadActorLocation(pawn, targetLoc);
+    targetLoc.z += 1100.0f;
+    if (isMirrorOwnArm && g_destRArmValid) {
+        targetLoc = { g_destRArmElbowW.pos.x, g_destRArmElbowW.pos.y, g_destRArmElbowW.pos.z };
+    } else if (!isMirrorOwnArm && g_destHandsValid) {
+        const int sIdx = (mirrorY || sideMask == 2) ? 1 : 0;
+        if (g_destHandShow[sIdx]) {
+            targetLoc = { g_destHandPosW[sIdx].x, g_destHandPosW[sIdx].y, g_destHandPosW[sIdx].z };
+        }
+    }
 
     if (!ha.actor) {
         static uintptr_t s_clsSkelMesh = 0;
@@ -4649,17 +4792,35 @@ static void EnsureOneDonorActor(DonorHandActor& ha, uint8_t* pawn, uint8_t* main
         }
         if (tweakDefBnd) {
             origDefBndScale = *(const float*)(s_defSmc + oBoundsScale);
-            *(volatile float*)(s_defSmc + oBoundsScale) = 1000.0f;
+            *(volatile float*)(s_defSmc + oBoundsScale) = 12.0f;
         }
-        uint32_t origDefFixed = 0;
+        uint32_t origDefFixed = 0, origDefApprox = 0, origDefNear = 0, origDefPrecomp = 0;
         const bool tweakDefFixed = (s_defSmc && oFixedBnd >= 0 && mFixedBnd);
+        const bool tweakDefApprox = (s_defSmc && oAllowApproxOcc >= 0 && mAllowApproxOcc);
+        const bool tweakDefNear = (s_defSmc && oIgnNearPlane >= 0 && mIgnNearPlane);
+        const bool tweakDefPrecomp = (s_defSmc && oPrecompShad >= 0 && mPrecompShad);
         if (tweakDefFixed) {
             origDefFixed = *(const uint32_t*)(s_defSmc + oFixedBnd);
             *(volatile uint32_t*)(s_defSmc + oFixedBnd) = origDefFixed | mFixedBnd;
         }
+        if (tweakDefApprox) {
+            origDefApprox = *(const uint32_t*)(s_defSmc + oAllowApproxOcc);
+            *(volatile uint32_t*)(s_defSmc + oAllowApproxOcc) = origDefApprox & ~mAllowApproxOcc;
+        }
+        if (tweakDefNear) {
+            origDefNear = *(const uint32_t*)(s_defSmc + oIgnNearPlane);
+            *(volatile uint32_t*)(s_defSmc + oIgnNearPlane) = origDefNear | mIgnNearPlane;
+        }
+        if (tweakDefPrecomp) {
+            origDefPrecomp = *(const uint32_t*)(s_defSmc + oPrecompShad);
+            *(volatile uint32_t*)(s_defSmc + oPrecompShad) = origDefPrecomp & ~mPrecompShad;
+        }
         if (s_defSmc) *(volatile uint32_t*)(s_defSmc + kCompSkelMesh) = (uint32_t)(uintptr_t)donorSkel;
         uintptr_t act = EngineSpawnActor(s_cls, &targetLoc.x, rot, 0, true);
         if (s_defSmc) *(volatile uint32_t*)(s_defSmc + kCompSkelMesh) = origDefMesh;
+        if (tweakDefPrecomp) *(volatile uint32_t*)(s_defSmc + oPrecompShad) = origDefPrecomp;
+        if (tweakDefNear) *(volatile uint32_t*)(s_defSmc + oIgnNearPlane) = origDefNear;
+        if (tweakDefApprox) *(volatile uint32_t*)(s_defSmc + oAllowApproxOcc) = origDefApprox;
         if (tweakDefFixed) *(volatile uint32_t*)(s_defSmc + oFixedBnd) = origDefFixed;
         if (tweakDefBnd) *(volatile float*)(s_defSmc + oBoundsScale) = origDefBndScale;
         if (tweakDefDs3) memcpy((void*)(s_defActor + oDrawScale3D), origDefDs3, 12);
@@ -4675,8 +4836,10 @@ static void EnsureOneDonorActor(DonorHandActor& ha, uint8_t* pawn, uint8_t* main
         if (oStatic >= 0 && mStatic)   *(volatile uint32_t*)(act + oStatic) &= ~mStatic;
         if (oHidden >= 0 && mHidden)   *(volatile uint32_t*)(act + oHidden) &= ~mHidden;
         if (oLife >= 0) *(volatile float*)(act + oLife) = 0.0f;
-        if (oCollide >= 0 && mCollide) *(volatile uint32_t*)(act + oCollide) &= ~mCollide;
-        if (oBlock >= 0 && mBlock)     *(volatile uint32_t*)(act + oBlock) &= ~mBlock;
+        if (oCollide >= 0 && mCollide)     *(volatile uint32_t*)(act + oCollide) &= ~mCollide;
+        if (oBlock >= 0 && mBlock)         *(volatile uint32_t*)(act + oBlock) &= ~mBlock;
+        if (oActWorldCol >= 0 && mActWorldCol) *(volatile uint32_t*)(act + oActWorldCol) &= ~mActWorldCol;
+        if (oActProj >= 0 && mActProj)     *(volatile uint32_t*)(act + oActProj) &= ~mActProj;
         const float initArmScale = isMirrorOwnArm && g_destMainL2WValid ? fminf(fmaxf(Len(g_destMainL2W.ax[0]), 0.5f), 2.5f) : 1.0f;
         if (oDrawScale >= 0) *(volatile float*)(act + oDrawScale) = initArmScale;
         if (oDrawScale3D >= 0) {
@@ -4687,16 +4850,27 @@ static void EnsureOneDonorActor(DonorHandActor& ha, uint8_t* pawn, uint8_t* main
         if (!mcomp || !IsLiveObject((uintptr_t)mcomp)) return;
         if (*(uint8_t**)(mcomp + kCompSkelMesh) != donorSkel)
             *(uint8_t**)(mcomp + kCompSkelMesh) = donorSkel;
-        if (oBoundsScale >= 0) *(volatile float*)(mcomp + oBoundsScale) = 1000.0f;
+        if (oBoundsScale >= 0) *(volatile float*)(mcomp + oBoundsScale) = 12.0f;
         if (oAllowCullVol >= 0 && mAllowCullVol) *(volatile uint32_t*)(mcomp + oAllowCullVol) &= ~mAllowCullVol;
+        if (oAllowApproxOcc >= 0 && mAllowApproxOcc) *(volatile uint32_t*)(mcomp + oAllowApproxOcc) &= ~mAllowApproxOcc;
+        if (oIgnNearPlane >= 0 && mIgnNearPlane) *(volatile uint32_t*)(mcomp + oIgnNearPlane) |= mIgnNearPlane;
+        if (oPrecompShad >= 0 && mPrecompShad) *(volatile uint32_t*)(mcomp + oPrecompShad) &= ~mPrecompShad;
         if (oCachedMaxDraw >= 0) *(volatile float*)(mcomp + oCachedMaxDraw) = 0.0f;
         if (oLdMaxDraw >= 0)     *(volatile float*)(mcomp + oLdMaxDraw) = 0.0f;
         if (oUseAsOcc >= 0 && mUseAsOcc)         *(volatile uint32_t*)(mcomp + oUseAsOcc) &= ~mUseAsOcc;
         if (oIgnOwnerHid >= 0 && mIgnOwnerHid)   *(volatile uint32_t*)(mcomp + oIgnOwnerHid) |= mIgnOwnerHid;
+        if (oPrimCol >= 0 && mPrimCol)           *(volatile uint32_t*)(mcomp + oPrimCol) &= ~mPrimCol;
+        if (oPrimBlk >= 0 && mPrimBlk)           *(volatile uint32_t*)(mcomp + oPrimBlk) &= ~mPrimBlk;
+        if (oPrimZ >= 0 && mPrimZ)               *(volatile uint32_t*)(mcomp + oPrimZ) &= ~mPrimZ;
+        if (oPrimNZ >= 0 && mPrimNZ)             *(volatile uint32_t*)(mcomp + oPrimNZ) &= ~mPrimNZ;
+        if (oPrimRB >= 0 && mPrimRB)             *(volatile uint32_t*)(mcomp + oPrimRB) &= ~mPrimRB;
         if (oCompHid >= 0 && mCompHid)       *(volatile uint32_t*)(mcomp + oCompHid) &= ~mCompHid;
         if (oOwnerNoSee >= 0 && mOwnerNoSee) *(volatile uint32_t*)(mcomp + oOwnerNoSee) &= ~mOwnerNoSee;
         if (oOnlyOwner >= 0 && mOnlyOwner)   *(volatile uint32_t*)(mcomp + oOnlyOwner) &= ~mOnlyOwner;
         if (oUpdNotRend >= 0 && mUpdNotRend) *(volatile uint32_t*)(mcomp + oUpdNotRend) |= mUpdNotRend;
+        if (oIgnCtrlNotRend >= 0 && mIgnCtrlNotRend) *(volatile uint32_t*)(mcomp + oIgnCtrlNotRend) &= ~mIgnCtrlNotRend;
+        if (oForcedLod >= 0) *(volatile int32_t*)(mcomp + oForcedLod) = 1;
+        if (oMinDistKin >= 0) *(volatile float*)(mcomp + oMinDistKin) = 0.0f;
         if (oNoSkelUpd >= 0 && mNoSkelUpd)   *(volatile uint32_t*)(mcomp + oNoSkelUpd) &= ~mNoSkelUpd;
         if (oForceRef >= 0 && mForceRef)     *(volatile uint32_t*)(mcomp + oForceRef) &= ~mForceRef;
         if (oFixedBnd >= 0 && mFixedBnd)     *(volatile uint32_t*)(mcomp + oFixedBnd) |= mFixedBnd;
@@ -4715,9 +4889,11 @@ static void EnsureOneDonorActor(DonorHandActor& ha, uint8_t* pawn, uint8_t* main
     if (!ha.actor || !ha.comp || !IsLiveObject(ha.actor) || !IsLiveObject((uintptr_t)ha.comp))
         return;
 
+    bool justUnhid = false;
     if (ha.hidden) {
         SetDonorActorHidden(ha.actor, false);
         ha.hidden = false;
+        justUnhid = true;
     }
     *(uint32_t*)(ha.comp + kCompFlags) &= ~kHiddenGame;
     *(volatile uint32_t*)(ha.actor + 0x78u) &= ~5u;   // clear bStatic + bHidden fallback
@@ -4740,8 +4916,11 @@ static void EnsureOneDonorActor(DonorHandActor& ha, uint8_t* pawn, uint8_t* main
     }
     if (oCompScale >= 0) *(float*)(ha.comp + oCompScale) = 1.0f;
     *(float*)(ha.comp + kCompScale) = 1.0f;
-    if (oBoundsScale >= 0) *(float*)(ha.comp + oBoundsScale) = 1000.0f;
+    if (oBoundsScale >= 0) *(float*)(ha.comp + oBoundsScale) = 12.0f;
     if (oAllowCullVol >= 0 && mAllowCullVol) *(volatile uint32_t*)(ha.comp + oAllowCullVol) &= ~mAllowCullVol;
+    if (oAllowApproxOcc >= 0 && mAllowApproxOcc) *(volatile uint32_t*)(ha.comp + oAllowApproxOcc) &= ~mAllowApproxOcc;
+    if (oIgnNearPlane >= 0 && mIgnNearPlane) *(volatile uint32_t*)(ha.comp + oIgnNearPlane) |= mIgnNearPlane;
+    if (oPrecompShad >= 0 && mPrecompShad) *(volatile uint32_t*)(ha.comp + oPrecompShad) &= ~mPrecompShad;
     if (oCachedMaxDraw >= 0) *(volatile float*)(ha.comp + oCachedMaxDraw) = 0.0f;
     if (oLdMaxDraw >= 0)     *(volatile float*)(ha.comp + oLdMaxDraw) = 0.0f;
     if (oUseAsOcc >= 0 && mUseAsOcc)         *(volatile uint32_t*)(ha.comp + oUseAsOcc) &= ~mUseAsOcc;
@@ -4751,23 +4930,26 @@ static void EnsureOneDonorActor(DonorHandActor& ha, uint8_t* pawn, uint8_t* main
         memcpy(ha.comp + oCompScale3D, cs3, 12);
     }
     if (oUpdNotRend >= 0 && mUpdNotRend) *(volatile uint32_t*)(ha.comp + oUpdNotRend) |= mUpdNotRend;
+    if (oIgnCtrlNotRend >= 0 && mIgnCtrlNotRend) *(volatile uint32_t*)(ha.comp + oIgnCtrlNotRend) &= ~mIgnCtrlNotRend;
+    if (oForcedLod >= 0) *(volatile int32_t*)(ha.comp + oForcedLod) = 1;
+    if (oMinDistKin >= 0) *(volatile float*)(ha.comp + oMinDistKin) = 0.0f;
     if (oNoSkelUpd >= 0 && mNoSkelUpd)   *(volatile uint32_t*)(ha.comp + oNoSkelUpd) &= ~mNoSkelUpd;
     if (oForceRef >= 0 && mForceRef)     *(volatile uint32_t*)(ha.comp + oForceRef) &= ~mForceRef;
     if (oFixedBnd >= 0 && mFixedBnd)     *(volatile uint32_t*)(ha.comp + oFixedBnd) |= mFixedBnd;
     if (oCompTrans >= 0) { float z3[3] = {}; memcpy(ha.comp + oCompTrans, z3, 12); }
     if (oCompRot >= 0)   { int r3[3] = {};   memcpy(ha.comp + oCompRot, r3, 12); }
+    if (justUnhid && oNeedsReatt >= 0 && mNeedsReatt) *(volatile uint32_t*)(ha.comp + oNeedsReatt) |= mNeedsReatt;
 
     Vec3f curActLoc = {};
-    const bool needMove = !ReadActorLocation((void*)ha.actor, curActLoc) ||
-        hypotf(curActLoc.x - targetLoc.x, curActLoc.y - targetLoc.y) > 450.0f ||
-        fabsf(curActLoc.z - targetLoc.z) > 250.0f;
+    const bool haveLoc = ReadActorLocation((void*)ha.actor, curActLoc);
+    const float mdx = curActLoc.x - targetLoc.x, mdy = curActLoc.y - targetLoc.y, mdz = curActLoc.z - targetLoc.z;
+    const bool needMove = !haveLoc || (mdx * mdx + mdy * mdy + mdz * mdz) > (200.0f * 200.0f);
     if (needMove) {
         MoveActorTo((void*)ha.actor, &targetLoc.x, true);
-        if (oNeedsReatt >= 0 && mNeedsReatt) *(volatile uint32_t*)(ha.comp + oNeedsReatt) |= mNeedsReatt;
         if (isMirrorOwnArm) PoseDestroyerRightArmMirror(ha);
         else PoseDestroyerHandsComp(ha, sideMask);
     }
-    float bnd[7] = { targetLoc.x, targetLoc.y, targetLoc.z, 8000.0f, 8000.0f, 8000.0f, 14000.0f };
+    float bnd[7] = { targetLoc.x, targetLoc.y, targetLoc.z, 1500.0f, 1500.0f, 1500.0f, 2500.0f };
     memcpy(ha.comp + kCompBounds, bnd, sizeof(bnd));
 }
 
@@ -4922,7 +5104,7 @@ static void PoseDestroyerHandsComp(DonorHandActor& ha, int sideMask)
         for (int i = 0; i < n; ++i) Store(dpose[i], bases + i * 16);
 
         const Vec3& bw = g_destHandPosW[fallbackSide];
-        float bnd[7] = { bw.x, bw.y, bw.z, 4000.0f, 4000.0f, 4000.0f, 7000.0f };
+        float bnd[7] = { bw.x, bw.y, bw.z, 1500.0f, 1500.0f, 1500.0f, 2500.0f };
         memcpy(comp + kCompBounds, bnd, sizeof(bnd));
 
         for (int loopIdx = 0; loopIdx < 2; ++loopIdx) {
@@ -5011,7 +5193,7 @@ static void PoseDestroyerRightArmMirror(DonorHandActor& ha)
             Vec3 bendCross = Cross(wantU, wantF);
             if (Len(bendCross) > 1e-2f) wantHinge = Norm(bendCross);
         }
-        const float kDestEmptyArmCross = 0.72f;
+        const float kDestEmptyArmCross = 0.85f;
         if (Len(bindU) > 1.0f && Len(wantU) > 1.0f) {
             Vec3 up0[3], up1[3];
             safeBendFrame(bindU, bindHinge, up0);
@@ -5056,18 +5238,18 @@ static void PoseDestroyerRightArmMirror(DonorHandActor& ha)
                 inMirArm[i] = true;
             }
         }
-        // Taper mirrored native wrist cuff identically to left arm (align with elbow at 0.28x, tucked 32 uu back)
-        Vec3 haTuck = haC;
-        float wantFLen = Len(wantF);
-        if (wantFLen > 4.0f) haTuck = Add(haC, Scale(Sub(elC, haC), fminf(32.0f, wantFLen * 0.22f) / wantFLen));
-        mpose[la.hand].pos = haTuck;
-        {
+        if (g_destRArmHideForearm) {
+            // Taper mirrored native wrist cuff identically to left arm (align with elbow at 0.28x, tucked 32 uu back)
+            Vec3 haTuck = haC;
+            float wantFLen = Len(wantF);
+            if (wantFLen > 4.0f) haTuck = Add(haC, Scale(Sub(elC, haC), fminf(32.0f, wantFLen * 0.22f) / wantFLen));
+            mpose[la.hand].pos = haTuck;
             Vec3 elU[3]; UnitAxes(mpose[la.elbow], elU);
             for (int k = 0; k < 3; ++k) mpose[la.hand].ax[k] = Scale(elU[k], 0.28f);
         }
         for (int i = 0; i < n; ++i) Store(mpose[i], bases + i * 16);
         const Vec3& bw = g_destRArmElbowW.pos;
-        float bnd[7] = { bw.x, bw.y, bw.z, 4000.0f, 4000.0f, 4000.0f, 7000.0f };
+        float bnd[7] = { bw.x, bw.y, bw.z, 1500.0f, 1500.0f, 1500.0f, 2500.0f };
         memcpy(comp + kCompBounds, bnd, sizeof(bnd));
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
@@ -5105,10 +5287,11 @@ int __fastcall HookSkelUpdate(void* self, void* edx, uint8_t* comp, void* arg)
 // (cloaking and other effects).
 bool KeepSolid(void* actor)
 {
-    if (!g_pawn || GetTickCount() - g_inputTick > 250 || !g_cfg.noNearFade) return false;
-    if (actor == g_pawn) return true;
+    if (SdkShouldForceSolidActor(actor)) return true;
     uintptr_t ua = (uintptr_t)actor;
     if (ua && (ua == g_destLActor.actor || ua == g_destRActor.actor || ua == g_destRArmMirror.actor)) return true;
+    if (!g_pawn || GetTickCount() - g_inputTick > 250 || !g_cfg.noNearFade) return false;
+    if (actor == g_pawn) return true;
     Vec3f loc;
     if (!ReadActorLocation(actor, loc)) return false;
     float dx = loc.x - g_viewPos.x, dy = loc.y - g_viewPos.y, dz = loc.z - g_viewPos.z;
@@ -5207,6 +5390,7 @@ void IKSetBelt(void* comp, float size) { g_beltSize = size; g_beltComp = comp; }
 float IKRobotArmSpan() { return g_robotSpan; }
 float IKRobotEyeHeight() { return g_robotEye; }
 float IKRobotHeadAboveFeet() { return g_robotHeadAboveFeet; }
+float IKRobotLiveStandingHeadAboveFeet() { return g_destLiveHeadH; }
 
 void* IKPawn() { return g_pawn && GetTickCount() - g_inputTick < 250 ? g_pawn : nullptr; }
 
@@ -5325,7 +5509,7 @@ void IKArmModelUpdate(void* pawnArg, bool allowed)
     __try {
         uint8_t* mesh = pawn ? *(uint8_t**)(pawn + kPawnMesh) : nullptr;
         if (g_isDestroyer) {
-            bool showDonorAny = pawn && mesh && !IKPawnIsVehicle() && !BossModeIsInTank();
+            bool showDonorAny = pawn && mesh && !IKPawnIsVehicle() && !BossModeIsInTank() && !BossModeDebugTPose();
             EnsureDestroyerHandsComp(pawn, mesh, showDonorAny);
         } else if (g_destLActor.actor || g_destRActor.actor || !pawn) {
             DestroyDestHandsActor();
@@ -5509,6 +5693,14 @@ void IKOnDrawViewportPass(int pass)
             pass, GameFrameCount(), pYawU * (360.0f / 65536.0f), l2wYaw, l2w.pos.x, l2w.pos.y, l2w.pos.z,
             hp.x, hp.y, hp.z, lTh.x, lTh.y, lKn.x, lKn.y, lAn.x, lAn.y,
             rTh.x, rTh.y, rKn.x, rKn.y, rAn.x, rAn.y);
+        if (g_isDestroyer && n >= 6) {
+            auto bsc = [&](int b) { return Len(Load(bases + b * 16).ax[0]); };
+            float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+            Log("legdbg dest pass=%d bases=%p sp2=%.4f sp3=%.4f nk4=%.4f hd5=%.4f cam3p=%d glide=%d xform=%d",
+                pass, bases, bsc(2), bsc(3), bsc(4), bsc(5),
+                BossModeDebugCam3P(d0, d1, d2, d3) ? 1 : 0, CameraCutsceneGlideOutside() ? 1 : 0,
+                CameraTransformOutside() ? 1 : 0);
+        }
         if (pass == 0 || pass == 2) InterlockedDecrement(&g_legDbgFrames);
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
